@@ -13,7 +13,10 @@ pub enum Bookmark {
     /// A folder or a file (a path), or a web address.
     Link { name: String, target: String },
     /// A group of bookmarks: a menu on the bar.
-    Folder { name: String, children: Vec<Bookmark> },
+    Folder {
+        name: String,
+        children: Vec<Bookmark>,
+    },
 }
 
 impl Bookmark {
@@ -25,8 +28,14 @@ impl Bookmark {
 
     /// The bookmark of a folder or file of this PC, under its own name.
     pub fn for_path(path: &Path) -> Self {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned());
-        Bookmark::Link { name, target: path.to_string_lossy().into_owned() }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        Bookmark::Link {
+            name,
+            target: path.to_string_lossy().into_owned(),
+        }
     }
 }
 
@@ -34,7 +43,8 @@ impl Bookmark {
 pub fn local_path(target: &str) -> Option<PathBuf> {
     let t = target.trim();
     let b = t.as_bytes();
-    let is_path = (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()) || t.starts_with("\\\\");
+    let is_path =
+        (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()) || t.starts_with("\\\\");
     is_path.then(|| PathBuf::from(t))
 }
 
@@ -50,52 +60,100 @@ fn file() -> Option<PathBuf> {
 /// The bar's bookmarks (read from the file the first time).
 pub fn items(cx: &mut App) -> Vec<Bookmark> {
     if !cx.has_global::<Bookmarks>() {
-        cx.set_global(Bookmarks(file().map(|f| load(&f)).unwrap_or_default()));
+        let read = file().map(|f| load_from(&f));
+        cx.set_global(Bookmarks(read.unwrap_or_default()));
     }
     cx.global::<Bookmarks>().0.clone()
 }
 
-/// Reads the bookmarks file. A file that cannot be read or understood is moved aside, the
-/// way the settings file is, so the next save cannot silently overwrite what the user may
-/// still repair: the bar starts empty, the old bookmarks stay in the `.bozuk-` copy.
-fn load(path: &Path) -> Vec<Bookmark> {
+static UNREADABLE_BOOKMARKS_PATHS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashSet::new()));
+
+/// Reads bookmarks from `path`, distinguishing `NotFound`, corrupt data (`InvalidData`/bad JSON),
+/// and transient/access failures (`PermissionDenied`, sharing violation, I/O error).
+/// Never treats an unreadable existing file as a clean empty configuration (A11).
+pub(crate) fn load_from(path: &Path) -> Vec<Bookmark> {
     let text = match rf_core::read_config(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Ok(t) => {
+            UNREADABLE_BOOKMARKS_PATHS.lock().remove(path);
+            t
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            UNREADABLE_BOOKMARKS_PATHS.lock().remove(path);
+            return Vec::new();
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            if rf_core::backup_corrupt_checked(path).is_ok() {
+                UNREADABLE_BOOKMARKS_PATHS.lock().remove(path);
+            } else {
+                UNREADABLE_BOOKMARKS_PATHS.lock().insert(path.to_path_buf());
+            }
+            return Vec::new();
+        }
         Err(e) => {
-            log::warn!("bookmarks: {e}");
-            rf_core::backup_corrupt(path);
+            log::warn!("bookmarks load unreadable {}: {e}", path.display());
+            UNREADABLE_BOOKMARKS_PATHS.lock().insert(path.to_path_buf());
             return Vec::new();
         }
     };
     match serde_json::from_str::<Vec<Bookmark>>(text.trim_start_matches('\u{feff}')) {
-        Ok(list) => list,
+        Ok(v) => v,
         Err(e) => {
-            log::warn!("bookmarks: {e}");
-            rf_core::backup_corrupt(path);
+            log::warn!("bookmarks parse {}: {e}", path.display());
+            if rf_core::backup_corrupt_checked(path).is_err() {
+                UNREADABLE_BOOKMARKS_PATHS.lock().insert(path.to_path_buf());
+            }
             Vec::new()
         }
     }
 }
 
-/// Writes the bookmarks file whole or not at all: write-then-rename, as the settings save
-/// does, so a crash never leaves a half-written file for the next start to move aside.
-fn save(path: &Path, list: &[Bookmark]) -> std::io::Result<()> {
-    let text = serde_json::to_string_pretty(list).map_err(|e| std::io::Error::other(e))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+/// Atomically writes bookmarks to `path` via a unique temp file + rename.
+/// Fail-closed (A11):
+/// - Probes `symlink_metadata(path)` instead of `path.is_file()`.
+/// - Refuses to overwrite existing unreadable/locked/access-denied files.
+/// - Backs up corrupt files via `backup_corrupt_checked` and aborts if backup fails.
+pub(crate) fn save_to(path: &Path, list: &[Bookmark]) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if UNREADABLE_BOOKMARKS_PATHS.lock().contains(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "bookmarks file '{}' was unreadable when loaded; reload after restoring access before saving",
+                path.display()
+            ),
+        ));
     }
-    // a name of its own per write, so two processes never share the temporary file
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), n));
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(_) => match rf_core::read_config(path) {
+            Ok(txt) => {
+                if serde_json::from_str::<Vec<Bookmark>>(txt.trim_start_matches('\u{feff}'))
+                    .is_err()
+                {
+                    rf_core::backup_corrupt_checked(path)?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                rf_core::backup_corrupt_checked(path)?;
+            }
+            Err(e) => return Err(e),
+        },
+    }
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let text = serde_json::to_string_pretty(list).map_err(std::io::Error::other)?;
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
     let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     written
 }
-
 /// Changes the bar's bookmarks, writes them to the file (off this thread) and draws the windows again.
 pub fn update(cx: &mut App, f: impl FnOnce(&mut Vec<Bookmark>)) {
     let mut list = items(cx);
@@ -112,7 +170,7 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Vec<Bookmark>)) {
             if mine < LATEST.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
-            if let Err(e) = save(&path, &list) {
+            if let Err(e) = save_to(&path, &list) {
                 log::warn!("bookmarks save: {e}");
             }
         });
@@ -123,11 +181,19 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Vec<Bookmark>)) {
 // ---- The Netscape bookmark file ("bookmarks.html")
 
 fn unescape(s: &str) -> String {
-    s.trim().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+    s.trim()
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }
 
 fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 /// The value of attribute `name` in the text of a tag (`A HREF="…" ADD_DATE="…"`), whatever its case.
@@ -144,7 +210,9 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16) {
+            if let Ok(v) =
+                u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16)
+            {
                 out.push(v);
                 i += 3;
                 continue;
@@ -160,7 +228,26 @@ fn percent_encode_path(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' | '/' | ':' | '(' | ')' | '!' | '$' | '\'' | '*' | ',' | ';' | '=' | '@' | '+' => out.push(c),
+            'A'..='Z'
+            | 'a'..='z'
+            | '0'..='9'
+            | '-'
+            | '_'
+            | '.'
+            | '~'
+            | '/'
+            | ':'
+            | '('
+            | ')'
+            | '!'
+            | '$'
+            | '\''
+            | '*'
+            | ','
+            | ';'
+            | '='
+            | '@'
+            | '+' => out.push(c),
             _ => {
                 let mut buf = [0u8; 4];
                 for byte in c.encode_utf8(&mut buf).bytes() {
@@ -175,7 +262,10 @@ fn percent_encode_path(s: &str) -> String {
 /// A bookmark file's address as a link's target: `file:///E:/Juegos/Mi%20carpeta` is the path `E:\Juegos\Mi carpeta`.
 fn target_of(href: &str) -> String {
     let h = href.trim();
-    match h.strip_prefix("file:///").or_else(|| h.strip_prefix("FILE:///")) {
+    match h
+        .strip_prefix("file:///")
+        .or_else(|| h.strip_prefix("FILE:///"))
+    {
         Some(rest) => percent_decode(rest).replace('/', "\\"),
         None => match h.strip_prefix("file://") {
             // a share: file://server/share
@@ -209,14 +299,19 @@ pub fn parse_html(text: &str) -> Vec<Bookmark> {
     let mut i = 0;
     while let Some(off) = lower[i..].find('<') {
         let start = i + off;
-        let Some(len) = lower[start..].find('>') else { break };
+        let Some(len) = lower[start..].find('>') else {
+            break;
+        };
         let end = start + len;
         let tag = &lower[start + 1..end];
         let raw = &text[start + 1..end];
         i = end + 1;
         if tag.starts_with("h3") {
             let close = lower[i..].find("</h3>").map_or(i, |o| i + o);
-            header = Some((unescape(&text[i..close]), tag.contains("personal_toolbar_folder=\"true\"")));
+            header = Some((
+                unescape(&text[i..close]),
+                tag.contains("personal_toolbar_folder=\"true\""),
+            ));
             i = close;
         } else if tag == "a" || tag.starts_with("a ") {
             let close = lower[i..].find("</a>").map_or(i, |o| i + o);
@@ -224,7 +319,11 @@ pub fn parse_html(text: &str) -> Vec<Bookmark> {
             if let Some(href) = attr(raw, "href") {
                 // (an address in the file is written as HTML: `&amp;` for `&`)
                 let target = target_of(&unescape(&href));
-                let name = if name.is_empty() { target.clone() } else { name };
+                let name = if name.is_empty() {
+                    target.clone()
+                } else {
+                    name
+                };
                 if let Some(top) = stack.last_mut() {
                     top.1.push(Bookmark::Link { name, target });
                 }
@@ -274,17 +373,27 @@ pub fn to_html(items: &[Bookmark]) -> String {
         for b in items {
             match b {
                 Bookmark::Link { name, target } => {
-                    out.push_str(&format!("{pad}<DT><A HREF=\"{}\">{}</A>\n", escape(&href_of(target)), escape(name)));
+                    out.push_str(&format!(
+                        "{pad}<DT><A HREF=\"{}\">{}</A>\n",
+                        escape(&href_of(target)),
+                        escape(name)
+                    ));
                 }
                 Bookmark::Folder { name, children } => {
-                    out.push_str(&format!("{pad}<DT><H3>{}</H3>\n{pad}<DL><p>\n", escape(name)));
+                    out.push_str(&format!(
+                        "{pad}<DT><H3>{}</H3>\n{pad}<DL><p>\n",
+                        escape(name)
+                    ));
                     write(out, children, depth + 1);
                     out.push_str(&format!("{pad}</DL><p>\n"));
                 }
             }
         }
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let mut out = String::from(
         "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<!-- This is an automatically generated file.\n     It will be read and overwritten.\n     DO NOT EDIT! -->\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n",
     );
@@ -297,7 +406,7 @@ pub fn to_html(items: &[Bookmark]) -> String {
 #[cfg(test)]
 mod tests {
     // (not `super::*`: GPUI's own `test` attribute would come with it and stand for the standard one)
-    use super::{Bookmark, load, parse_html, save, to_html};
+    use super::{Bookmark, load_from, parse_html, save_to, to_html};
 
     const SAMPLE: &str = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
 <META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
@@ -322,12 +431,21 @@ mod tests {
         assert_eq!(
             items,
             vec![
-                Bookmark::Link { name: "My Folder".into(), target: r"D:\Projects\My Folder".into() },
+                Bookmark::Link {
+                    name: "My Folder".into(),
+                    target: r"D:\Projects\My Folder".into()
+                },
                 Bookmark::Folder {
                     name: "More".into(),
-                    children: vec![Bookmark::Link { name: "Web & more".into(), target: "https://example.com/a?b=1&c=2".into() }]
+                    children: vec![Bookmark::Link {
+                        name: "Web & more".into(),
+                        target: "https://example.com/a?b=1&c=2".into()
+                    }]
                 },
-                Bookmark::Link { name: "Tools".into(), target: r"C:\Tools".into() },
+                Bookmark::Link {
+                    name: "Tools".into(),
+                    target: r"C:\Tools".into()
+                },
             ]
         );
     }
@@ -335,7 +453,10 @@ mod tests {
     /// A real bookmark file, when `BOOKMARKS_FILE` names one (a browser's export).
     #[test]
     fn reads_a_real_file() {
-        let Some(path) = std::env::var_os("BOOKMARKS_FILE") else { return };
+        let Some(path) = std::env::var_os("BOOKMARKS_FILE") else {
+            eprintln!("[SKIPPED_ENV_FIXTURE: BOOKMARKS_FILE not set]");
+            return;
+        };
         let text = std::fs::read_to_string(path).unwrap();
         let items = parse_html(text.trim_start_matches('\u{feff}'));
         for b in &items {
@@ -346,6 +467,21 @@ mod tests {
     }
 
     #[test]
+    fn a03_reads_self_contained_bookmarks_html_file() {
+        let dir =
+            std::env::temp_dir().join(format!("rf-bookmarks-html-a03-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bookmarks_export.html");
+        std::fs::write(&path, SAMPLE).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let items = parse_html(text.trim_start_matches('\u{feff}'));
+        assert!(!items.is_empty());
+        assert_eq!(parse_html(&to_html(&items)), items);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_damaged_file_is_kept_aside_not_overwritten() {
         let dir = std::env::temp_dir().join(format!("rf-bookmarks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -353,22 +489,39 @@ mod tests {
         let path = dir.join("bookmarks.json");
 
         // no file yet: an empty bar, and nothing set aside
-        assert!(load(&path).is_empty());
+        assert!(load_from(&path).is_empty());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 
         // a damaged file: an empty bar, but the file itself survives under its `.bozuk-` name
         std::fs::write(&path, "[{\"kind\":\"link\",\"name\":\"cut off\"").unwrap();
-        assert!(load(&path).is_empty());
+        assert!(load_from(&path).is_empty());
         assert!(!path.exists());
-        let kept: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        let kept: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
         assert_eq!(kept.len(), 1);
-        assert!(kept[0].file_name().unwrap().to_string_lossy().starts_with("bookmarks.json.bozuk-"));
-        assert!(std::fs::read_to_string(&kept[0]).unwrap().contains("cut off"));
+        assert!(
+            kept[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("bookmarks.json.bozuk-")
+        );
+        assert!(
+            std::fs::read_to_string(&kept[0])
+                .unwrap()
+                .contains("cut off")
+        );
 
         // saving after that writes a fresh file and leaves the kept copy alone
-        let list = vec![Bookmark::Link { name: "Tools".into(), target: r"C:\Tools".into() }];
-        save(&path, &list).unwrap();
-        assert_eq!(load(&path), list);
+        let list = vec![Bookmark::Link {
+            name: "Tools".into(),
+            target: r"C:\Tools".into(),
+        }];
+        save_to(&path, &list).unwrap();
+        assert_eq!(load_from(&path), list);
         assert!(kept[0].exists());
         // and no temporary file is left behind
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
@@ -381,5 +534,98 @@ mod tests {
         let items = parse_html(SAMPLE);
         assert_eq!(parse_html(&to_html(&items)), items);
         assert!(to_html(&items).contains("file:///D:/Projects/My%20Folder"));
+    }
+
+    #[test]
+    fn corrupt_bookmarks_json_is_backed_up_before_returning_empty() {
+        let dir = std::env::temp_dir().join(format!("rf-bookmarks-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bookmarks.json");
+        std::fs::write(&path, "{not valid json").unwrap();
+        let loaded = super::load_from(&path);
+        assert!(loaded.is_empty());
+        assert!(!path.exists(), "corrupt file must be renamed aside");
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bozuk-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a11_save_aborts_if_corrupt_bookmarks_backup_fails() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("rf-bookmarks-a11-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bookmarks.json");
+        std::fs::write(&path, "{CORRUPT-DATA}").unwrap();
+        // Hold without FILE_SHARE_DELETE so rename/backup MUST fail.
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        assert!(
+            super::save_to(&path, &[]).is_err(),
+            "save must abort when corrupt backup fails"
+        );
+        drop(_lock);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{CORRUPT-DATA}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a11_v3_locked_bookmarks_preserved_and_recovered_after_unlock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("rf-bookmarks-a11-v3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bookmarks.json");
+        let original = vec![Bookmark::Link {
+            name: "مشاريع".into(),
+            target: r"C:\Projects".into(),
+        }];
+        super::save_to(&path, &original).unwrap();
+        let original_bytes = std::fs::read(&path).unwrap();
+
+        // Hold exclusive lock (share_mode = 0) simulating transient sharing violation.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+
+        // Unreadable existing file must NOT be treated as empty or backed up as corrupt,
+        // and save_to must refuse to overwrite unknown existing data.
+        let loaded_locked = super::load_from(&path);
+        assert!(loaded_locked.is_empty());
+        assert!(
+            super::save_to(&path, &[]).is_err(),
+            "save_to must refuse overwriting unreadable locked bookmarks.json"
+        );
+        let corrupt_backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bozuk-"))
+            .collect();
+        assert!(
+            corrupt_backups.is_empty(),
+            "sharing violation must never be backed up as corrupt JSON"
+        );
+
+        // Once lock is released, reload recovers the exact original bookmarks cleanly!
+        drop(lock);
+        assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+        let recovered = super::load_from(&path);
+        assert_eq!(recovered, original);
+        // Subsequent save succeeds after clean recovery.
+        super::save_to(&path, &original).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

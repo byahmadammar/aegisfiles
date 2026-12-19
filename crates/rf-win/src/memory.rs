@@ -28,17 +28,27 @@ impl GpuMemory {
 /// telling apart memory the driver caches for a device from memory something still holds. `None` when DXGI cannot be asked at
 /// all. Creating the factory makes no device, so asking does not itself allocate on the card.
 pub fn gpu_memory() -> Option<GpuMemory> {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory1};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+        DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory1,
+    };
     use windows::core::Interface;
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         let mut total = GpuMemory::default();
         let mut asked = false;
         for i in 0.. {
-            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
-            let Ok(adapter) = adapter.cast::<IDXGIAdapter3>() else { continue };
+            let Ok(adapter) = factory.EnumAdapters1(i) else {
+                break;
+            };
+            let Ok(adapter) = adapter.cast::<IDXGIAdapter3>() else {
+                continue;
+            };
             let mut one = GpuMemory::default();
-            for (group, slot) in [(DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut one.dedicated), (DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut one.shared)] {
+            for (group, slot) in [
+                (DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut one.dedicated),
+                (DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut one.shared),
+            ] {
                 let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
                 if adapter.QueryVideoMemoryInfo(0, group, &mut info).is_ok() {
                     *slot = info.CurrentUsage;
@@ -57,8 +67,20 @@ mod tests {
 
     #[test]
     fn adapters_add_up() {
-        let mut total = GpuMemory { dedicated: 10, shared: 1 };
-        total.add(GpuMemory { dedicated: 32, shared: 2 });
-        assert_eq!(total, GpuMemory { dedicated: 42, shared: 3 });
+        let mut total = GpuMemory {
+            dedicated: 10,
+            shared: 1,
+        };
+        total.add(GpuMemory {
+            dedicated: 32,
+            shared: 2,
+        });
+        assert_eq!(
+            total,
+            GpuMemory {
+                dedicated: 42,
+                shared: 3
+            }
+        );
     }
 }

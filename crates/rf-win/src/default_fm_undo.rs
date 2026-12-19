@@ -24,34 +24,54 @@ pub const ARCHIVE_VERBS: [&str; 2] = [r"CompressedFolder\shell\open", r"ArchiveF
 /// Archive types rustyfiles browses, offered in Windows' Default apps and "Open with". Which
 /// app opens them is the user's choice (Windows keeps it signed; no program may set it).
 /// (Windows types a file by its last extension: a `.tar.gz` is a `.gz` to it.)
-pub const ARCHIVE_EXTS: [&str; 13] = [".zip", ".7z", ".rar", ".tar", ".tgz", ".txz", ".tzst", ".tbz2", ".tbz", ".gz", ".bz2", ".xz", ".zst"];
+pub const ARCHIVE_EXTS: [&str; 13] = [
+    ".zip", ".7z", ".rar", ".tar", ".tgz", ".txz", ".tzst", ".tbz2", ".tbz", ".gz", ".bz2", ".xz",
+    ".zst",
+];
 pub const PROGID: &str = "rustyfiles.Archive";
 /// Name under RegisteredApplications (`ms-settings:defaultapps?registeredAppUser=rustyfiles`).
 pub const APP_NAME: &str = "rustyfiles";
 
 /// `Software` for `Software\Classes` (tests use a scratch root).
 pub fn software_root(classes_root: &str) -> &str {
-    classes_root.strip_suffix(r"\Classes").unwrap_or(classes_root)
+    classes_root
+        .strip_suffix(r"\Classes")
+        .unwrap_or(classes_root)
 }
 
 pub fn unregister_app(classes_root: &str) {
-    let Ok(base) = CURRENT_USER.create(classes_root) else { return };
+    let Ok(base) = CURRENT_USER.create(classes_root) else {
+        return;
+    };
     let _ = base.remove_tree(PROGID);
     for e in ARCHIVE_EXTS {
         // (`open` is read-only in windows-registry, so removing a value through it failed silently: issue 2194)
-        if let Ok(k) = base.options().read().write().open(format!(r"{e}\OpenWithProgids")) {
+        if let Ok(k) = base
+            .options()
+            .read()
+            .write()
+            .open(format!(r"{e}\OpenWithProgids"))
+        {
             let _ = k.remove_value(PROGID);
         }
     }
     let root = software_root(classes_root);
     let _ = CURRENT_USER.remove_tree(format!(r"{root}\rustyfiles"));
-    if let Ok(k) = CURRENT_USER.options().read().write().open(format!(r"{root}\RegisteredApplications")) {
+    if let Ok(k) = CURRENT_USER
+        .options()
+        .read()
+        .write()
+        .open(format!(r"{root}\RegisteredApplications"))
+    {
         let _ = k.remove_value(APP_NAME);
     }
 }
 
 pub fn verb_command(classes_root: &str, verb: &str) -> Option<String> {
-    CURRENT_USER.open(format!(r"{classes_root}\{verb}\command")).and_then(|k| k.get_string("")).ok()
+    CURRENT_USER
+        .open(format!(r"{classes_root}\{verb}\command"))
+        .and_then(|k| k.get_string(""))
+        .ok()
 }
 
 pub fn ours(classes_root: &str, verb: &str) -> bool {
@@ -60,7 +80,9 @@ pub fn ours(classes_root: &str, verb: &str) -> bool {
 
 /// Our old archive verb overrides go (another app's own ones stay).
 pub fn remove_archive_verbs(classes_root: &str) -> bool {
-    let Ok(base) = CURRENT_USER.create(classes_root) else { return false };
+    let Ok(base) = CURRENT_USER.create(classes_root) else {
+        return false;
+    };
     let mut removed = false;
     for v in ARCHIVE_VERBS {
         if ours(classes_root, v) {
@@ -74,23 +96,38 @@ pub fn remove_archive_verbs(classes_root: &str) -> bool {
 /// folder on a disk; `Drive` is a drive itself, and a program that registers for folders registers for it too (Discord, 2026-12-18:
 /// File Pilot's `Drive\shell\open` stayed after `Directory` had been taken over (`default_fm::take_over_folders`), so `D:` and the folders programs open through it
 /// still went to an exe that was gone).
-pub const HANDLER_CLASSES: [(&str, &str, &str, &str); 2] =
-    [("Directory", "ShellDefault", "OpenCommand", "Saved"), ("Drive", "DriveShellDefault", "DriveOpenCommand", "DriveSaved")];
+pub const HANDLER_CLASSES: [(&str, &str, &str, &str); 2] = [
+    ("Directory", "ShellDefault", "OpenCommand", "Saved"),
+    (
+        "Drive",
+        "DriveShellDefault",
+        "DriveOpenCommand",
+        "DriveSaved",
+    ),
+];
 
 /// Where the other handler's values are kept while ours stand in their place (see [`take_over_folders`]).
 pub fn backup_key(classes_root: &str) -> String {
-    format!(r"{}\rustyfiles\FolderHandlerBackup", software_root(classes_root))
+    format!(
+        r"{}\rustyfiles\FolderHandlerBackup",
+        software_root(classes_root)
+    )
 }
 
 /// Puts back what [`take_over_folders`] replaced (nothing when it never ran).
 pub fn give_back_folders(classes_root: &str) {
-    let Ok(backup) = CURRENT_USER.open(backup_key(classes_root)) else { return };
+    let Ok(backup) = CURRENT_USER.open(backup_key(classes_root)) else {
+        return;
+    };
     // (each class that was taken over, `Directory` and `Drive`: see `HANDLER_CLASSES`)
     for (class, default_name, open_name, saved_name) in HANDLER_CLASSES {
         if backup.get_string(saved_name).is_err() {
             continue;
         }
-        let (default, open) = (backup.get_string(default_name).unwrap_or_default(), backup.get_string(open_name).unwrap_or_default());
+        let (default, open) = (
+            backup.get_string(default_name).unwrap_or_default(),
+            backup.get_string(open_name).unwrap_or_default(),
+        );
         if let Ok(base) = CURRENT_USER.create(classes_root) {
             if open.is_empty() {
                 let _ = base.remove_tree(format!(r"{class}\shell\open"));
@@ -99,7 +136,11 @@ pub fn give_back_folders(classes_root: &str) {
                 let _ = k.remove_value("DelegateExecute");
             }
             if let Ok(shell) = base.create(format!(r"{class}\shell")) {
-                let _ = if default.is_empty() { shell.remove_value("") } else { shell.set_string("", &default) };
+                let _ = if default.is_empty() {
+                    shell.remove_value("")
+                } else {
+                    shell.set_string("", &default)
+                };
             }
         }
     }

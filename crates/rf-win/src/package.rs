@@ -15,14 +15,19 @@ unsafe extern "system" {
 pub fn full_name() -> Option<String> {
     let mut len = 0u32;
     // ERROR_INSUFFICIENT_BUFFER with the length when packaged
-    if unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) } != 122 || len == 0 || len > 1024 {
+    if unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) } != 122
+        || len == 0
+        || len > 1024
+    {
         return None;
     }
     let mut buf = vec![0u16; len as usize];
     if unsafe { GetCurrentPackageFullName(&mut len, buf.as_mut_ptr()) } != 0 {
         return None;
     }
-    Some(String::from_utf16_lossy(&buf[..len.saturating_sub(1) as usize]))
+    Some(String::from_utf16_lossy(
+        &buf[..len.saturating_sub(1) as usize],
+    ))
 }
 
 /// Whether the Microsoft Store has an update of this app waiting. The Store edition still checks for updates, and the answer leads
@@ -45,8 +50,11 @@ pub fn launch_path(exe: &std::path::Path) -> std::path::PathBuf {
         if let Some(launcher) = store_launcher() {
             return launcher;
         }
-        if let Some(alias) = local_app_data().map(|d| d.join("Microsoft").join("WindowsApps").join("rustyfiles.exe"))
-            && alias.exists()
+        if let Some(alias) = local_app_data().map(|d| {
+            d.join("Microsoft")
+                .join("WindowsApps")
+                .join("rustyfiles.exe")
+        }) && alias.exists()
         {
             return alias;
         }
@@ -97,7 +105,9 @@ pub fn sync_uninstall_check(needed: bool) {
     if !is_packaged() {
         return;
     }
-    let Ok(run) = windows_registry::CURRENT_USER.create(RUN_KEY) else { return };
+    let Ok(run) = windows_registry::CURRENT_USER.create(RUN_KEY) else {
+        return;
+    };
     match store_launcher().filter(|_| needed) {
         Some(launcher) => {
             let command = format!("\"{}\" --uninstall-check", launcher.display());

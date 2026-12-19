@@ -11,14 +11,753 @@ use velopack::sources::GithubSource;
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
-/// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
-pub const APP_ID: &str = "velopack.rustyfiles";
+/// Environment variable allowing a published Community Enhanced Edition fork to select its feed ONLY
+/// when it matches the compile-time [`PINNED_UPDATE_FEED`] and [`PINNED_UPDATE_SIGNER`] is pinned.
+/// Upstream `gelenmedya/rustyfiles` is strictly rejected here so upstream's updater can never
+/// overwrite the hardened Community Edition automatically.
+pub const COMMUNITY_UPDATE_REPO_ENV: &str = "RUSTYFILES_CE_UPDATE_REPO";
 
-/// The id this copy's windows have on the taskbar: the portable copy's own, so that its windows neither group under the installed
-/// copy's pinned button nor start the installed copy from it (discussion 1208). Notifications keep [`APP_ID`], which is the one
-/// a shortcut is registered for.
+/// Compile-time pinned Authenticode publisher subject display name (`Signature::signer`) required
+/// before any Community Enhanced Edition update check, download, or apply path can activate.
+/// Kept `None` until a real CE code-signing certificate is provisioned — never invent a signing key.
+pub const PINNED_UPDATE_SIGNER: Option<&str> = None;
+
+/// Compile-time pinned HTTPS GitHub repository URL (`https://github.com/<owner>/<repo>`) for CE updates.
+/// Kept `None` alongside [`PINNED_UPDATE_SIGNER`] so runtime CE updates remain completely disabled.
+pub const PINNED_UPDATE_FEED: Option<&str> = None;
+
+/// Exact Velopack `.nuspec` `<id>` required for Community Enhanced Edition update packages.
+pub const EXPECTED_UPDATE_PRODUCT_ID: &str = "RustyFilesCE";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateTrustPolicy {
+    pub pinned_signer: Option<String>,
+    pub pinned_feed_repo: Option<String>,
+    pub expected_product_id: String,
+    pub allow_prerelease: bool,
+}
+
+impl UpdateTrustPolicy {
+    pub fn runtime_default(current_version: &str) -> Self {
+        Self {
+            pinned_signer: PINNED_UPDATE_SIGNER.map(str::to_string),
+            pinned_feed_repo: PINNED_UPDATE_FEED.map(str::to_string),
+            expected_product_id: EXPECTED_UPDATE_PRODUCT_ID.to_string(),
+            allow_prerelease: takes_betas(
+                BETAS.load(std::sync::atomic::Ordering::Relaxed),
+                current_version,
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateRejectReason {
+    MissingPinnedSigner,
+    MissingPinnedFeed,
+    UntrustedFeed(String),
+    InvalidDigestFormat,
+    DigestMismatch {
+        expected: String,
+        actual: String,
+    },
+    InvalidBundle(String),
+    WrongProductId {
+        expected: String,
+        actual: String,
+    },
+    UnexpectedPrerelease(String),
+    VersionRollbackOrStale {
+        current: String,
+        candidate: String,
+    },
+    NoExecutablesInBundle,
+    UnsignedOrInvalidSignature {
+        binary: String,
+        detail: String,
+    },
+    WeakSignatureDigest {
+        binary: String,
+        digest: String,
+    },
+    WrongPublisher {
+        binary: String,
+        expected: String,
+        actual: String,
+    },
+}
+
+impl std::fmt::Display for UpdateRejectReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingPinnedSigner => write!(
+                f,
+                "update refused: no pinned Authenticode publisher configured"
+            ),
+            Self::MissingPinnedFeed => {
+                write!(f, "update refused: no pinned HTTPS update feed configured")
+            }
+            Self::UntrustedFeed(url) => {
+                write!(f, "update refused: untrusted or unpinned feed '{url}'")
+            }
+            Self::InvalidDigestFormat => write!(
+                f,
+                "update refused: missing or malformed 64-char SHA-256 digest"
+            ),
+            Self::DigestMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "update refused: package SHA-256 mismatch (expected {expected}, got {actual})"
+                )
+            }
+            Self::InvalidBundle(err) => {
+                write!(f, "update refused: invalid Velopack bundle ({err})")
+            }
+            Self::WrongProductId { expected, actual } => {
+                write!(
+                    f,
+                    "update refused: wrong product ID '{actual}' (expected '{expected}')"
+                )
+            }
+            Self::UnexpectedPrerelease(ver) => write!(
+                f,
+                "update refused: prerelease '{ver}' not allowed by policy"
+            ),
+            Self::VersionRollbackOrStale { current, candidate } => {
+                write!(
+                    f,
+                    "update refused: version '{candidate}' is not newer than installed '{current}'"
+                )
+            }
+            Self::NoExecutablesInBundle => write!(
+                f,
+                "update refused: bundle contains no verifiable executables"
+            ),
+            Self::UnsignedOrInvalidSignature { binary, detail } => {
+                write!(
+                    f,
+                    "update refused: '{binary}' failed Authenticode verification ({detail})"
+                )
+            }
+            Self::WeakSignatureDigest { binary, digest } => {
+                write!(
+                    f,
+                    "update refused: '{binary}' uses weak signature digest '{digest}' (SHA-256+ required)"
+                )
+            }
+            Self::WrongPublisher {
+                binary,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "update refused: '{binary}' signed by '{actual}' (expected '{expected}')"
+                )
+            }
+        }
+    }
+}
+
+pub fn valid_community_update_repo(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || !trimmed.starts_with("https://github.com/") {
+        return None;
+    }
+    let rest = &trimmed["https://github.com/".len()..];
+    let mut parts = rest.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    if trimmed
+        .to_ascii_lowercase()
+        .contains("gelenmedya/rustyfiles")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub fn community_update_repo() -> Option<String> {
+    std::env::var(COMMUNITY_UPDATE_REPO_ENV)
+        .ok()
+        .and_then(|v| valid_community_update_repo(&v))
+}
+
+pub fn configured_update_feed_for_policy(
+    policy: &UpdateTrustPolicy,
+    env_override: Option<&str>,
+) -> Option<String> {
+    let signer = policy.pinned_signer.as_deref()?.trim();
+    if signer.is_empty() {
+        return None;
+    }
+    let pinned_feed = valid_community_update_repo(policy.pinned_feed_repo.as_deref()?)?;
+    if let Some(raw_env) = env_override {
+        let normalized_env = valid_community_update_repo(raw_env)?;
+        if !normalized_env.eq_ignore_ascii_case(&pinned_feed) {
+            log::warn!("update: rejecting unpinned {COMMUNITY_UPDATE_REPO_ENV} override");
+            return None;
+        }
+    }
+    Some(pinned_feed)
+}
+
+pub fn configured_update_feed() -> Option<String> {
+    let policy = UpdateTrustPolicy::runtime_default(env!("CARGO_PKG_VERSION"));
+    let env_val = std::env::var(COMMUNITY_UPDATE_REPO_ENV).ok();
+    configured_update_feed_for_policy(&policy, env_val.as_deref())
+}
+
+pub fn verify_package_sha256_detailed(
+    path: &Path,
+    expected_hex: &str,
+) -> Result<(), UpdateRejectReason> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(UpdateRejectReason::InvalidDigestFormat);
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| {
+        UpdateRejectReason::InvalidBundle(format!("failed to open package for SHA-256 check: {e}"))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            UpdateRejectReason::InvalidBundle(format!(
+                "failed reading package for SHA-256 check: {e}"
+            ))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if actual != expected {
+        return Err(UpdateRejectReason::DigestMismatch { expected, actual });
+    }
+    Ok(())
+}
+
+pub fn verify_package_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
+    verify_package_sha256_detailed(path, expected_hex).map_err(|r| r.to_string())
+}
+
+pub fn verify_update_package_before_use(
+    package_path: &Path,
+    feed_url: &str,
+    expected_sha256: &str,
+    current_version: &str,
+    policy: &UpdateTrustPolicy,
+) -> Result<String, UpdateRejectReason> {
+    let pinned_signer = policy
+        .pinned_signer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(UpdateRejectReason::MissingPinnedSigner)?;
+    let pinned_feed = policy
+        .pinned_feed_repo
+        .as_deref()
+        .and_then(valid_community_update_repo)
+        .ok_or(UpdateRejectReason::MissingPinnedFeed)?;
+    let normalized_feed = valid_community_update_repo(feed_url)
+        .ok_or_else(|| UpdateRejectReason::UntrustedFeed(feed_url.to_string()))?;
+    if !normalized_feed.eq_ignore_ascii_case(&pinned_feed) {
+        return Err(UpdateRejectReason::UntrustedFeed(feed_url.to_string()));
+    }
+
+    verify_package_sha256_detailed(package_path, expected_sha256)?;
+
+    let mut bundle = velopack::bundle::load_bundle_from_file(package_path)
+        .map_err(|e| UpdateRejectReason::InvalidBundle(e.to_string()))?;
+    let manifest = bundle
+        .read_manifest()
+        .map_err(|e| UpdateRejectReason::InvalidBundle(e.to_string()))?;
+
+    if manifest.id != policy.expected_product_id {
+        return Err(UpdateRejectReason::WrongProductId {
+            expected: policy.expected_product_id.clone(),
+            actual: manifest.id,
+        });
+    }
+
+    let candidate_version = manifest.version.to_string();
+    if !manifest.version.pre.is_empty() && !policy.allow_prerelease {
+        return Err(UpdateRejectReason::UnexpectedPrerelease(candidate_version));
+    }
+    if version_parts(current_version).is_none()
+        || version_parts(&candidate_version).is_none()
+        || !newer_than_waiting(&candidate_version, current_version)
+    {
+        return Err(UpdateRejectReason::VersionRollbackOrStale {
+            current: current_version.to_string(),
+            candidate: candidate_version,
+        });
+    }
+
+    let main_exe = manifest.main_exe.trim();
+    if main_exe.is_empty()
+        || main_exe.contains('/')
+        || main_exe.contains('\\')
+        || main_exe.contains("..")
+    {
+        return Err(UpdateRejectReason::InvalidBundle(format!(
+            "invalid mainExe '{main_exe}' in manifest"
+        )));
+    }
+
+    let entry_names = bundle
+        .get_file_names()
+        .map_err(|e| UpdateRejectReason::InvalidBundle(e.to_string()))?;
+    let mut pe_entries: Vec<(usize, String)> = Vec::new();
+    let mut saw_main_exe = false;
+    for (idx, raw_name) in entry_names.iter().enumerate() {
+        let norm = raw_name.replace('\\', "/");
+        if norm.ends_with('/') {
+            continue;
+        }
+        let lower = norm.to_ascii_lowercase();
+        if lower.starts_with("lib/")
+            && norm
+                .rsplit('/')
+                .next()
+                .is_some_and(|base| base.eq_ignore_ascii_case(main_exe))
+        {
+            saw_main_exe = true;
+        }
+        if [".exe", ".dll", ".sys"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+        {
+            pe_entries.push((idx, norm));
+        }
+    }
+    if !saw_main_exe || pe_entries.is_empty() {
+        return Err(UpdateRejectReason::NoExecutablesInBundle);
+    }
+
+    struct TempVerifyDir(std::path::PathBuf);
+    impl Drop for TempVerifyDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let verify_root = {
+        let base = std::env::temp_dir();
+        let unique = format!(
+            "rf-upd-sigverify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = base.join(unique);
+        std::fs::create_dir(&dir).map_err(|e| {
+            UpdateRejectReason::InvalidBundle(format!("failed creating private verify dir: {e}"))
+        })?;
+        TempVerifyDir(dir)
+    };
+
+    for (slot, (zip_idx, entry_name)) in pe_entries.iter().enumerate() {
+        let ext = Path::new(entry_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("exe");
+        let staged_file = verify_root.0.join(format!("bin_{slot}.{ext}"));
+        bundle
+            .extract_zip_idx_to_path(*zip_idx, &staged_file)
+            .map_err(|e| {
+                UpdateRejectReason::InvalidBundle(format!("failed extracting '{entry_name}': {e}"))
+            })?;
+
+        let sigs = rf_win::signature::read(&staged_file).ok_or_else(|| {
+            UpdateRejectReason::UnsignedOrInvalidSignature {
+                binary: entry_name.clone(),
+                detail: "missing embedded Authenticode signature".into(),
+            }
+        })?;
+        if let Err(rej) =
+            rf_win::signature::verify_single_trusted_strong_signer(&sigs, |s| s == pinned_signer)
+        {
+            return Err(match rej {
+                rf_win::signature::TrustedSignerReject::FileVerdictFailed(detail) => {
+                    UpdateRejectReason::UnsignedOrInvalidSignature {
+                        binary: entry_name.clone(),
+                        detail,
+                    }
+                }
+                rf_win::signature::TrustedSignerReject::EmptySignerList => {
+                    UpdateRejectReason::UnsignedOrInvalidSignature {
+                        binary: entry_name.clone(),
+                        detail: "empty signer list".into(),
+                    }
+                }
+                rf_win::signature::TrustedSignerReject::EntryVerdictFailed { signer, detail } => {
+                    UpdateRejectReason::UnsignedOrInvalidSignature {
+                        binary: entry_name.clone(),
+                        detail: format!("signer '{signer}' entry invalid: {detail}"),
+                    }
+                }
+                rf_win::signature::TrustedSignerReject::WeakDigest { digest, .. } => {
+                    UpdateRejectReason::WeakSignatureDigest {
+                        binary: entry_name.clone(),
+                        digest,
+                    }
+                }
+                rf_win::signature::TrustedSignerReject::WrongPublisher { observed } => {
+                    UpdateRejectReason::WrongPublisher {
+                        binary: entry_name.clone(),
+                        expected: pinned_signer.to_string(),
+                        actual: observed.first().cloned().unwrap_or_default(),
+                    }
+                }
+            });
+        }
+    }
+
+    Ok(candidate_version)
+}
+/// AppUserModelID of the installed CE app.
+pub const APP_ID: &str = "ByAhmadAmmar.RustyFilesCE";
+
+/// Official CE GitHub repository for opt-in manual release checks (never auto-installs unsigned updates).
+pub const CE_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/byahmadammar/rustyfiles-ce/releases/latest";
+pub const CE_RELEASES_PAGE_URL: &str = "https://github.com/byahmadammar/rustyfiles-ce/releases";
+
+/// The id this copy's windows have on the taskbar: each portable root gets a distinct deterministic hash suffix
+/// so Upstream, Installed CE, Portable A, and Portable B never group together on the taskbar.
 pub fn window_app_id() -> &'static str {
-    if rf_win::portable::data_dir().is_some() { "velopack.rustyfiles.portable" } else { APP_ID }
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        if let Some(dir) = rf_win::portable::data_dir() {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            dir.to_string_lossy().to_lowercase().hash(&mut h);
+            format!("{APP_ID}.Portable.{:08x}", h.finish() as u32)
+        } else {
+            APP_ID.to_string()
+        }
+    })
+    .as_str()
+}
+
+/// Outcome of an opt-in manual check against `byahmadammar/rustyfiles-ce`.
+/// Unsigned builds are NEVER auto-installed; HTTPS checksum comparisons are never labeled "publisher-verified".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManualReleaseCheck {
+    pub latest_tag: String,
+    pub release_url: String,
+    pub is_newer: bool,
+    pub settings_backup: Option<std::path::PathBuf>,
+}
+
+/// Authoritative Community Enhanced product version (keeps locked `Cargo.toml` at `"1.3.1"`
+/// so `--locked --offline` builds retain `Cargo.lock` parity, A15).
+pub const CE_APP_VERSION: &str = "1.3.1-ce.1";
+
+/// Strict RFC SemVer 2.0.0 version parser/comparator with explicit CE version handling (A15):
+/// - Rejects leading zeros in `major`, `minor`, `patch`, and numeric prerelease identifiers.
+/// - Normalizes historical `ce-1.3.0-beta.N` == `1.3.0-ce.N` so `1.3.0-ce.1 < 1.3.0-ce.2 < 1.3.0-ce.3 < 1.3.0`.
+/// - Treats `-ce.<digits>` on `(major, minor, patch) >= (1, 3, 1)` as a Stable CE release
+///   (`is_prerelease() == false`, ordered `1.3.1-beta.N < 1.3.1 < 1.3.1-ce.1 < 1.3.1-ce.2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CeSemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub prerelease: Vec<String>,
+}
+
+fn has_leading_zero_digits(s: &str) -> bool {
+    s.len() > 1 && s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl CeSemVer {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let mut s = raw.trim();
+        let had_ce_prefix = if let Some(rest) = s.strip_prefix("ce-") {
+            s = rest;
+            true
+        } else {
+            false
+        };
+        if let Some(rest) = s.strip_prefix('v').or_else(|| s.strip_prefix('V')) {
+            s = rest;
+        }
+        // Reject double prefixes (`vv1.3.0`) or empty post-prefix strings.
+        if s.is_empty() || s.starts_with('v') || s.starts_with('V') {
+            return Err(format!("invalid SemVer tag: '{raw}'"));
+        }
+        // Strip optional build metadata (`+...`) per SemVer 2.0.0 §10.
+        let s = s.split('+').next().unwrap_or(s);
+        let (core, pre) = match s.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (s, None),
+        };
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.len() != 3
+            || parts.iter().any(|p| {
+                p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || has_leading_zero_digits(p)
+            })
+        {
+            return Err(format!("invalid SemVer tag: '{raw}'"));
+        }
+        let major = parts[0]
+            .parse::<u64>()
+            .map_err(|_| format!("invalid major version: '{raw}'"))?;
+        let minor = parts[1]
+            .parse::<u64>()
+            .map_err(|_| format!("invalid minor version: '{raw}'"))?;
+        let patch = parts[2]
+            .parse::<u64>()
+            .map_err(|_| format!("invalid patch version: '{raw}'"))?;
+        let mut prerelease = match pre {
+            None => Vec::new(),
+            Some(p) if p.is_empty() => {
+                return Err(format!("empty prerelease identifier in '{raw}'"));
+            }
+            Some(p) => {
+                let ids: Vec<String> = p.split('.').map(str::to_string).collect();
+                if ids.iter().any(|id| {
+                    id.is_empty()
+                        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        || has_leading_zero_digits(id)
+                }) {
+                    return Err(format!("invalid prerelease identifier in '{raw}'"));
+                }
+                ids
+            }
+        };
+        // Normalize project GitHub tag convention: `ce-1.3.0-beta.<N>` <-> `1.3.0-ce.<N>`.
+        // Keep other versions' `beta` identifiers untouched so `ce-1.3.1-beta.2 < 1.3.1-beta.10`.
+        if had_ce_prefix
+            && major == 1
+            && minor == 3
+            && patch == 0
+            && prerelease.len() == 2
+            && prerelease[0].eq_ignore_ascii_case("beta")
+            && prerelease[1].bytes().all(|b| b.is_ascii_digit())
+        {
+            prerelease[0] = "ce".to_string();
+        }
+        Ok(Self {
+            major,
+            minor,
+            patch,
+            prerelease,
+        })
+    }
+
+    /// Returns the numeric CE stable patch revision `N` when this version represents a
+    /// Stable Community Enhanced release (`(major, minor, patch) >= (1, 3, 1)` with
+    /// prerelease identifiers `["ce", "<digits>"]`). Historical `1.3.0-ce.N` releases
+    /// return `None` so they remain classified as beta/prerelease.
+    fn ce_stable_revision(&self) -> Option<u64> {
+        if (self.major, self.minor, self.patch) >= (1, 3, 1)
+            && self.prerelease.len() == 2
+            && self.prerelease[0] == "ce"
+            && self.prerelease[1].bytes().all(|b| b.is_ascii_digit())
+        {
+            self.prerelease[1].parse::<u64>().ok()
+        } else {
+            None
+        }
+    }
+
+    pub fn is_prerelease(&self) -> bool {
+        !self.prerelease.is_empty() && self.ce_stable_revision().is_none()
+    }
+}
+
+impl Ord for CeSemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)) {
+            Ordering::Equal => {}
+            ord => return ord,
+        }
+        let classify = |v: &CeSemVer| -> (u8, Option<u64>) {
+            if let Some(rev) = v.ce_stable_revision() {
+                (2, Some(rev))
+            } else if v.prerelease.is_empty() {
+                (1, None)
+            } else {
+                (0, None)
+            }
+        };
+        let (ra, rev_a) = classify(self);
+        let (rb, rev_b) = classify(other);
+        match ra.cmp(&rb) {
+            Ordering::Equal => {}
+            ord => return ord,
+        }
+        match (ra, rev_a, rev_b) {
+            (2, Some(a), Some(b)) => a.cmp(&b),
+            (1, _, _) => Ordering::Equal,
+            _ => {
+                for (a, b) in self.prerelease.iter().zip(other.prerelease.iter()) {
+                    let a_num = a.parse::<u64>().ok();
+                    let b_num = b.parse::<u64>().ok();
+                    let ord = match (a_num, b_num) {
+                        (Some(x), Some(y)) => x.cmp(&y),
+                        (Some(_), None) => Ordering::Less,
+                        (None, Some(_)) => Ordering::Greater,
+                        (None, None) => a.cmp(b),
+                    };
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                self.prerelease.len().cmp(&other.prerelease.len())
+            }
+        }
+    }
+}
+
+impl PartialOrd for CeSemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Evaluates whether `candidate_tag` is strictly newer than `current_version` under SemVer 2.0.0
+/// and channel filtering (`allow_prerelease = false` skips beta/rc tags).
+pub fn evaluate_ce_release_tag(
+    current_version: &str,
+    candidate_tag: &str,
+    allow_prerelease: bool,
+) -> Result<bool, String> {
+    let cur = CeSemVer::parse(current_version)?;
+    let cand = CeSemVer::parse(candidate_tag)?;
+    if cand.is_prerelease() && !allow_prerelease {
+        return Ok(false);
+    }
+    Ok(cand > cur)
+}
+
+/// Evaluates a GitHub Releases API JSON response (single release object OR array of releases)
+/// offline against `current_version` and channel selection `allow_prerelease` (A15).
+pub fn evaluate_ce_releases_feed_json(
+    json_body: &str,
+    current_version: &str,
+    allow_prerelease: bool,
+) -> Result<ManualReleaseCheck, String> {
+    let cur = CeSemVer::parse(current_version)?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(json_body).map_err(|e| format!("Invalid release JSON: {e}"))?;
+    let candidates: Vec<&serde_json::Value> = if let Some(arr) = parsed.as_array() {
+        arr.iter().collect()
+    } else {
+        vec![&parsed]
+    };
+    let mut best: Option<(CeSemVer, String, String)> = None;
+    for rel in candidates {
+        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let Some(tag) = rel
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            continue;
+        };
+        let Ok(ver) = CeSemVer::parse(tag) else {
+            continue;
+        };
+        let api_pre = rel
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if (api_pre || ver.is_prerelease()) && !allow_prerelease {
+            continue;
+        }
+        let url = rel
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .filter(|u| u.starts_with(CE_RELEASES_PAGE_URL))
+            .unwrap_or(CE_RELEASES_PAGE_URL)
+            .to_string();
+        if best.as_ref().is_none_or(|(b, _, _)| ver > *b) {
+            best = Some((ver, tag.to_string(), url));
+        }
+    }
+    let Some((best_ver, latest_tag, release_url)) = best else {
+        return Err("No valid matching release found for selected channel".into());
+    };
+    Ok(ManualReleaseCheck {
+        latest_tag,
+        release_url,
+        is_newer: best_ver > cur,
+        settings_backup: None,
+    })
+}
+
+/// Performs an opt-in manual release check against GitHub Releases for `byahmadammar/rustyfiles-ce`,
+/// taking a rolling snapshot of `settings.toml` first. Uses strict SemVer 2.0.0 ordering (`>`),
+/// never downloads or installs unsigned binaries.
+pub fn check_ce_release_manual_for_channel(
+    allow_prerelease: bool,
+) -> Result<ManualReleaseCheck, String> {
+    let settings_backup = crate::backups::snapshot_now("pre-update-check")
+        .ok()
+        .flatten();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .build()
+        .into();
+    let url = if allow_prerelease {
+        "https://api.github.com/repos/byahmadammar/rustyfiles-ce/releases?per_page=20"
+    } else {
+        CE_RELEASES_API_URL
+    };
+    let body = agent
+        .get(url)
+        .header("User-Agent", "RustyFilesCE")
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("Release check failed: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Failed reading release metadata: {e}"))?;
+    let mut res = evaluate_ce_releases_feed_json(&body, CE_APP_VERSION, allow_prerelease)?;
+    res.settings_backup = settings_backup;
+    Ok(res)
+}
+
+pub fn check_ce_release_manual() -> Result<ManualReleaseCheck, String> {
+    let allow_beta = BETAS.load(std::sync::atomic::Ordering::Relaxed);
+    check_ce_release_manual_for_channel(allow_beta)
+}
+
+/// Runs the opt-in manual CE release check and updates the UI state without ever downloading or installing unsigned binaries.
+pub fn run_manual_release_check() {
+    set(State::Checking);
+    match check_ce_release_manual() {
+        Ok(res) if res.is_newer => set(State::Available(res.latest_tag)),
+        Ok(_) => set(State::UpToDate),
+        Err(err) => set(State::Failed(err)),
+    }
 }
 
 /// Whether a process started with this first argument may apply a waiting update as it starts. Velopack does that before any code
@@ -36,7 +775,12 @@ pub fn window_app_id() -> &'static str {
 /// can send what it writes under %LOCALAPPDATA% to the package's private folder while what it deletes there is really deleted: the
 /// update from 1.1.5 to 1.1.6 removed the installed `current` and put the new one where only that package sees it, and rustyfiles was
 /// gone after the next restart.
-pub fn applies_update_at_start(first_arg: Option<&str>, packaged: bool, pending: Option<&str>, dismissed: Option<&str>) -> bool {
+pub fn applies_update_at_start(
+    first_arg: Option<&str>,
+    packaged: bool,
+    pending: Option<&str>,
+    dismissed: Option<&str>,
+) -> bool {
     if packaged {
         return false;
     }
@@ -53,15 +797,16 @@ pub fn applies_update_at_start(first_arg: Option<&str>, packaged: bool, pending:
 }
 
 /// First thing in `main`: Velopack's install / update / uninstall hooks run here and exit.
+/// Community Enhanced Edition disables silent auto-apply on startup and disables automatic
+/// COM Open/Save dialog hijacking on install (must be explicitly enabled by the user).
 pub fn startup() {
-    let first = std::env::args().nth(1);
-    // one value only: the settings are loaded properly later, with their side effects (a full parse here also delayed every forwarded launch)
-    let dismissed = crate::settings::Settings::dismissed_update_only();
-    let pending = dismissed.as_ref().and_then(|_| manager()).and_then(|um| um.get_update_pending_restart()).map(|asset| asset.Version);
+    let _first = std::env::args().nth(1);
     VelopackApp::build()
-        .set_auto_apply_on_startup(applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
-        // (an install registers nothing new by itself: what a new install may take over is asked in its first window, `ask_first_start`)
-        .on_after_install_fast_callback(|_| after_install_or_update())
+        .set_auto_apply_on_startup(false)
+        // (an install registers nothing new by itself; CE requires explicit opt-in in Settings)
+        .on_after_install_fast_callback(|_| {
+            after_install_or_update();
+        })
         .on_after_update_fast_callback(|_| {
             after_install_or_update();
             remember_dialogs_turned_off();
@@ -70,31 +815,67 @@ pub fn startup() {
         .run();
 }
 
-/// Registrations that are on follow this install: the default file manager, DirectLook's start
-/// with Windows, and the Open/Save dialog DLL (a per-build copy).
+/// Registrations that are on for THIS exact CE installation follow an update: default file manager,
+/// sign-in startup entries, and the Open/Save dialog DLL copy. Never hijacks upstream RustyFiles or
+/// third-party handlers (`Astra 09`).
 fn after_install_or_update() {
-    let Ok(me) = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) else { return };
-    if rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES) {
-        let _ = rf_win::default_fm::enable(&me.display().to_string(), rf_win::default_fm::CLASSES);
+    let Ok(me) = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) else {
+        return;
+    };
+    let me_str = me.display().to_string();
+    if rf_win::default_fm::is_enabled_for(&me_str, rf_win::default_fm::CLASSES) {
+        if let Err(e) = rf_win::default_fm::enable(&me_str, rf_win::default_fm::CLASSES) {
+            log::error!("install/update: default_fm update failed: {e:#}");
+        }
     }
-    // the start at sign-in written by an older version opened a window: it starts in the background now
-    if rf_win::dialogs::starts_with_windows() {
-        let _ = rf_win::dialogs::set_start_with_windows(&me, true);
+    if rf_win::dialogs::starts_with_windows_in_for_exe(
+        rf_win::dialogs::RUN_KEY,
+        rf_win::dialogs::RUN_VALUE,
+        &me,
+    ) {
+        if let Err(e) = rf_win::dialogs::set_start_with_windows(&me, true) {
+            log::error!("install/update: startup Run update failed: {e:#}");
+        }
     }
-    if rf_win::dialogs::starts_with_windows_as("DirectLook") {
-        let _ = rf_win::dialogs::set_start_with_windows_as("DirectLook", &me.with_file_name("directlook.exe"), &["--background"], true);
+    let dl_exe = me.with_file_name("directlook.exe");
+    if rf_win::dialogs::starts_with_windows_in_for_exe(
+        rf_win::dialogs::RUN_KEY,
+        "DirectLookCE",
+        &dl_exe,
+    ) {
+        if let Err(e) = rf_win::dialogs::set_start_with_windows_as(
+            "DirectLookCE",
+            &dl_exe,
+            &["--background"],
+            true,
+        ) {
+            log::error!("install/update: DirectLookCE Run update failed: {e:#}");
+        }
     }
-    let _ = crate::dialog_registration(crate::DialogReg::Follow);
-    // the icon the user chose for rustyfiles' shortcuts (the update wrote them with the default)
+    if let Err(e) = crate::dialog_registration(crate::DialogReg::Follow) {
+        log::error!("install/update: dialog_registration Follow failed: {e:#}");
+    }
     if let Some(icon) = crate::settings::Settings::load().app_icon {
         rf_win::shell::ensure_com();
         rf_win::app_icon::apply(Some(&icon));
     }
 }
 
+/// Community Enhanced Edition never enables Open/Save COM dialog interception automatically on install;
+/// explicit user opt-in in Settings is always required.
+#[allow(dead_code)]
+fn dialogs_on_by_default() {}
+
+/// Community Enhanced Edition requires explicit user opt-in before hooking COM Open/Save dialogs.
+#[allow(dead_code)]
+fn turns_dialogs_on(_already_on: bool, _turned_off_by_hand: bool) -> bool {
+    false
+}
+
 /// Whether the first start's question has rustyfiles' Open/Save dialogs ticked: when they are off and it was not the user who
 /// turned them off (the mark of `crate::set_file_dialogs`, issue 3007). Until 1.3.0 an install turned them on by itself in these
 /// cases; see [`ask_first_start`] for why it asks now.
+#[allow(dead_code)]
 fn ticks_dialogs(already_on: bool, turned_off_by_hand: bool) -> bool {
     !already_on && !turned_off_by_hand
 }
@@ -107,34 +888,93 @@ fn remember_dialogs_turned_off() {
     }
 }
 
-/// Everything rustyfiles changed in Windows goes back (settings in %APPDATA% stay).
+/// Restores or removes ONLY unchanged registrations owned by `exe` across `classes_root`,
+/// `run_key_path`, and `winlogon_key_path`, surfacing every cleanup error (`Astra 09`).
+pub fn run_ce_uninstall_registry_cleanup(
+    exe: &Path,
+    classes_root: &str,
+    run_key_path: &str,
+    winlogon_key_path: &str,
+    may_spawn_explorer: bool,
+) -> anyhow::Result<()> {
+    let exe_str = exe.display().to_string();
+    let mut errors: Vec<String> = Vec::new();
+
+    if let Err(e) = rf_win::default_fm::disable_for(&exe_str, classes_root) {
+        errors.push(format!("default_fm cleanup: {e:#}"));
+    }
+    if let Err(e) = rf_win::dialog_reg::disable_for_owner(&exe_str, classes_root) {
+        errors.push(format!("dialog_reg cleanup: {e:#}"));
+    }
+    let guard = exe.with_file_name(rf_win::shell_switch::GUARD_FILE);
+    match rf_win::shell_switch::undo_for_uninstall_in(&guard, winlogon_key_path, may_spawn_explorer)
+    {
+        Ok(true) => log::info!("uninstall: the Windows shell was given back to Explorer"),
+        Ok(false) => {}
+        Err(e) => errors.push(format!("shell_switch cleanup: {e:#}")),
+    }
+    let dl_exe = exe.with_file_name("directlook.exe");
+    if let Err(e) =
+        rf_win::dialogs::set_run_value_in_for_exe(run_key_path, "DirectLookCE", &dl_exe, &[], false)
+    {
+        errors.push(format!("DirectLookCE Run cleanup: {e:#}"));
+    }
+    if let Err(e) = rf_win::dialogs::set_run_value_in_for_exe(
+        run_key_path,
+        rf_win::dialogs::RUN_VALUE,
+        exe,
+        &[],
+        false,
+    ) {
+        errors.push(format!("RustyFilesCE Run cleanup: {e:#}"));
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{}", errors.join("; "))
+    }
+}
+
+/// Everything THIS exact CE install changed in Windows goes back (settings in %APPDATA% stay),
+/// preserving upstream RustyFiles and any user-changed handlers, and logging any cleanup error.
 fn before_uninstall() {
-    let classes = rf_win::default_fm::CLASSES;
-    if rf_win::default_fm::is_enabled(classes) {
-        let _ = rf_win::default_fm::disable(classes);
+    if let Ok(me) = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) {
+        let had_ce_run = rf_win::dialogs::starts_with_windows_in_for_exe(
+            rf_win::dialogs::RUN_KEY,
+            rf_win::dialogs::RUN_VALUE,
+            &me,
+        );
+        if let Err(e) = run_ce_uninstall_registry_cleanup(
+            &me,
+            rf_win::default_fm::CLASSES,
+            rf_win::dialogs::RUN_KEY,
+            rf_win::shell_switch::WINLOGON,
+            true,
+        ) {
+            log::error!("uninstall: registry cleanup encountered errors: {e:#}");
+        }
+        if had_ce_run {
+            if let Err(e) = rf_win::dialogs::set_sign_in_task(&me, false) {
+                log::warn!("uninstall: sign-in task removal failed: {e}");
+            }
+        }
+    } else {
+        log::error!("uninstall: current_exe unavailable; skipping path-owned registry cleanup");
     }
-    let _ = rf_win::dialog_reg::disable(rf_win::dialog_reg::CLASSES);
-    // "rustyfiles as the Windows shell": the next sign-in starts Explorer again, and so does this session when we were its shell
-    // (issue 1086: the value stayed and named a file the uninstall had deleted)
-    if rf_win::shell_switch::undo_for_uninstall() {
-        log::info!("uninstall: the Windows shell was given back to Explorer");
-    }
-    let none = Path::new("");
-    let _ = rf_win::dialogs::set_start_with_windows_as("DirectLook", none, &[], false);
-    let _ = rf_win::dialogs::set_start_with_windows(none, false);
-    // Explorer's auto-hide, if the Dock turned it on, back to the user's own value
     if let Some(dir) = crate::settings::path().and_then(|p| p.parent().map(Path::to_path_buf)) {
         rf_win::taskbar_autohide::release(&dir);
     }
-    // DirectLook holds its exe open
-    rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
+    rf_win::single_instance::send_to(
+        &crate::look::ipc::app_name(),
+        &crate::look::ipc::Msg::Quit.encode(),
+    );
     std::thread::sleep(Duration::from_millis(500));
-    // and so does a running dock (a process of its own that outlives rustyfiles' window)
     crate::dock::control::stop_for_update();
-    // The add-ons live beside rustyfiles' folder, so the uninstall would leave them (see `addons::root`): HyperDownload's browser
-    // and "Open with" entries go first, while its program is there, then the folder (what a running add-on holds stays).
     crate::hyperdownload::unregister_host();
-    if let Some(root) = crate::addons::root().filter(|r| !r.starts_with(crate::settings::local_data_dir().unwrap_or_default())) {
+    if let Some(root) = crate::addons::root()
+        .filter(|r| !r.starts_with(crate::settings::local_data_dir().unwrap_or_default()))
+    {
         let _ = std::fs::remove_dir_all(root);
     }
 }
@@ -172,7 +1012,11 @@ pub const IMPORTANT_MARK: &str = "<!-- rustyfiles: important -->";
 
 /// Whether the downloaded `version` brings an important fix.
 pub fn is_important(version: &str) -> bool {
-    IMPORTANT.lock().unwrap_or_else(|p| p.into_inner()).as_deref() == Some(version)
+    IMPORTANT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_deref()
+        == Some(version)
 }
 
 /// "0.8.7", "v0.8.7", "0.8.7-beta.1" as numbers (a pre-release counts as its version).
@@ -185,8 +1029,12 @@ fn version_parts(s: &str) -> Option<(u64, u64, u64)> {
 /// Whether one of `releases` (tag, notes) newer than `current` and not newer than `target` carries [`IMPORTANT_MARK`]: a copy that
 /// skipped several releases is told when any of them was important.
 fn any_important(releases: &[(String, String)], current: &str, target: &str) -> bool {
-    let (Some(cur), Some(tgt)) = (version_parts(current), version_parts(target)) else { return false };
-    releases.iter().any(|(tag, notes)| version_parts(tag).is_some_and(|v| v > cur && v <= tgt) && notes.contains(IMPORTANT_MARK))
+    let (Some(cur), Some(tgt)) = (version_parts(current), version_parts(target)) else {
+        return false;
+    };
+    releases.iter().any(|(tag, notes)| {
+        version_parts(tag).is_some_and(|v| v > cur && v <= tgt) && notes.contains(IMPORTANT_MARK)
+    })
 }
 
 /// The waiting version whose release notes were already read by [`learn_importance`].
@@ -196,11 +1044,21 @@ static IMPORTANCE_LEARNED: Mutex<Option<String>> = Mutex::new(None);
 /// when an update was downloaded; on any failure the update is an ordinary one. Blocking. The same waiting version is asked about
 /// once. Every check used to spend one more GitHub call on notes it had already read (issue 3701).
 fn learn_importance(target: &str) {
-    if IMPORTANCE_LEARNED.lock().unwrap_or_else(|p| p.into_inner()).as_deref() == Some(target) {
+    if IMPORTANCE_LEARNED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_deref()
+        == Some(target)
+    {
         return;
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build().into();
-    let api = REPO.replace("https://github.com/", "https://api.github.com/repos/") + "/releases?per_page=15";
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(8)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let api = REPO.replace("https://github.com/", "https://api.github.com/repos/")
+        + "/releases?per_page=15";
     let answer = agent
         .get(api)
         .header("User-Agent", format!("rustyfiles/{}", version()))
@@ -216,7 +1074,12 @@ fn learn_importance(target: &str) {
         .unwrap_or_default()
         .into_iter()
         .filter(|r| !r["draft"].as_bool().unwrap_or(false))
-        .filter_map(|r| Some((r["tag_name"].as_str()?.to_string(), r["body"].as_str().unwrap_or("").to_string())))
+        .filter_map(|r| {
+            Some((
+                r["tag_name"].as_str()?.to_string(),
+                r["body"].as_str().unwrap_or("").to_string(),
+            ))
+        })
         .collect();
     let important = any_important(&releases, &version(), target);
     if important {
@@ -288,9 +1151,18 @@ pub fn set_beta_updates(on: bool) {
     BETAS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether a version is a beta: it has a pre-release part ("0.7.0-beta.1"; build metadata after a plus does not count). Pure.
+/// Whether a version is a beta: it has a pre-release part ("0.7.0-beta.1"; build metadata after a plus does not count).
+/// A `-ce.<digits>` suffix on `(major, minor, patch) >= (1, 3, 1)` identifies a Stable CE release, not a beta,
+/// while historical `1.3.0-ce.*` builds remain betas. Pure.
 pub fn is_beta(version: &str) -> bool {
-    version.split('+').next().unwrap_or("").contains('-')
+    let trimmed = version.split('+').next().unwrap_or("").trim();
+    if !trimmed.contains('-') {
+        return false;
+    }
+    if let Ok(parsed) = CeSemVer::parse(trimmed) {
+        return parsed.is_prerelease();
+    }
+    true
 }
 
 /// Whether a copy looks at GitHub's PRE-RELEASES too. A beta is published as a pre-release, which the update source leaves out
@@ -301,17 +1173,31 @@ pub fn takes_betas(switch_on: bool, this_version: &str) -> bool {
     switch_on || is_beta(this_version)
 }
 
+fn manager_and_feed() -> Option<(UpdateManager, String)> {
+    let repo = configured_update_feed()?;
+    let betas = takes_betas(
+        BETAS.load(std::sync::atomic::Ordering::Relaxed),
+        CE_APP_VERSION,
+    );
+    let um = UpdateManager::new(GithubSource::new(&repo, None, betas), None, None).ok()?;
+    Some((um, repo))
+}
+
 fn manager() -> Option<UpdateManager> {
-    let betas = takes_betas(BETAS.load(std::sync::atomic::Ordering::Relaxed), env!("CARGO_PKG_VERSION"));
-    UpdateManager::new(GithubSource::new(REPO, None, betas), None, None).ok()
+    manager_and_feed().map(|(um, _)| um)
 }
 
 /// This build's version (Velopack's when installed, else the crate's). Read once.
 /// "0.1.0 · b241ace · 2026.11.08 02:40": the version, the commit and when it was built. The year stands first so the day and the
 /// month cannot be swapped when the stamp is read (issue 1943).
 pub fn version_full() -> String {
-    let built = env!("RUSTYFILES_BUILT").parse::<i64>().ok().and_then(|s| chrono::DateTime::from_timestamp(s, 0));
-    let when = built.map(|t| build_stamp(&t.with_timezone(&chrono::Local))).unwrap_or_default();
+    let built = env!("RUSTYFILES_BUILT")
+        .parse::<i64>()
+        .ok()
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0));
+    let when = built
+        .map(|t| build_stamp(&t.with_timezone(&chrono::Local)))
+        .unwrap_or_default();
     format!("{} · {} · {when}", version(), env!("RUSTYFILES_COMMIT"))
 }
 
@@ -324,7 +1210,12 @@ where
 
 pub fn version() -> String {
     static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    V.get_or_init(|| manager().map(|m| m.get_current_version_as_string()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())).clone()
+    V.get_or_init(|| {
+        manager()
+            .map(|m| m.get_current_version_as_string())
+            .unwrap_or_else(|| CE_APP_VERSION.to_string())
+    })
+    .clone()
 }
 
 /// Whether the difference packages between the installed version and the newest one are less to download than the full package.
@@ -338,7 +1229,9 @@ pub fn version() -> String {
 /// older than those would download the whole chain, fail to patch (the first delta is not made from its version) and then download
 /// the full package as well. With this rule nobody downloads more than the full package, and nobody more than before.
 pub fn deltas_are_the_smaller_download(deltas: &[u64], full: u64) -> bool {
-    let sum = deltas.iter().fold(0u64, |all, one| all.saturating_add(*one));
+    let sum = deltas
+        .iter()
+        .fold(0u64, |all, one| all.saturating_add(*one));
     !deltas.is_empty() && sum < full
 }
 
@@ -349,7 +1242,10 @@ pub fn deltas_are_the_smaller_download(deltas: &[u64], full: u64) -> bool {
 const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Runs `f` on a thread of its own and gives up after `timeout`: `None` means it did not return in time, and its result is dropped.
-fn within<T: Send + 'static>(timeout: std::time::Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+fn within<T: Send + 'static>(
+    timeout: std::time::Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
@@ -378,12 +1274,27 @@ pub fn check_quietly(download: bool) {
 /// beats a pre-release of the same numbers ("1.1.5" over "1.1.5-beta.1"), then the pre-releases by their numbers. Pure.
 pub fn newer_than_waiting(target: &str, waiting: &str) -> bool {
     fn split(v: &str) -> (Vec<u64>, Option<Vec<u64>>) {
-        let v = v.trim().trim_start_matches('v').split('+').next().unwrap_or("");
+        let v = v
+            .trim()
+            .trim_start_matches('v')
+            .split('+')
+            .next()
+            .unwrap_or("");
         let (core, pre) = match v.split_once('-') {
             Some((c, p)) => (c, Some(p)),
             None => (v, None),
         };
-        let nums = |s: &str| s.split(['.', '-']).map(|p| p.chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0)).collect::<Vec<u64>>();
+        let nums = |s: &str| {
+            s.split(['.', '-'])
+                .map(|p| {
+                    p.chars()
+                        .filter(char::is_ascii_digit)
+                        .collect::<String>()
+                        .parse()
+                        .unwrap_or(0)
+                })
+                .collect::<Vec<u64>>()
+        };
         let mut c = nums(core);
         c.resize(3, 0);
         (c, pre.map(nums))
@@ -413,7 +1324,10 @@ fn is_rate_limit(error: &str) -> bool {
 }
 
 /// The wait still left after a rate limit answer at `limited_at`. Pure.
-fn rate_limit_left(limited_at: Option<std::time::Instant>, now: std::time::Instant) -> Option<Duration> {
+fn rate_limit_left(
+    limited_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<Duration> {
     let left = RATE_LIMIT_WAIT.checked_sub(now.duration_since(limited_at?))?;
     (!left.is_zero()).then_some(left)
 }
@@ -448,16 +1362,24 @@ fn check_with(download: bool, quiet: bool) {
     let waiting = um.get_update_pending_restart();
     let keep_waiting = |why: &str| match &waiting {
         Some(ready) => {
-            log::info!("update: {why}; {} still waits for the restart", ready.Version);
+            log::info!(
+                "update: {why}; {} still waits for the restart",
+                ready.Version
+            );
             set(State::Ready(ready.Version.clone()));
             true
         }
         None => false,
     };
-    if let Some(left) = rate_limit_left(*RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()), std::time::Instant::now()) {
+    if let Some(left) = rate_limit_left(
+        *RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()),
+        std::time::Instant::now(),
+    ) {
         let minutes = left.as_secs().div_ceil(60);
         if !keep_waiting("the GitHub rate limit wait is still running") {
-            set(State::Failed(format!("GitHub rate limit reached. Try again in about {minutes} minutes.")));
+            set(State::Failed(format!(
+                "GitHub rate limit reached. Try again in about {minutes} minutes."
+            )));
         }
         return;
     }
@@ -470,15 +1392,24 @@ fn check_with(download: bool, quiet: bool) {
     let asking = um.clone();
     match within(CHECK_TIMEOUT, move || asking.check_for_updates()) {
         Some(Ok(UpdateCheck::UpdateAvailable(info)))
-            if waiting.as_ref().is_some_and(|ready| !newer_than_waiting(&info.TargetFullRelease.Version, &ready.Version)) =>
+            if waiting.as_ref().is_some_and(|ready| {
+                !newer_than_waiting(&info.TargetFullRelease.Version, &ready.Version)
+            }) =>
         {
             keep_waiting("nothing newer in the feed");
         }
         Some(Ok(UpdateCheck::UpdateAvailable(mut info))) => {
             *RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()) = None;
             let deltas: Vec<u64> = info.DeltasToTarget.iter().map(|a| a.Size).collect();
-            if !deltas.is_empty() && !deltas_are_the_smaller_download(&deltas, info.TargetFullRelease.Size) {
-                log::info!("update: {} deltas ({:?} bytes) against a full package of {} bytes: taking the full one", deltas.len(), deltas, info.TargetFullRelease.Size);
+            if !deltas.is_empty()
+                && !deltas_are_the_smaller_download(&deltas, info.TargetFullRelease.Size)
+            {
+                log::info!(
+                    "update: {} deltas ({:?} bytes) against a full package of {} bytes: taking the full one",
+                    deltas.len(),
+                    deltas,
+                    info.TargetFullRelease.Size
+                );
                 info.DeltasToTarget.clear();
                 info.BaseRelease = None;
             }
@@ -498,7 +1429,8 @@ fn check_with(download: bool, quiet: bool) {
         }
         Some(Err(e)) => {
             if is_rate_limit(&e.to_string()) {
-                *RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
+                *RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(std::time::Instant::now());
             }
             if !keep_waiting(&format!("the check failed ({e})")) {
                 set(State::Failed(e.to_string()))
@@ -506,7 +1438,9 @@ fn check_with(download: bool, quiet: bool) {
         }
         None => {
             if !keep_waiting("GitHub did not answer") {
-                set(State::Failed("GitHub did not answer within 20 seconds; check the connection".into()))
+                set(State::Failed(
+                    "GitHub did not answer within 20 seconds; check the connection".into(),
+                ))
             }
         }
     }
@@ -541,6 +1475,33 @@ fn fetch(um: &UpdateManager, info: UpdateInfo) {
     let _ = progress.join();
     match result {
         Ok(()) => {
+            let Some(feed_url) = configured_update_feed() else {
+                set(State::Failed(
+                    UpdateRejectReason::MissingPinnedFeed.to_string(),
+                ));
+                return;
+            };
+            let pkg_path = match um.package_path_for_asset(&info.TargetFullRelease) {
+                Ok(p) => p,
+                Err(e) => {
+                    set(State::Failed(e.to_string()));
+                    return;
+                }
+            };
+            let current = version();
+            let policy = UpdateTrustPolicy::runtime_default(&current);
+            if let Err(reason) = verify_update_package_before_use(
+                &pkg_path,
+                &feed_url,
+                &info.TargetFullRelease.SHA256,
+                &current,
+                &policy,
+            ) {
+                log::error!("update: rejecting fetched package {:?}: {reason}", pkg_path);
+                let _ = std::fs::remove_file(&pkg_path);
+                set(State::Failed(reason.to_string()));
+                return;
+            }
             *PENDING.lock().unwrap() = Some(info);
             learn_importance(&v);
             set(State::Ready(v));
@@ -557,7 +1518,10 @@ pub fn spawn_checks(cx: &mut gpui_kit::App, changed: impl Fn(&mut gpui_kit::App)
     // the Store edition: the Store updates it, the checks below ask the Store (asked first, so that a test copy of the package says
     // so too)
     if rf_win::package::is_packaged() && !fake {
-        log::info!("store edition: package {}", rf_win::package::full_name().unwrap_or_default());
+        log::info!(
+            "store edition: package {}",
+            rf_win::package::full_name().unwrap_or_default()
+        );
         set(State::Store);
     }
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() && !fake {
@@ -578,7 +1542,9 @@ pub fn spawn_checks(cx: &mut gpui_kit::App, changed: impl Fn(&mut gpui_kit::App)
             if !auto {
                 continue;
             }
-            let run = cx.background_executor().spawn(async { check_quietly(true) });
+            let run = cx
+                .background_executor()
+                .spawn(async { check_quietly(true) });
             redraw_while_busy(cx).await;
             run.await;
             cx.update(|cx| changed(cx));
@@ -589,10 +1555,14 @@ pub fn spawn_checks(cx: &mut gpui_kit::App, changed: impl Fn(&mut gpui_kit::App)
 
 /// Redraws the windows a few times a second while a check or download runs (progress on About).
 pub async fn redraw_while_busy(cx: &mut gpui_kit::AsyncApp) {
-    cx.background_executor().timer(Duration::from_millis(50)).await;
+    cx.background_executor()
+        .timer(Duration::from_millis(50))
+        .await;
     while busy() {
         cx.update(|cx| cx.refresh_windows());
-        cx.background_executor().timer(Duration::from_millis(150)).await;
+        cx.background_executor()
+            .timer(Duration::from_millis(150))
+            .await;
     }
     cx.update(|cx| cx.refresh_windows());
 }
@@ -616,12 +1586,10 @@ pub fn restart_to_update() {
         log::warn!("update: not applied, this process runs inside the package {package}");
         return;
     }
-    let Some(um) = manager() else { return };
+    let Some((um, feed_url)) = manager_and_feed() else {
+        return;
+    };
     let pending = PENDING.lock().unwrap().clone();
-    rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
-    std::thread::sleep(Duration::from_millis(300));
-    // the dock is its own process and holds the exe open too; the new version's start brings it back
-    crate::dock::control::stop_for_update();
     let asset = match pending {
         Some(info) => info.TargetFullRelease.clone(),
         None => match um.get_update_pending_restart() {
@@ -629,6 +1597,32 @@ pub fn restart_to_update() {
             None => return,
         },
     };
+    let pkg_path = match um.package_path_for_asset(&asset) {
+        Ok(p) => p,
+        Err(e) => {
+            set(State::Failed(e.to_string()));
+            return;
+        }
+    };
+    let current = version();
+    let policy = UpdateTrustPolicy::runtime_default(&current);
+    if let Err(reason) =
+        verify_update_package_before_use(&pkg_path, &feed_url, &asset.SHA256, &current, &policy)
+    {
+        log::error!(
+            "update: refusing to apply unverified cached package {:?}: {reason}",
+            pkg_path
+        );
+        set(State::Failed(reason.to_string()));
+        return;
+    }
+    rf_win::single_instance::send_to(
+        &crate::look::ipc::app_name(),
+        &crate::look::ipc::Msg::Quit.encode(),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    // the dock is its own process and holds the exe open too; the new version's start brings it back
+    crate::dock::control::stop_for_update();
     // our window with the installer's logo while Velopack applies the update silently (its own
     // box is a plain progress dialog); Velopack's box when that window couldn't start
     let splash = crate::update_splash::launch();
@@ -647,10 +1641,9 @@ pub fn restart_to_update() {
     }
 }
 
-/// The one-time "star it on GitHub" strip: after a week and 30 starts, until answered.
-pub fn star_due(s: &crate::settings::Settings) -> bool {
-    let now = chrono::Utc::now().timestamp_millis();
-    !s.star_asked && s.first_start_ms > 0 && s.starts >= 30 && now - s.first_start_ms >= 7 * 24 * 3600 * 1000
+/// Community Enhanced Edition suppresses unsolicited "star on GitHub" banners.
+pub fn star_due(_s: &crate::settings::Settings) -> bool {
+    false
 }
 
 /// Where a coffee is bought (the README's button).
@@ -658,12 +1651,12 @@ pub const DONATE: &str = "https://www.buymeacoffee.com/ozerguzel";
 
 const DAY_MS: i64 = 24 * 3600 * 1000;
 
-/// The "buy me a coffee" strip: after two weeks and 40 starts, then again some weeks after each
-/// answer, until turned off. Never on the same day as the star strip.
-pub fn donate_due(s: &crate::settings::Settings) -> bool {
-    donate_due_at(s, chrono::Utc::now().timestamp_millis())
+/// Community Enhanced Edition suppresses unsolicited donation banners.
+pub fn donate_due(_s: &crate::settings::Settings) -> bool {
+    false
 }
 
+#[cfg(test)]
 fn donate_due_at(s: &crate::settings::Settings, now: i64) -> bool {
     if s.donate_never || star_due(s) || s.first_start_ms == 0 {
         return false;
@@ -683,7 +1676,10 @@ const COUNT_FIXED_MS: i64 = 1_797_724_800_000;
 /// and could not reach the 40 starts. It gets the strip once without them (the user, 2026-12-19); after its answer the usual rule
 /// holds, with a count that moves again. An install made after the fix is not one of these.
 fn stuck_count_due(s: &crate::settings::Settings, now: i64) -> bool {
-    s.donate_seen == 0 && s.run_in_background && s.first_start_ms < COUNT_FIXED_MS && now >= s.first_start_ms + 14 * DAY_MS
+    s.donate_seen == 0
+        && s.run_in_background
+        && s.first_start_ms < COUNT_FIXED_MS
+        && now >= s.first_start_ms + 14 * DAY_MS
 }
 
 /// How long the strip stays away after an answer: longer after a coffee than after "later".
@@ -728,10 +1724,20 @@ fn window_counts_as_a_start(test_copy: bool, start_just_counted: bool) -> bool {
 /// as a second tab never was.
 pub fn count_window_from_none(cx: &mut gpui_kit::App) {
     let test_copy = std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some();
-    if !window_counts_as_a_start(test_copy, START_COUNTED.swap(false, std::sync::atomic::Ordering::Relaxed)) {
+    if !window_counts_as_a_start(
+        test_copy,
+        START_COUNTED.swap(false, std::sync::atomic::Ordering::Relaxed),
+    ) {
         return;
     }
     crate::settings::update(cx, |s| s.starts = s.starts.saturating_add(1));
+}
+
+/// Community Enhanced Edition never hijacks Windows File Explorer or `catch_explorer_windows` automatically
+/// on first start; making RustyFiles the default file manager requires explicit user opt-in in Settings.
+#[allow(dead_code)]
+fn takes_over_at_first_start(_portable: bool, _other_handler: bool) -> bool {
+    false
 }
 
 /// Whether the first start asks to take over folders: not for a portable copy (it leaves the registry alone), not when another
@@ -764,17 +1770,27 @@ pub fn ask_first_start(cx: &mut gpui_kit::App) {
         // let the window settle first, as the question about an interrupted copy does
         std::thread::sleep(Duration::from_millis(700));
         let classes = rf_win::default_fm::CLASSES;
-        let other = rf_win::default_fm::other_folder_handler(classes).is_some_and(|o| o.program_exists);
-        if !asks_at_first_start(portable, other, rf_win::package::is_packaged()) || rf_win::default_fm::is_enabled(classes) {
+        let other =
+            rf_win::default_fm::other_folder_handler(classes).is_some_and(|o| o.program_exists);
+        if !asks_at_first_start(portable, other, rf_win::package::is_packaged())
+            || rf_win::default_fm::is_enabled(classes)
+        {
             return None;
         }
-        Some(ticks_dialogs(rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES), crate::file_dialogs_turned_off_by_hand()))
+        Some(ticks_dialogs(
+            rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES),
+            crate::file_dialogs_turned_off_by_hand(),
+        ))
     });
     cx.spawn(async move |cx| {
         let Some(dialogs) = asks.await else { return };
         let _ = cx.update(|cx| {
-            let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) else { return };
-            let _ = w.update(cx, |_, window, cx| first_start_question(dialogs, window, cx));
+            let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) else {
+                return;
+            };
+            let _ = w.update(cx, |_, window, cx| {
+                first_start_question(dialogs, window, cx)
+            });
         });
     })
     .detach();
@@ -785,12 +1801,19 @@ fn first_start_question(dialogs: bool, window: &mut gpui_kit::Window, cx: &mut g
     let tick = std::rc::Rc::new(std::cell::Cell::new(dialogs));
     let picked = tick.clone();
     let yes = Button::new(crate::t!("Evet"), Kind::Primary, move |_, _, cx| {
-        log::warn!("first start: the user chose rustyfiles as the file manager (Open / Save dialogs: {})", picked.get());
+        log::warn!(
+            "first start: the user chose rustyfiles as the file manager (Open / Save dialogs: {})",
+            picked.get()
+        );
         crate::suggest::open_folders_in_rustyfiles(picked.get(), cx);
         Ok(())
     });
     let later = Button::new(crate::t!("Şimdi değil"), Kind::Normal, |_, _, _| Ok(()));
-    let check = Check { label: crate::t!("Aç / Kaydet pencerelerinde rustyfiles").into(), note: "".into(), on: tick };
+    let check = Check {
+        label: crate::t!("Aç / Kaydet pencerelerinde rustyfiles").into(),
+        note: "".into(),
+        on: tick,
+    };
     crate::prompt::show_with_checks(
         crate::t!("Klasörler rustyfiles'ta açılsın mı?"),
         Some(
@@ -817,17 +1840,35 @@ mod tests {
             ("status_center.rs", include_str!("status_center.rs")),
             ("workspace.rs", include_str!("workspace.rs")),
         ] {
-            assert!(!src.contains("spawn(crate::installer::restart_to_update)"), "{name} restarts without saving the session");
+            assert!(
+                !src.contains("spawn(crate::installer::restart_to_update)"),
+                "{name} restarts without saving the session"
+            );
             assert!(src.contains("restart_to_update_saving(cx)"), "{name}");
         }
     }
 
-    use super::{DAY_MS, RATE_LIMIT_WAIT, build_stamp, donate_answered, donate_due, is_beta, is_rate_limit, rate_limit_left, star_due, takes_betas, asks_at_first_start, ticks_dialogs, window_counts_as_a_start, within};
+    use super::{
+        DAY_MS, RATE_LIMIT_WAIT, asks_at_first_start, build_stamp, donate_answered, donate_due,
+        is_beta, is_rate_limit, rate_limit_left, star_due, takes_betas, takes_over_at_first_start,
+        ticks_dialogs, turns_dialogs_on, window_counts_as_a_start, within,
+    };
+
+    #[test]
+    fn an_install_never_turns_the_open_save_dialogs_on_without_explicit_opt_in() {
+        assert!(!turns_dialogs_on(false, false));
+        assert!(!turns_dialogs_on(false, true));
+        assert!(!turns_dialogs_on(true, false));
+        assert!(!turns_dialogs_on(true, true));
+    }
 
     #[test]
     fn the_first_question_ticks_the_open_save_dialogs_unless_the_user_turned_them_off() {
         assert!(ticks_dialogs(false, false), "a first install");
-        assert!(!ticks_dialogs(false, true), "someone who turned them off (issue 3007)");
+        assert!(
+            !ticks_dialogs(false, true),
+            "someone who turned them off (issue 3007)"
+        );
         assert!(!ticks_dialogs(true, false));
         assert!(!ticks_dialogs(true, true));
     }
@@ -842,15 +1883,521 @@ mod tests {
             &src[a..a + src[a..].find(to).unwrap_or_else(|| panic!("{to}"))]
         };
         let hooks = part("pub fn startup()", "fn after_install_or_update()");
-        assert!(!hooks.contains("DialogReg::Enable") && !hooks.contains("default_fm::enable"), "the install hook");
+        assert!(
+            !hooks.contains("DialogReg::Enable") && !hooks.contains("default_fm::enable"),
+            "the install hook"
+        );
         let first = part("pub fn count_start(", "fn first_start_question(");
-        assert!(!first.contains("default_fm::enable") && !first.contains("set_file_dialogs") && !first.contains("DialogReg::Enable"), "the first start");
+        assert!(
+            !first.contains("default_fm::enable")
+                && !first.contains("set_file_dialogs")
+                && !first.contains("DialogReg::Enable"),
+            "the first start"
+        );
     }
 
     #[test]
     fn the_build_stamp_reads_year_first() {
         let when = chrono::DateTime::from_timestamp(1_793_000_000, 0).unwrap();
         assert_eq!(build_stamp(&when), "2026.10.26 07:33");
+    }
+
+    /// Community Enhanced Edition never automatically takes over File Explorer on first start.
+    #[test]
+    fn the_first_start_never_takes_over_folders_without_explicit_opt_in() {
+        assert!(!takes_over_at_first_start(false, false));
+        assert!(!takes_over_at_first_start(true, false));
+        assert!(!takes_over_at_first_start(false, true));
+    }
+
+    #[test]
+    fn upstream_repo_is_rejected_as_community_update_feed_and_sha256_is_enforced() {
+        assert_eq!(
+            super::valid_community_update_repo("https://github.com/gelenmedya/rustyfiles"),
+            None
+        );
+        assert_eq!(
+            super::valid_community_update_repo("https://github.com/GELENMEDYA/RUSTYFILES/"),
+            None
+        );
+        assert_eq!(
+            super::valid_community_update_repo("http://insecure.example/repo"),
+            None
+        );
+        assert_eq!(
+            super::valid_community_update_repo(
+                "https://github.com/example-org/rustyfiles-community-edition/"
+            ),
+            Some("https://github.com/example-org/rustyfiles-community-edition".to_string())
+        );
+
+        let p = std::env::temp_dir().join(format!("rf-upd-sha-{}", std::process::id()));
+        std::fs::write(&p, b"community-edition-update-payload").unwrap();
+        use sha2::{Digest, Sha256};
+        let actual_hex: String = Sha256::digest(b"community-edition-update-payload")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(super::verify_package_sha256(&p, &actual_hex).is_ok());
+        assert!(super::verify_package_sha256(&p, &"0".repeat(64)).is_err());
+        assert!(super::verify_package_sha256(&p, "short").is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn build_store_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd_meta: Vec<(&str, u32, u32, u32)> = Vec::with_capacity(entries.len());
+        for &(name, data) in entries {
+            let local_off = out.len() as u32;
+            let crc = crc32_ieee(data);
+            let len = data.len() as u32;
+            let nb = name.as_bytes();
+            out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0x0800u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x0021u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(data);
+            cd_meta.push((name, crc, len, local_off));
+        }
+        let cd_off = out.len() as u32;
+        for (name, crc, len, local_off) in cd_meta {
+            let nb = name.as_bytes();
+            out.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0x0800u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x0021u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&local_off.to_le_bytes());
+            out.extend_from_slice(nb);
+        }
+        let cd_size = (out.len() as u32) - cd_off;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn nuspec_xml(id: &str, version: &str, main_exe: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">
+  <metadata>
+    <id>{id}</id>
+    <version>{version}</version>
+    <title>RustyFiles Community Enhanced</title>
+    <authors>Community</authors>
+    <description>Hardened edition</description>
+    <mainExe>{main_exe}</mainExe>
+    <os>win</os>
+    <machineArchitecture>x64</machineArchitecture>
+  </metadata>
+</package>"#
+        )
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn update_authenticity_enforces_pinned_signer_feed_product_rollback_and_cached_package_integrity()
+     {
+        use super::{
+            EXPECTED_UPDATE_PRODUCT_ID, PINNED_UPDATE_FEED, PINNED_UPDATE_SIGNER,
+            UpdateRejectReason, UpdateTrustPolicy, configured_update_feed_for_policy, manager,
+            verify_update_package_before_use,
+        };
+
+        assert_eq!(PINNED_UPDATE_SIGNER, None);
+        assert_eq!(PINNED_UPDATE_FEED, None);
+        let default_policy = UpdateTrustPolicy::runtime_default("1.3.0");
+        assert_eq!(
+            configured_update_feed_for_policy(
+                &default_policy,
+                Some("https://github.com/example-org/rustyfiles-ce")
+            ),
+            None
+        );
+        assert!(
+            manager().is_none(),
+            "runtime UpdateManager must stay disabled until signer + feed are pinned"
+        );
+
+        // Locate two distinct genuinely Authenticode-signed local PE binaries offline (works in Sandbox and dev workspace):
+        let mut ev_candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(env_ev) = std::env::var_os("RF_EVERYTHING_EXE") {
+            ev_candidates.push(std::path::PathBuf::from(env_ev));
+        }
+        ev_candidates.push(std::path::PathBuf::from(
+            r"C:\SandboxRun\everything\Everything.exe",
+        ));
+        if let Some(ws_root) = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(4)
+        {
+            ev_candidates.push(
+                ws_root
+                    .join("tools")
+                    .join("everything-portable")
+                    .join("Everything.exe"),
+            );
+        }
+        let ev_exe = ev_candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .expect("Everything.exe present in Sandbox or tools/everything-portable");
+        let ev_sig =
+            rf_win::signature::read(&ev_exe).expect("Everything.exe carries embedded signature");
+        assert_eq!(ev_sig.verdict, Ok(()));
+        let trusted_test_signer = ev_sig.list[0].signer.clone();
+        let ev_bytes = std::fs::read(&ev_exe).expect("read Everything.exe bytes");
+
+        let ms_candidates = [
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"C:\Windows\explorer.exe",
+            r"C:\Program Files\Windows Defender\MsMpEng.exe",
+            r"C:\Windows\System32\ntoskrnl.exe",
+        ];
+        let (ms_bytes, ms_signer) = ms_candidates
+            .iter()
+            .find_map(|p| {
+                let path = std::path::Path::new(p);
+                let sig = rf_win::signature::read(path)?;
+                if sig.verdict.is_ok()
+                    && !sig.list.is_empty()
+                    && sig.list[0].signer != trusted_test_signer
+                {
+                    let bytes = std::fs::read(path).ok()?;
+                    Some((bytes, sig.list[0].signer.clone()))
+                } else {
+                    None
+                }
+            })
+            .expect("at least one embedded Microsoft-signed PE binary on Windows");
+        assert_ne!(trusted_test_signer, ms_signer);
+
+        let dir = std::env::temp_dir().join(format!("rf-astra06-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pinned_feed = "https://github.com/example-org/rustyfiles-ce";
+        let pinned_policy = UpdateTrustPolicy {
+            pinned_signer: Some(trusted_test_signer.clone()),
+            pinned_feed_repo: Some(pinned_feed.to_string()),
+            expected_product_id: EXPECTED_UPDATE_PRODUCT_ID.to_string(),
+            allow_prerelease: false,
+        };
+        assert_eq!(
+            configured_update_feed_for_policy(
+                &pinned_policy,
+                Some("https://github.com/other-org/fork")
+            ),
+            None,
+            "env override differing from pinned feed must be refused"
+        );
+        assert_eq!(
+            configured_update_feed_for_policy(&pinned_policy, Some(pinned_feed)),
+            Some(pinned_feed.to_string())
+        );
+
+        let valid_nuspec = nuspec_xml(EXPECTED_UPDATE_PRODUCT_ID, "1.3.1", "rustyfiles.exe");
+        let valid_nupkg_bytes = build_store_zip(&[
+            ("RustyFilesCE.nuspec", valid_nuspec.as_bytes()),
+            ("lib/net45/rustyfiles.exe", &ev_bytes),
+        ]);
+        let valid_sha256 = sha256_hex(&valid_nupkg_bytes);
+        let valid_pkg = dir.join("RustyFilesCE-1.3.1-full.nupkg");
+        std::fs::write(&valid_pkg, &valid_nupkg_bytes).unwrap();
+
+        assert_eq!(
+            verify_update_package_before_use(
+                &valid_pkg,
+                pinned_feed,
+                &valid_sha256,
+                "1.3.0",
+                &pinned_policy
+            ),
+            Ok("1.3.1".to_string())
+        );
+
+        let mut no_signer_policy = pinned_policy.clone();
+        no_signer_policy.pinned_signer = None;
+        assert_eq!(
+            verify_update_package_before_use(
+                &valid_pkg,
+                pinned_feed,
+                &valid_sha256,
+                "1.3.0",
+                &no_signer_policy
+            ),
+            Err(UpdateRejectReason::MissingPinnedSigner)
+        );
+
+        assert!(matches!(
+            verify_update_package_before_use(
+                &valid_pkg,
+                "https://github.com/attacker-org/rustyfiles-ce",
+                &valid_sha256,
+                "1.3.0",
+                &pinned_policy
+            ),
+            Err(UpdateRejectReason::UntrustedFeed(_))
+        ));
+        assert!(matches!(
+            verify_update_package_before_use(
+                &valid_pkg,
+                "https://github.com/gelenmedya/rustyfiles",
+                &valid_sha256,
+                "1.3.0",
+                &pinned_policy
+            ),
+            Err(UpdateRejectReason::UntrustedFeed(_))
+        ));
+
+        let wrong_prod_nuspec = nuspec_xml("rustyfiles", "1.3.1", "rustyfiles.exe");
+        let wrong_prod_bytes = build_store_zip(&[
+            ("rustyfiles.nuspec", wrong_prod_nuspec.as_bytes()),
+            ("lib/net45/rustyfiles.exe", &ev_bytes),
+        ]);
+        let wrong_prod_sha = sha256_hex(&wrong_prod_bytes);
+        let wrong_prod_pkg = dir.join("wrong-prod.nupkg");
+        std::fs::write(&wrong_prod_pkg, &wrong_prod_bytes).unwrap();
+        assert_eq!(
+            verify_update_package_before_use(
+                &wrong_prod_pkg,
+                pinned_feed,
+                &wrong_prod_sha,
+                "1.3.0",
+                &pinned_policy
+            ),
+            Err(UpdateRejectReason::WrongProductId {
+                expected: EXPECTED_UPDATE_PRODUCT_ID.to_string(),
+                actual: "rustyfiles".to_string(),
+            })
+        );
+
+        assert_eq!(
+            verify_update_package_before_use(
+                &valid_pkg,
+                pinned_feed,
+                &valid_sha256,
+                "1.3.1",
+                &pinned_policy
+            ),
+            Err(UpdateRejectReason::VersionRollbackOrStale {
+                current: "1.3.1".into(),
+                candidate: "1.3.1".into(),
+            })
+        );
+        assert_eq!(
+            verify_update_package_before_use(
+                &valid_pkg,
+                pinned_feed,
+                &valid_sha256,
+                "1.3.2",
+                &pinned_policy
+            ),
+            Err(UpdateRejectReason::VersionRollbackOrStale {
+                current: "1.3.2".into(),
+                candidate: "1.3.1".into(),
+            })
+        );
+        let beta_nuspec = nuspec_xml(EXPECTED_UPDATE_PRODUCT_ID, "1.3.1-beta.1", "rustyfiles.exe");
+        let beta_bytes = build_store_zip(&[
+            ("RustyFilesCE.nuspec", beta_nuspec.as_bytes()),
+            ("lib/net45/rustyfiles.exe", &ev_bytes),
+        ]);
+        let beta_sha = sha256_hex(&beta_bytes);
+        let beta_pkg = dir.join("beta.nupkg");
+        std::fs::write(&beta_pkg, &beta_bytes).unwrap();
+        assert_eq!(
+            verify_update_package_before_use(
+                &beta_pkg,
+                pinned_feed,
+                &beta_sha,
+                "1.3.0",
+                &pinned_policy
+            ),
+            Err(UpdateRejectReason::UnexpectedPrerelease(
+                "1.3.1-beta.1".into()
+            ))
+        );
+
+        let trojan_stub_bytes = build_store_zip(&[
+            ("RustyFilesCE.nuspec", valid_nuspec.as_bytes()),
+            ("lib/net45/rustyfiles.exe", &ev_bytes),
+            (
+                "rustyfiles_ExecutionStub.exe",
+                b"MZ unsigned injected stub payload",
+            ),
+        ]);
+        let trojan_stub_sha = sha256_hex(&trojan_stub_bytes);
+        let trojan_stub_pkg = dir.join("unsigned-stub.nupkg");
+        std::fs::write(&trojan_stub_pkg, &trojan_stub_bytes).unwrap();
+        assert!(matches!(
+            verify_update_package_before_use(&trojan_stub_pkg, pinned_feed, &trojan_stub_sha, "1.3.0", &pinned_policy),
+            Err(UpdateRejectReason::UnsignedOrInvalidSignature { binary, .. }) if binary == "rustyfiles_ExecutionStub.exe"
+        ));
+
+        let wrong_signer_bytes = build_store_zip(&[
+            ("RustyFilesCE.nuspec", valid_nuspec.as_bytes()),
+            ("lib/net45/rustyfiles.exe", &ms_bytes),
+        ]);
+        let wrong_signer_sha = sha256_hex(&wrong_signer_bytes);
+        let wrong_signer_pkg = dir.join("wrong-signer.nupkg");
+        std::fs::write(&wrong_signer_pkg, &wrong_signer_bytes).unwrap();
+        assert_eq!(
+            verify_update_package_before_use(
+                &wrong_signer_pkg,
+                pinned_feed,
+                &wrong_signer_sha,
+                "1.3.0",
+                &pinned_policy
+            ),
+            Err(UpdateRejectReason::WrongPublisher {
+                binary: "lib/net45/rustyfiles.exe".into(),
+                expected: trusted_test_signer,
+                actual: ms_signer,
+            })
+        );
+
+        let cached_pkg = dir.join("cached-pending.nupkg");
+        std::fs::write(&cached_pkg, &valid_nupkg_bytes).unwrap();
+        assert!(
+            verify_update_package_before_use(
+                &cached_pkg,
+                pinned_feed,
+                &valid_sha256,
+                "1.3.0",
+                &pinned_policy
+            )
+            .is_ok()
+        );
+        std::fs::write(&cached_pkg, &wrong_signer_bytes).unwrap();
+        assert!(matches!(
+            verify_update_package_before_use(
+                &cached_pkg,
+                pinned_feed,
+                &valid_sha256,
+                "1.3.0",
+                &pinned_policy
+            ),
+            Err(UpdateRejectReason::DigestMismatch { .. })
+        ));
+        assert_eq!(
+            verify_update_package_before_use(&cached_pkg, pinned_feed, "", "1.3.0", &pinned_policy),
+            Err(UpdateRejectReason::InvalidDigestFormat)
+        );
+        let sha1_only_asset = velopack::VelopackAsset {
+            PackageId: EXPECTED_UPDATE_PRODUCT_ID.into(),
+            Version: "1.3.1".into(),
+            Type: "Full".into(),
+            FileName: "RustyFilesCE-1.3.1-full.nupkg".into(),
+            SHA1: "0000000000000000000000000000000000000000".into(),
+            SHA256: String::new(),
+            Size: valid_nupkg_bytes.len() as u64,
+            NotesMarkdown: String::new(),
+            NotesHtml: String::new(),
+        };
+        assert!(matches!(
+            velopack::UpdateManager::verify_package_checksum_strict(&valid_pkg, &sha1_only_asset),
+            Err(velopack::Error::ChecksumInvalid(_, expected, _)) if expected.contains("SHA256")
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn snapshot_hkcu_tree(root_path: &str) -> anyhow::Result<Vec<(String, Vec<(String, String)>)>> {
+        use windows_registry::CURRENT_USER;
+        fn walk(
+            base: &str,
+            rel: &str,
+            out: &mut Vec<(String, Vec<(String, String)>)>,
+        ) -> anyhow::Result<()> {
+            let full = if rel.is_empty() {
+                base.to_string()
+            } else {
+                format!(r"{base}\{rel}")
+            };
+            let k = CURRENT_USER
+                .open(&full)
+                .map_err(|e| anyhow::anyhow!("snapshot_hkcu_tree failed opening '{full}': {e}"))?;
+            let mut vals: Vec<(String, String)> = Vec::new();
+            let iter = k.values().map_err(|e| {
+                anyhow::anyhow!("snapshot_hkcu_tree failed enumerating values of '{full}': {e}")
+            })?;
+            for (name, val) in iter {
+                let hex: String = val.iter().map(|b| format!("{b:02x}")).collect();
+                vals.push((name, format!("{:?}:{hex}", val.ty())));
+            }
+            vals.sort();
+            out.push((rel.to_string(), vals));
+            let mut children: Vec<String> = k
+                .keys()
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "snapshot_hkcu_tree failed enumerating subkeys of '{full}': {e}"
+                    )
+                })?
+                .collect();
+            children.sort();
+            for child in children {
+                let child_rel = if rel.is_empty() {
+                    child
+                } else {
+                    format!(r"{rel}\{child}")
+                };
+                walk(base, &child_rel, out)?;
+            }
+            Ok(())
+        }
+        let mut out = Vec::new();
+        walk(root_path, "", &mut out)?;
+        Ok(out)
     }
 
     /// An install whose count of starts stood still in the background gets the coffee strip once without the 40 starts.
@@ -862,8 +2409,14 @@ mod tests {
         s.run_in_background = true;
         s.starts = 3;
         s.first_start_ms = fixed - 20 * DAY_MS;
-        assert!(super::donate_due_at(&s, fixed), "two weeks old, in the background, never shown");
-        assert!(!super::donate_due_at(&s, s.first_start_ms + 13 * DAY_MS), "not two weeks yet");
+        assert!(
+            super::donate_due_at(&s, fixed),
+            "two weeks old, in the background, never shown"
+        );
+        assert!(
+            !super::donate_due_at(&s, s.first_start_ms + 13 * DAY_MS),
+            "not two weeks yet"
+        );
         // answered: the usual rule from here (40 starts, and the wait after the answer)
         s.donate_seen = 1;
         assert!(!super::donate_due_at(&s, fixed));
@@ -872,7 +2425,10 @@ mod tests {
         assert!(!super::donate_due_at(&s, fixed), "its count always moved");
         s.run_in_background = true;
         s.first_start_ms = fixed + DAY_MS;
-        assert!(!super::donate_due_at(&s, fixed + 30 * DAY_MS), "installed after the fix: counts as everyone");
+        assert!(
+            !super::donate_due_at(&s, fixed + 30 * DAY_MS),
+            "installed after the fix: counts as everyone"
+        );
         s.first_start_ms = fixed - 20 * DAY_MS;
         s.donate_never = true;
         assert!(!super::donate_due_at(&s, fixed));
@@ -882,18 +2438,472 @@ mod tests {
     /// anything in a test copy.
     #[test]
     fn a_window_from_nothing_is_one_more_start() {
-        assert!(window_counts_as_a_start(false, false), "the tray copy shows its window again");
-        assert!(!window_counts_as_a_start(false, true), "the window of the start count_start counted");
-        assert!(!window_counts_as_a_start(true, false), "a test copy counts nothing");
+        assert!(
+            window_counts_as_a_start(false, false),
+            "the tray copy shows its window again"
+        );
+        assert!(
+            !window_counts_as_a_start(false, true),
+            "the window of the start count_start counted"
+        );
+        assert!(
+            !window_counts_as_a_start(true, false),
+            "a test copy counts nothing"
+        );
     }
 
     /// A new install asks to take over folders, unless it is a portable copy or another file manager opens them already.
     #[test]
     fn the_first_start_asks_about_folders_only_when_nothing_else_opens_them() {
         assert!(asks_at_first_start(false, false, false));
-        assert!(!asks_at_first_start(true, false, false), "a portable copy leaves the registry alone");
-        assert!(!asks_at_first_start(false, true, false), "another file manager is kept");
-        assert!(!asks_at_first_start(false, false, true), "the Store edition: Settings or Quick setup");
+        assert!(
+            !asks_at_first_start(true, false, false),
+            "a portable copy leaves the registry alone"
+        );
+        assert!(
+            !asks_at_first_start(false, true, false),
+            "another file manager is kept"
+        );
+        assert!(
+            !asks_at_first_start(false, false, true),
+            "the Store edition: Settings or Quick setup"
+        );
+    }
+
+    #[test]
+    fn shell_and_uninstall_ownership_preserves_upstream_and_changed_handlers_with_exact_before_after_equality()
+     {
+        use windows_registry::CURRENT_USER;
+
+        let hive = format!(
+            r"Software\rustyfiles-ce-astra09-test-{}",
+            std::process::id()
+        );
+        let _ = CURRENT_USER.remove_tree(&hive);
+        struct HiveGuard(String);
+        impl Drop for HiveGuard {
+            fn drop(&mut self) {
+                let _ = windows_registry::CURRENT_USER.remove_tree(&self.0);
+            }
+        }
+        let _guard = HiveGuard(hive.clone());
+
+        let classes = format!(r"{hive}\Classes");
+        let run_key = format!(r"{hive}\Run");
+        let winlogon = format!(r"{hive}\Winlogon");
+
+        let dir = std::env::temp_dir().join(format!("rf-astra09-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ce")).unwrap();
+        std::fs::create_dir_all(dir.join("upstream")).unwrap();
+        let ce_exe = dir.join("ce").join("rustyfiles.exe");
+        let ce_dll = dir.join("ce").join("rustyfiles_dialog.dll");
+        let ce_guard = dir.join("ce").join("rustyfiles-shellguard.exe");
+        let ce_dl = dir.join("ce").join("directlook.exe");
+        let up_exe = dir.join("upstream").join("rustyfiles.exe");
+        let up_dll = dir.join("upstream").join("rustyfiles_dialog.dll");
+        let up_guard = dir.join("upstream").join("rustyfiles-shellguard.exe");
+        let up_dl = dir.join("upstream").join("directlook.exe");
+        for f in [
+            &ce_exe, &ce_dll, &ce_guard, &ce_dl, &up_exe, &up_dll, &up_guard, &up_dl,
+        ] {
+            std::fs::write(f, b"MZ-test").unwrap();
+        }
+        let ce_exe_s = ce_exe.to_string_lossy().into_owned();
+        let ce_dll_s = ce_dll.to_string_lossy().into_owned();
+        let up_exe_s = up_exe.to_string_lossy().into_owned();
+        let up_dll_s = up_dll.to_string_lossy().into_owned();
+
+        // Scenario 1: Fresh install + uninstall leaves empty hive identical
+        CURRENT_USER.create(&classes).unwrap();
+        let empty_snap = snapshot_hkcu_tree(&hive).unwrap();
+        assert!(!super::takes_over_at_first_start(false, false));
+        assert!(!rf_win::default_fm::is_enabled_for(&ce_exe_s, &classes));
+        assert!(!rf_win::dialog_reg::is_enabled_for_owner(
+            &ce_exe_s, &classes
+        ));
+        super::run_ce_uninstall_registry_cleanup(&ce_exe, &classes, &run_key, &winlogon, false)
+            .unwrap();
+        assert_eq!(snapshot_hkcu_tree(&hive).unwrap(), empty_snap);
+
+        // Scenario 2: Upstream RustyFiles coexistence (passive uninstall AND opt-in -> rollback)
+        let cbase = CURRENT_USER.create(&classes).unwrap();
+        let up_cmd = format!("\"{up_exe_s}\" \"%1\"");
+        let up_wine = format!("\"{up_exe_s}\"");
+        for sub in [
+            r"Folder\shell\open\command",
+            r"Folder\shell\explore\command",
+        ] {
+            let k = cbase.create(sub).unwrap();
+            k.set_string("", &up_cmd).unwrap();
+            k.set_string("DelegateExecute", "").unwrap();
+        }
+        let k_wine = cbase
+            .create(r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command")
+            .unwrap();
+        k_wine.set_string("", &up_wine).unwrap();
+        k_wine.set_string("DelegateExecute", "").unwrap();
+        cbase
+            .create(r"rustyfiles.Archive\shell\open\command")
+            .unwrap()
+            .set_string("", &up_cmd)
+            .unwrap();
+        CURRENT_USER
+            .create(format!(r"{hive}\RegisteredApplications"))
+            .unwrap()
+            .set_string("rustyfiles", format!(r"{hive}\rustyfiles\Capabilities"))
+            .unwrap();
+        for clsid in [
+            "{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}",
+            "{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}",
+        ] {
+            let k = cbase
+                .create(format!(r"CLSID\{clsid}\InprocServer32"))
+                .unwrap();
+            k.set_string("", &up_dll_s).unwrap();
+            k.set_string("ThreadingModel", "Apartment").unwrap();
+        }
+        let rkey = CURRENT_USER.create(&run_key).unwrap();
+        rkey.set_string(
+            "rustyfiles",
+            format!("\"{}\" --background", up_exe.display()),
+        )
+        .unwrap();
+        rkey.set_string(
+            "DirectLook",
+            format!("\"{}\" --background", up_dl.display()),
+        )
+        .unwrap();
+        CURRENT_USER
+            .create(&winlogon)
+            .unwrap()
+            .set_string("Shell", format!("\"{}\"", up_guard.display()))
+            .unwrap();
+
+        let upstream_baseline = snapshot_hkcu_tree(&hive).unwrap();
+        assert!(!rf_win::default_fm::is_enabled(&classes));
+        assert!(!rf_win::default_fm::is_enabled_for(&ce_exe_s, &classes));
+        assert!(!rf_win::dialog_reg::is_enabled(&classes));
+        assert!(!rf_win::dialog_reg::any_ours_for_owner(&ce_exe_s, &classes));
+        super::run_ce_uninstall_registry_cleanup(&ce_exe, &classes, &run_key, &winlogon, false)
+            .unwrap();
+        assert_eq!(snapshot_hkcu_tree(&hive).unwrap(), upstream_baseline);
+
+        rf_win::default_fm::enable(&ce_exe_s, &classes).unwrap();
+        rf_win::dialog_reg::enable_for_owner(&ce_dll_s, &ce_exe_s, &classes).unwrap();
+        rf_win::dialogs::set_run_value_in_for_exe(
+            &run_key,
+            rf_win::dialogs::RUN_VALUE,
+            &ce_exe,
+            &["--background"],
+            true,
+        )
+        .unwrap();
+        assert!(rf_win::default_fm::is_enabled_for(&ce_exe_s, &classes));
+        assert!(rf_win::dialog_reg::is_enabled_for_owner(
+            &ce_exe_s, &classes
+        ));
+        assert_ne!(snapshot_hkcu_tree(&hive).unwrap(), upstream_baseline);
+
+        super::run_ce_uninstall_registry_cleanup(&ce_exe, &classes, &run_key, &winlogon, false)
+            .unwrap();
+        assert_eq!(snapshot_hkcu_tree(&hive).unwrap(), upstream_baseline);
+        super::run_ce_uninstall_registry_cleanup(&ce_exe, &classes, &run_key, &winlogon, false)
+            .unwrap();
+        assert_eq!(snapshot_hkcu_tree(&hive).unwrap(), upstream_baseline);
+
+        // Scenario 3: Clean hive opt-in -> rollback exact before/after equality
+        let _ = CURRENT_USER.remove_tree(&hive);
+        CURRENT_USER.create(&classes).unwrap();
+        let clean_baseline = snapshot_hkcu_tree(&hive).unwrap();
+
+        rf_win::default_fm::enable(&ce_exe_s, &classes).unwrap();
+        rf_win::dialog_reg::enable_for_owner(&ce_dll_s, &ce_exe_s, &classes).unwrap();
+        CURRENT_USER
+            .create(&winlogon)
+            .unwrap()
+            .set_string("Shell", format!("\"{}\"", ce_guard.display()))
+            .unwrap();
+        rf_win::dialogs::set_run_value_in_for_exe(
+            &run_key,
+            "DirectLookCE",
+            &ce_dl,
+            &["--background"],
+            true,
+        )
+        .unwrap();
+        rf_win::dialogs::set_run_value_in_for_exe(
+            &run_key,
+            rf_win::dialogs::RUN_VALUE,
+            &ce_exe,
+            &["--background"],
+            true,
+        )
+        .unwrap();
+
+        super::run_ce_uninstall_registry_cleanup(&ce_exe, &classes, &run_key, &winlogon, false)
+            .unwrap();
+        CURRENT_USER
+            .open(&hive)
+            .unwrap()
+            .remove_tree("Winlogon")
+            .ok();
+        CURRENT_USER.open(&hive).unwrap().remove_tree("Run").ok();
+        assert_eq!(
+            snapshot_hkcu_tree(&hive).unwrap(),
+            clean_baseline,
+            "clean hive opt-in followed by uninstall must return Classes & vendor state to exact baseline"
+        );
+
+        // Scenario 4: Changed handler after CE opt-in (user switches to OneCommander / OtherDialog)
+        rf_win::default_fm::enable(&ce_exe_s, &classes).unwrap();
+        rf_win::dialog_reg::enable_for_owner(&ce_dll_s, &ce_exe_s, &classes).unwrap();
+
+        let oc_cmd = r#""C:\Tools\OneCommander\OneCommander.exe" "%1""#;
+        let cbase = CURRENT_USER.create(&classes).unwrap();
+        cbase
+            .create(r"Folder\shell\open\command")
+            .unwrap()
+            .set_string("", oc_cmd)
+            .unwrap();
+        cbase
+            .create(r"CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open\command")
+            .unwrap()
+            .set_string("", oc_cmd)
+            .unwrap();
+        cbase
+            .create(r"CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}\InprocServer32")
+            .unwrap()
+            .set_string("", r"C:\Tools\OtherDialog.dll")
+            .unwrap();
+
+        super::run_ce_uninstall_registry_cleanup(&ce_exe, &classes, &run_key, &winlogon, false)
+            .unwrap();
+
+        assert_eq!(
+            cbase
+                .open(r"Folder\shell\open\command")
+                .unwrap()
+                .get_string("")
+                .unwrap(),
+            oc_cmd,
+            "changed Folder\\shell\\open handler must survive CE uninstall"
+        );
+        assert_eq!(
+            cbase
+                .open(r"CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open\command")
+                .unwrap()
+                .get_string("")
+                .unwrap(),
+            oc_cmd,
+            "changed RecycleBin CLSID handler must survive CE uninstall"
+        );
+        assert_eq!(
+            cbase
+                .open(r"CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}\InprocServer32")
+                .unwrap()
+                .get_string("")
+                .unwrap(),
+            r"C:\Tools\OtherDialog.dll",
+            "changed FileOpenDialog CLSID must survive CE uninstall"
+        );
+        assert!(
+            cbase.open(r"Folder\shell\explore\command").is_err(),
+            "unchanged CE Folder\\shell\\explore must be cleaned up"
+        );
+        assert!(
+            cbase
+                .open(r"CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}")
+                .is_err(),
+            "unchanged CE FileSaveDialog CLSID must be cleaned up"
+        );
+
+        // Scenario 5: Cleanup error surfacing on write-denied disposable scratch subkey
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                string_sd: *const u16,
+                revision: u32,
+                out_sd: *mut *mut std::ffi::c_void,
+                out_size: *mut u32,
+            ) -> i32;
+            fn RegOpenKeyExW(
+                hkey: isize,
+                subkey: *const u16,
+                options: u32,
+                sam_desired: u32,
+                out_key: *mut isize,
+            ) -> i32;
+            fn RegSetKeySecurity(hkey: isize, sec_info: u32, sd: *mut std::ffi::c_void) -> i32;
+            fn RegCloseKey(hkey: isize) -> i32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LocalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        }
+        fn apply_dacl_to_hkcu_subkey(subkey: &str, sddl: &str) {
+            const HKEY_CURRENT_USER: isize = -0x7FFF_FFFFisize;
+            const WRITE_DAC: u32 = 0x0004_0000;
+            const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+            let wsub: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+            let wsddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+            unsafe {
+                let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
+                assert_ne!(
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        wsddl.as_ptr(),
+                        1,
+                        &mut sd,
+                        std::ptr::null_mut(),
+                    ),
+                    0
+                );
+                let mut hk: isize = 0;
+                assert_eq!(
+                    RegOpenKeyExW(HKEY_CURRENT_USER, wsub.as_ptr(), 0, WRITE_DAC, &mut hk),
+                    0
+                );
+                let rc = RegSetKeySecurity(hk, DACL_SECURITY_INFORMATION, sd);
+                let _ = RegCloseKey(hk);
+                let _ = LocalFree(sd);
+                assert_eq!(rc, 0);
+            }
+        }
+
+        cbase
+            .create(r"Folder\shell\open\command")
+            .unwrap()
+            .set_string("", oc_cmd)
+            .unwrap();
+        rf_win::default_fm::enable(&ce_exe_s, &classes).unwrap();
+        let locked_subkey = format!(r"{classes}\Folder\shell\open\command");
+        apply_dacl_to_hkcu_subkey(&locked_subkey, "D:P(D;;0x0002;;;WD)(A;;0xF003D;;;WD)");
+        let err_res =
+            super::run_ce_uninstall_registry_cleanup(&ce_exe, &classes, &run_key, &winlogon, false);
+        apply_dacl_to_hkcu_subkey(&locked_subkey, "D:(A;OICI;KA;;;WD)");
+        let err_msg = err_res
+            .expect_err("registry write denial must surface an explicit cleanup Err")
+            .to_string();
+        assert!(
+            err_msg.contains("default_fm cleanup:"),
+            "expected default_fm cleanup error, got: {err_msg}"
+        );
+        super::run_ce_uninstall_registry_cleanup(&ce_exe, &classes, &run_key, &winlogon, false)
+            .unwrap();
+
+        // Scenario 6: Pre-existing foreign siblings, empty keys, REG_EXPAND_SZ / REG_DWORD types,
+        // denied enumeration fail-closed, retryable cleanup, and changed arguments on same EXE
+        {
+            let _ = CURRENT_USER.remove_tree(&hive);
+            let cbase = CURRENT_USER.create(&classes).unwrap();
+            cbase
+                .create(r"Folder\shell\open")
+                .unwrap()
+                .set_expand_string("Icon", r"%SystemRoot%\explorer.exe,0")
+                .unwrap();
+            cbase
+                .create(r"Folder\shell\open\ddeexec")
+                .unwrap()
+                .set_string("", "[ViewFolder(\"%l\", %I, %S)]")
+                .unwrap();
+            cbase.create(r"Folder\shell\explore").unwrap();
+            cbase
+                .create(r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\InProcServer32")
+                .unwrap()
+                .set_expand_string("", r"%SystemRoot%\system32\shell32.dll")
+                .unwrap();
+            cbase
+                .create(r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}")
+                .unwrap()
+                .set_u32("Attributes", 0x2000_0000)
+                .unwrap();
+            cbase
+                .create(r"CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}\TreatAs")
+                .unwrap()
+                .set_string("", "{00000000-0000-0000-0000-000000000000}")
+                .unwrap();
+            let fo_inproc = cbase
+                .create(r"CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}\InprocServer32")
+                .unwrap();
+            fo_inproc
+                .set_expand_string("", r"%SystemRoot%\System32\comdlg32.dll")
+                .unwrap();
+            fo_inproc.set_u32("CustomFlags", 77).unwrap();
+            cbase
+                .create(r"CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}")
+                .unwrap();
+            cbase.create(".zip").unwrap();
+
+            let complex_baseline = snapshot_hkcu_tree(&hive).unwrap();
+            rf_win::default_fm::enable(&ce_exe_s, &classes).unwrap();
+            rf_win::dialog_reg::enable_for_owner(&ce_dll_s, &ce_exe_s, &classes).unwrap();
+            assert_ne!(snapshot_hkcu_tree(&hive).unwrap(), complex_baseline);
+
+            let enum_denied_key = format!(
+                r"{classes}\CLSID\{{52205fd8-5dfb-447d-801a-d0b52f2e83e1}}\shell\opennewwindow"
+            );
+            apply_dacl_to_hkcu_subkey(&enum_denied_key, "D:P(D;;0x0009;;;WD)(A;;0xF0036;;;WD)");
+            let snap_denied = snapshot_hkcu_tree(&hive);
+            let cleanup_denied = super::run_ce_uninstall_registry_cleanup(
+                &ce_exe, &classes, &run_key, &winlogon, false,
+            );
+            apply_dacl_to_hkcu_subkey(&enum_denied_key, "D:(A;OICI;KA;;;WD)");
+
+            assert!(snap_denied.is_err());
+            assert!(cleanup_denied.is_err());
+
+            super::run_ce_uninstall_registry_cleanup(&ce_exe, &classes, &run_key, &winlogon, false)
+                .unwrap();
+            assert_eq!(snapshot_hkcu_tree(&hive).unwrap(), complex_baseline);
+            super::run_ce_uninstall_registry_cleanup(&ce_exe, &classes, &run_key, &winlogon, false)
+                .unwrap();
+            assert_eq!(snapshot_hkcu_tree(&hive).unwrap(), complex_baseline);
+
+            // 6b. Changed arguments on the SAME CE EXE & changed ThreadingModel on CE's DLL:
+            let _ = CURRENT_USER.remove_tree(&hive);
+            let cbase = CURRENT_USER.create(&classes).unwrap();
+            rf_win::default_fm::enable(&ce_exe_s, &classes).unwrap();
+            rf_win::dialog_reg::enable_for_owner(&ce_dll_s, &ce_exe_s, &classes).unwrap();
+
+            let custom_open_args = format!("\"{ce_exe_s}\" --new-window \"%1\"");
+            cbase
+                .create(r"Folder\shell\open\command")
+                .unwrap()
+                .set_string("", &custom_open_args)
+                .unwrap();
+            cbase
+                .create(r"CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}\InprocServer32")
+                .unwrap()
+                .set_string("ThreadingModel", "Both")
+                .unwrap();
+
+            super::run_ce_uninstall_registry_cleanup(&ce_exe, &classes, &run_key, &winlogon, false)
+                .unwrap();
+            assert_eq!(
+                cbase
+                    .open(r"Folder\shell\open\command")
+                    .unwrap()
+                    .get_string("")
+                    .unwrap(),
+                custom_open_args
+            );
+            assert_eq!(
+                cbase
+                    .open(r"CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}\InprocServer32")
+                    .unwrap()
+                    .get_string("ThreadingModel")
+                    .unwrap(),
+                "Both"
+            );
+            assert!(cbase.open(r"Folder\shell\explore").is_err());
+            assert!(
+                cbase
+                    .open(r"CLSID\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}")
+                    .is_err()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
     use std::time::Duration;
 
@@ -903,12 +2913,22 @@ mod tests {
     #[ignore]
     fn github_answers_through_the_windows_store() {
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .build()
             .into();
-        let body = agent.get("https://api.github.com/repos/gelenmedya/rustyfiles/releases?per_page=1").call().unwrap().body_mut().read_to_string().unwrap();
+        let body = agent
+            .get("https://api.github.com/repos/byahmadammar/rustyfiles-ce/releases?per_page=1")
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
         println!("{} bytes", body.len());
-        assert!(body.contains("releases.win.json"));
+        assert!(body.contains("tag_name"));
     }
 
     #[test]
@@ -929,9 +2949,15 @@ mod tests {
         let at = std::time::Instant::now();
         assert_eq!(rate_limit_left(None, at), None);
         assert_eq!(rate_limit_left(Some(at), at), Some(RATE_LIMIT_WAIT));
-        assert_eq!(rate_limit_left(Some(at), at + Duration::from_secs(60)), Some(RATE_LIMIT_WAIT - Duration::from_secs(60)));
+        assert_eq!(
+            rate_limit_left(Some(at), at + Duration::from_secs(60)),
+            Some(RATE_LIMIT_WAIT - Duration::from_secs(60))
+        );
         assert_eq!(rate_limit_left(Some(at), at + RATE_LIMIT_WAIT), None);
-        assert_eq!(rate_limit_left(Some(at), at + RATE_LIMIT_WAIT + Duration::from_secs(60)), None);
+        assert_eq!(
+            rate_limit_left(Some(at), at + RATE_LIMIT_WAIT + Duration::from_secs(60)),
+            None
+        );
     }
 
     #[test]
@@ -948,62 +2974,33 @@ mod tests {
 
     #[test]
     fn an_ordinary_copy_takes_betas_only_when_its_switch_is_on_and_a_beta_always_does() {
-        assert!(!takes_betas(false, "0.6.5"), "the installed copies of today: a beta is never downloaded by itself");
+        assert!(
+            !takes_betas(false, "0.6.5"),
+            "the installed copies of today: a beta is never downloaded by itself"
+        );
         assert!(!takes_betas(false, "0.7.0"));
         assert!(takes_betas(true, "0.7.0"));
-        assert!(takes_betas(false, "0.7.0-beta.1"), "installed by hand: the next betas and then the release");
+        assert!(
+            takes_betas(false, "0.7.0-beta.1"),
+            "installed by hand: the next betas and then the release"
+        );
         assert!(takes_betas(true, "0.7.0-beta.1"));
         // the default of the setting is off
         assert!(!crate::settings::Settings::default().beta_updates);
     }
 
     #[test]
-    fn coffee_strip_now_and_then() {
+    fn coffee_and_star_strips_are_suppressed_in_community_edition() {
         let now = chrono::Utc::now().timestamp_millis();
         let mut s = crate::settings::Settings::default();
-        // (a copy that does not run in the background: its count of starts always moved)
-        s.run_in_background = false;
-        s.star_asked = true;
-        s.first_start_ms = now - 15 * DAY_MS;
-        s.starts = 39;
-        assert!(!donate_due(&s)); // too few starts
-        s.starts = 40;
-        assert!(donate_due(&s));
-        s.first_start_ms = now - 13 * DAY_MS;
-        assert!(!donate_due(&s)); // not two weeks yet
-        s.first_start_ms = now - 15 * DAY_MS;
-        donate_answered(&mut s, false);
-        assert!(!donate_due(&s) && s.donate_seen == 1); // "later": a month away
-        s.donate_next_ms = now - 1;
-        assert!(donate_due(&s));
-        donate_answered(&mut s, true);
-        assert!(s.donate_next_ms - now >= 119 * DAY_MS); // after a coffee: four months
-        s.donate_next_ms = 0;
-        s.donate_never = true;
+        s.first_start_ms = now - 30 * DAY_MS;
+        s.starts = 100;
+        assert!(!star_due(&s));
         assert!(!donate_due(&s));
-        // never together with the star strip
-        let mut t = crate::settings::Settings::default();
-        t.first_start_ms = now - 15 * DAY_MS;
-        t.starts = 50;
-        assert!(star_due(&t) && !donate_due(&t));
-    }
-
-    #[test]
-    fn star_strip_waits_a_week_and_30_starts() {
-        let now = chrono::Utc::now().timestamp_millis();
-        let week = 7 * 24 * 3600 * 1000;
-        let mut s = crate::settings::Settings::default();
-        assert!(!star_due(&s)); // never started
-        s.first_start_ms = now - week - 1;
-        s.starts = 29;
-        assert!(!star_due(&s));
-        s.starts = 30;
-        assert!(star_due(&s));
-        s.first_start_ms = now - week + 60_000;
-        assert!(!star_due(&s)); // not a week yet
-        s.first_start_ms = now - week - 1;
-        s.star_asked = true;
-        assert!(!star_due(&s));
+        donate_answered(&mut s, false);
+        assert_eq!(s.donate_seen, 1);
+        donate_answered(&mut s, true);
+        assert!(s.donate_next_ms - now >= 119 * DAY_MS);
     }
 }
 
@@ -1017,21 +3014,51 @@ mod delta_tests {
     #[test]
     fn deltas_are_taken_only_while_they_are_less_to_download() {
         let full = 388 * MB / 10;
-        let chain = [115 * MB / 10, 100 * MB / 10, 97 * MB / 10, 96 * MB / 10, 100 * MB / 10];
-        assert!(deltas_are_the_smaller_download(&chain[..1], full), "one release behind: 11.5 MB");
-        assert!(deltas_are_the_smaller_download(&chain[..2], full), "two behind: 21.5 MB");
-        assert!(deltas_are_the_smaller_download(&chain[..3], full), "three behind: 31.2 MB");
-        assert!(!deltas_are_the_smaller_download(&chain[..4], full), "four behind: 40.8 MB is more than the full package");
+        let chain = [
+            115 * MB / 10,
+            100 * MB / 10,
+            97 * MB / 10,
+            96 * MB / 10,
+            100 * MB / 10,
+        ];
+        assert!(
+            deltas_are_the_smaller_download(&chain[..1], full),
+            "one release behind: 11.5 MB"
+        );
+        assert!(
+            deltas_are_the_smaller_download(&chain[..2], full),
+            "two behind: 21.5 MB"
+        );
+        assert!(
+            deltas_are_the_smaller_download(&chain[..3], full),
+            "three behind: 31.2 MB"
+        );
+        assert!(
+            !deltas_are_the_smaller_download(&chain[..4], full),
+            "four behind: 40.8 MB is more than the full package"
+        );
         assert!(!deltas_are_the_smaller_download(&chain, full));
     }
 
     #[test]
     fn nothing_to_chain_or_an_unknown_size_means_the_full_package() {
         assert!(!deltas_are_the_smaller_download(&[], 40 * MB));
-        assert!(!deltas_are_the_smaller_download(&[5 * MB], 0), "a feed that does not tell the full package's size");
-        assert!(deltas_are_the_smaller_download(&[0], 40 * MB), "a delta of unknown size is still tried: Velopack falls back by itself");
-        assert!(!deltas_are_the_smaller_download(&[u64::MAX, 1], u64::MAX), "no overflow");
-        assert!(!deltas_are_the_smaller_download(&[40 * MB], 40 * MB), "the same size: the full package, which needs no patching");
+        assert!(
+            !deltas_are_the_smaller_download(&[5 * MB], 0),
+            "a feed that does not tell the full package's size"
+        );
+        assert!(
+            deltas_are_the_smaller_download(&[0], 40 * MB),
+            "a delta of unknown size is still tried: Velopack falls back by itself"
+        );
+        assert!(
+            !deltas_are_the_smaller_download(&[u64::MAX, 1], u64::MAX),
+            "no overflow"
+        );
+        assert!(
+            !deltas_are_the_smaller_download(&[40 * MB], 40 * MB),
+            "the same size: the full package, which needs no patching"
+        );
     }
 }
 
@@ -1042,16 +3069,50 @@ mod start_apply_tests {
     /// A waiting update is applied when the user opens rustyfiles, and never by a process started behind the user's back.
     #[test]
     fn only_a_start_the_user_means_applies_a_waiting_update() {
-        for open in [None, Some(r"C:\Users\x\Documents"), Some("D:\\"), Some("report.pdf"), Some("--settings=dock"), Some("--settings=speed")] {
-            assert!(applies_update_at_start(open, false, Some("1.2.2"), None), "{open:?}");
-            assert!(!applies_update_at_start(open, true, Some("1.2.2"), None), "{open:?} inside a package: the new version would land in its private folder");
+        for open in [
+            None,
+            Some(r"C:\Users\x\Documents"),
+            Some("D:\\"),
+            Some("report.pdf"),
+            Some("--settings=dock"),
+            Some("--settings=speed"),
+        ] {
+            assert!(
+                applies_update_at_start(open, false, Some("1.2.2"), None),
+                "{open:?}"
+            );
+            assert!(
+                !applies_update_at_start(open, true, Some("1.2.2"), None),
+                "{open:?} inside a package: the new version would land in its private folder"
+            );
             // Later on the card put this version off (issue 2076): it waits for the Restart button
-            assert!(!applies_update_at_start(open, false, Some("1.2.2"), Some("1.2.2")), "{open:?} put off with Later");
+            assert!(
+                !applies_update_at_start(open, false, Some("1.2.2"), Some("1.2.2")),
+                "{open:?} put off with Later"
+            );
             // a newer version than the one put off was never dismissed
-            assert!(applies_update_at_start(open, false, Some("1.2.3"), Some("1.2.2")), "{open:?} newer than the dismissed one");
+            assert!(
+                applies_update_at_start(open, false, Some("1.2.3"), Some("1.2.2")),
+                "{open:?} newer than the dismissed one"
+            );
         }
-        for side in ["--pick", "--dock", "--shell", "--quick-search", "--no-window", "--update-splash", "--bar-preview", "--shell-probe", "--veloapp-updated", "--veloapp-obsolete", "--open-with-folder"] {
-            assert!(!applies_update_at_start(Some(side), false, Some("1.2.2"), None), "{side}");
+        for side in [
+            "--pick",
+            "--dock",
+            "--shell",
+            "--quick-search",
+            "--no-window",
+            "--update-splash",
+            "--bar-preview",
+            "--shell-probe",
+            "--veloapp-updated",
+            "--veloapp-obsolete",
+            "--open-with-folder",
+        ] {
+            assert!(
+                !applies_update_at_start(Some(side), false, Some("1.2.2"), None),
+                "{side}"
+            );
         }
     }
 }
@@ -1065,20 +3126,46 @@ mod important_tests {
         assert_eq!(version_parts("v0.8.7"), Some((0, 8, 7)));
         assert_eq!(version_parts("0.10.0-beta.2"), Some((0, 10, 0)));
         assert_eq!(version_parts("0.8"), None);
-        assert!(version_parts("0.10.0") > version_parts("0.9.12"), "numbers, not text");
+        assert!(
+            version_parts("0.10.0") > version_parts("0.9.12"),
+            "numbers, not text"
+        );
     }
 
     #[test]
     fn an_update_is_important_when_a_release_on_the_way_is_marked() {
-        let notes = |important: bool| if important { format!("## Fixed\n{IMPORTANT_MARK}\n- the dock") } else { "## Fixed\n- a typo".to_string() };
+        let notes = |important: bool| {
+            if important {
+                format!("## Fixed\n{IMPORTANT_MARK}\n- the dock")
+            } else {
+                "## Fixed\n- a typo".to_string()
+            }
+        };
         let rel = |tag: &str, imp: bool| (tag.to_string(), notes(imp));
-        let list = vec![rel("v0.8.9", false), rel("v0.8.8", false), rel("v0.8.7", true), rel("v0.8.6", false)];
-        assert!(any_important(&list, "0.8.6", "0.8.9"), "0.8.7 is on the way from 0.8.6 to 0.8.9");
+        let list = vec![
+            rel("v0.8.9", false),
+            rel("v0.8.8", false),
+            rel("v0.8.7", true),
+            rel("v0.8.6", false),
+        ];
+        assert!(
+            any_important(&list, "0.8.6", "0.8.9"),
+            "0.8.7 is on the way from 0.8.6 to 0.8.9"
+        );
         assert!(any_important(&list, "0.8.6", "0.8.7"));
-        assert!(!any_important(&list, "0.8.7", "0.8.9"), "already past the important one");
-        assert!(!any_important(&list, "0.8.5", "0.8.6"), "the important one is after the target");
+        assert!(
+            !any_important(&list, "0.8.7", "0.8.9"),
+            "already past the important one"
+        );
+        assert!(
+            !any_important(&list, "0.8.5", "0.8.6"),
+            "the important one is after the target"
+        );
         assert!(!any_important(&[rel("v0.8.7", false)], "0.8.6", "0.8.7"));
-        assert!(!any_important(&list, "x", "0.8.9"), "an unreadable version: ordinary");
+        assert!(
+            !any_important(&list, "x", "0.8.9"),
+            "an unreadable version: ordinary"
+        );
     }
 }
 
@@ -1102,5 +3189,138 @@ mod waiting_tests {
         // the local packages' names ("-local.N") and a leading v
         assert!(newer_than_waiting("v1.1.6", "1.1.5-local.4"));
         assert!(!newer_than_waiting("1.1.5-local.3", "1.1.5-local.4"));
+    }
+
+    #[test]
+    fn a15_ce_semver_ordering_channel_filter_and_invalid_tags() {
+        use super::evaluate_ce_release_tag;
+        // Older / equal / newer
+        assert!(!evaluate_ce_release_tag("1.3.0", "ce-1.2.9", false).unwrap());
+        assert!(!evaluate_ce_release_tag("1.3.0", "ce-v1.3.0", false).unwrap());
+        assert!(evaluate_ce_release_tag("1.3.0", "ce-1.3.1", false).unwrap());
+        assert!(evaluate_ce_release_tag("1.3.0", "v1.4.0+build.5", false).unwrap());
+        // Stable vs prerelease & numeric beta comparison
+        assert!(evaluate_ce_release_tag("1.3.0-beta.1", "ce-1.3.0", false).unwrap());
+        assert!(!evaluate_ce_release_tag("1.3.0", "ce-1.3.1-beta.1", false).unwrap());
+        assert!(evaluate_ce_release_tag("1.3.0", "ce-1.3.1-beta.1", true).unwrap());
+        assert!(evaluate_ce_release_tag("1.3.1-beta.2", "ce-1.3.1-beta.10", true).unwrap());
+        assert!(!evaluate_ce_release_tag("1.3.1-beta.10", "ce-1.3.1-beta.2", true).unwrap());
+        // Malformed tags fail with Err
+        for bad in ["", "nightly", "1.3", "ce-v1.x.0", "1.3.0-"] {
+            assert!(
+                evaluate_ce_release_tag("1.3.0", bad, true).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a15_v3_ce_beta_normalization_leading_zeros_and_offline_feed_json() {
+        use super::{
+            CE_APP_VERSION, CeSemVer, evaluate_ce_release_tag, evaluate_ce_releases_feed_json,
+            is_beta,
+        };
+        assert_eq!(CE_APP_VERSION, "1.3.1-ce.1");
+
+        // Stable CE versioning: >= 1.3.1 with `-ce.<digits>` is Stable, NOT beta/prerelease.
+        assert!(!is_beta("1.3.1-ce.1"));
+        assert!(!is_beta("v1.3.1-ce.2"));
+        assert!(!is_beta("1.3.2-ce.1"));
+        assert!(!is_beta("1.3.1-ce.1+build.7"));
+        assert!(is_beta("0.7.0-beta.1"));
+        assert!(is_beta("1.0.0-rc.2+build.5"));
+        assert!(is_beta("1.3.1-beta.1"));
+        assert!(is_beta("ce-1.3.1-beta.2"));
+        // Historical 1.3.0-ce.* releases remain betas/prereleases.
+        assert!(is_beta("1.3.0-ce.1"));
+        assert!(is_beta("1.3.0-ce.2"));
+
+        let s_beta = CeSemVer::parse("1.3.1-beta.1").unwrap();
+        let s_beta_tag = CeSemVer::parse("ce-1.3.1-beta.2").unwrap();
+        let s_base = CeSemVer::parse("1.3.1").unwrap();
+        let s_ce1 = CeSemVer::parse("1.3.1-ce.1").unwrap();
+        let s_ce2 = CeSemVer::parse("1.3.1-ce.2").unwrap();
+        let s_next = CeSemVer::parse("1.3.2-ce.1").unwrap();
+        assert!(s_beta.is_prerelease());
+        assert!(s_beta_tag.is_prerelease());
+        assert!(!s_base.is_prerelease());
+        assert!(!s_ce1.is_prerelease());
+        assert!(!s_ce2.is_prerelease());
+        assert!(!s_next.is_prerelease());
+        assert!(
+            s_beta < s_beta_tag
+                && s_beta_tag < s_base
+                && s_base < s_ce1
+                && s_ce1 < s_ce2
+                && s_ce2 < s_next
+        );
+
+        assert!(!evaluate_ce_release_tag("1.3.1-ce.1", "ce-1.3.1-beta.9", false).unwrap());
+        assert!(evaluate_ce_release_tag("1.3.1-ce.1", "v1.3.1-ce.2", false).unwrap());
+        assert!(evaluate_ce_release_tag("1.3.1-ce.1", "v1.3.2-ce.1", false).unwrap());
+        assert!(!evaluate_ce_release_tag("1.3.1-ce.1", "v1.3.1-ce.1", false).unwrap());
+        assert!(!evaluate_ce_release_tag("1.3.1-ce.1", "1.3.1", false).unwrap());
+
+        let stable_feed = r#"[
+            {"tag_name":"ce-1.3.1-beta.9","draft":false,"prerelease":true,"html_url":"https://github.com/byahmadammar/rustyfiles-ce/releases/tag/ce-1.3.1-beta.9"},
+            {"tag_name":"v1.3.1-ce.2","draft":false,"prerelease":false,"html_url":"https://github.com/byahmadammar/rustyfiles-ce/releases/tag/v1.3.1-ce.2"},
+            {"tag_name":"v1.3.1-ce.1","draft":false,"prerelease":false,"html_url":"https://github.com/byahmadammar/rustyfiles-ce/releases/tag/v1.3.1-ce.1"}
+        ]"#;
+        let stable_upd = evaluate_ce_releases_feed_json(stable_feed, "1.3.1-ce.1", false).unwrap();
+        assert_eq!(stable_upd.latest_tag, "v1.3.1-ce.2");
+        assert!(stable_upd.is_newer);
+
+        let v1 = CeSemVer::parse("1.3.0-ce.1").unwrap();
+        let v2 = CeSemVer::parse("1.3.0-ce.2").unwrap();
+        let v2_tag = CeSemVer::parse("ce-1.3.0-beta.2").unwrap();
+        let v3 = CeSemVer::parse("1.3.0-ce.3").unwrap();
+        let stable = CeSemVer::parse("1.3.0").unwrap();
+        assert!(
+            v1.is_prerelease()
+                && v2.is_prerelease()
+                && v2_tag.is_prerelease()
+                && v3.is_prerelease()
+        );
+        assert_eq!(v2, v2_tag, "ce-1.3.0-beta.2 must equal 1.3.0-ce.2");
+        assert!(v1 < v2 && v2 < v3 && v3 < stable);
+
+        assert!(evaluate_ce_release_tag("1.3.0-ce.2", "ce-1.3.0-beta.2", true).unwrap() == false);
+        assert!(evaluate_ce_release_tag("1.3.0-ce.2", "ce-1.3.0-beta.3", true).unwrap());
+        assert!(!evaluate_ce_release_tag("1.3.0-ce.2", "ce-1.3.0-beta.3", false).unwrap());
+        assert!(evaluate_ce_release_tag("1.3.0-ce.2", "ce-1.3.0", false).unwrap());
+
+        for bad in [
+            "01.3.0",
+            "1.03.0",
+            "1.3.00",
+            "1.3.0-ce.01",
+            "ce-1.3.0-beta.02",
+            "vv1.3.0",
+            "ce-1.3.0-beta.abc..1",
+        ] {
+            assert!(CeSemVer::parse(bad).is_err(), "must reject {bad:?}");
+        }
+
+        // Offline GitHub API JSON array fixture: draft ignored, prerelease filtered by channel.
+        let feed_array = r#"[
+            {"tag_name":"ce-1.3.0-beta.9","draft":true,"prerelease":true,"html_url":"https://github.com/byahmadammar/rustyfiles-ce/releases/tag/ce-1.3.0-beta.9"},
+            {"tag_name":"ce-1.3.0-beta.3","draft":false,"prerelease":true,"html_url":"https://github.com/byahmadammar/rustyfiles-ce/releases/tag/ce-1.3.0-beta.3"},
+            {"tag_name":"ce-1.3.0-beta.2","draft":false,"prerelease":true,"html_url":"https://github.com/byahmadammar/rustyfiles-ce/releases/tag/ce-1.3.0-beta.2"},
+            {"tag_name":"ce-1.2.9","draft":false,"prerelease":false,"html_url":"https://github.com/byahmadammar/rustyfiles-ce/releases/tag/ce-1.2.9"}
+        ]"#;
+        let beta = evaluate_ce_releases_feed_json(feed_array, "1.3.0-ce.2", true).unwrap();
+        assert_eq!(beta.latest_tag, "ce-1.3.0-beta.3");
+        assert!(beta.is_newer);
+
+        let stable_ch = evaluate_ce_releases_feed_json(feed_array, "1.3.0-ce.2", false).unwrap();
+        assert_eq!(stable_ch.latest_tag, "ce-1.2.9");
+        assert!(!stable_ch.is_newer);
+
+        // Single release object fixture
+        let single_obj = r#"{"tag_name":"ce-1.3.0","draft":false,"prerelease":false,"html_url":"https://evil.example/fake"}"#;
+        let rel = evaluate_ce_releases_feed_json(single_obj, "1.3.0-ce.2", false).unwrap();
+        assert_eq!(rel.latest_tag, "ce-1.3.0");
+        assert!(rel.is_newer);
+        assert_eq!(rel.release_url, super::CE_RELEASES_PAGE_URL);
     }
 }

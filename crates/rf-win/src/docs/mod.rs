@@ -93,7 +93,8 @@ fn zip_text(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<Stri
 }
 
 fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::fs::File>> {
-    zip::ZipArchive::new(std::fs::File::open(path)?).context(crate::tr::tr("Belge açılamadı (zip değil)"))
+    zip::ZipArchive::new(std::fs::File::open(path)?)
+        .context(crate::tr::tr("Belge açılamadı (zip değil)"))
 }
 
 // ---------------------------------------------------------------- Markdown writing
@@ -102,7 +103,10 @@ fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::fs::File>> {
 pub(crate) fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for c in s.chars() {
-        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '|' | '#' | '~') {
+        if matches!(
+            c,
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '|' | '#' | '~'
+        ) {
             out.push('\\');
         }
         out.push(c);
@@ -229,7 +233,9 @@ fn child<'a, 'i>(n: roxmltree::Node<'a, 'i>, name: &str) -> Option<roxmltree::No
 
 /// A run property that is on: present, and not switched off with val="0" / "false".
 fn on(props: Option<roxmltree::Node>, name: &str) -> bool {
-    props.and_then(|p| child(p, name)).is_some_and(|b| !matches!(attr(b, "val"), Some("0" | "false" | "none")))
+    props
+        .and_then(|p| child(p, name))
+        .is_some_and(|b| !matches!(attr(b, "val"), Some("0" | "false" | "none")))
 }
 
 /// Heading level of a paragraph style ("Heading2", Word's Turkish "Balk2", "Title").
@@ -241,13 +247,18 @@ fn heading_level(style: &str) -> Option<usize> {
     if s == "subtitle" || s == "altyaz" {
         return Some(2);
     }
-    let digits = s.strip_prefix("heading").or_else(|| s.strip_prefix("balk"))?;
+    let digits = s
+        .strip_prefix("heading")
+        .or_else(|| s.strip_prefix("balk"))?;
     digits.parse::<usize>().ok().filter(|n| (1..=6).contains(n))
 }
 
 fn docx_para(p: roxmltree::Node) -> (String, Option<usize>, bool) {
     let props = child(p, "pPr");
-    let level = props.and_then(|pp| child(pp, "pStyle")).and_then(|s| attr(s, "val")).and_then(heading_level);
+    let level = props
+        .and_then(|pp| child(pp, "pStyle"))
+        .and_then(|s| attr(s, "val"))
+        .and_then(heading_level);
     let listed = props.is_some_and(|pp| child(pp, "numPr").is_some());
     let mut para = Para::default();
     for r in p.descendants().filter(|n| n.tag_name().name() == "r") {
@@ -272,7 +283,10 @@ fn docx_blocks(parent: roxmltree::Node, out: &mut String) -> bool {
                 let (text, level, listed) = docx_para(n);
                 match (level, listed) {
                     // (a heading carries no marks of its own)
-                    (Some(l), _) => push_block(out, &format!("{} {}", "#".repeat(l), text.replace("**", "").trim())),
+                    (Some(l), _) => push_block(
+                        out,
+                        &format!("{} {}", "#".repeat(l), text.replace("**", "").trim()),
+                    ),
                     (None, true) => push_block(out, &format!("- {}", text.trim())),
                     _ => push_block(out, &text),
                 }
@@ -284,7 +298,13 @@ fn docx_blocks(parent: roxmltree::Node, out: &mut String) -> bool {
                     .map(|r| {
                         r.children()
                             .filter(|c| c.tag_name().name() == "tc")
-                            .map(|c| c.descendants().filter(|t| t.tag_name().name() == "t").filter_map(|t| t.text()).collect::<Vec<_>>().join(" "))
+                            .map(|c| {
+                                c.descendants()
+                                    .filter(|t| t.tag_name().name() == "t")
+                                    .filter_map(|t| t.text())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
                             .collect()
                     })
                     .collect();
@@ -303,9 +323,12 @@ fn docx_blocks(parent: roxmltree::Node, out: &mut String) -> bool {
 
 fn docx(path: &Path) -> Result<String> {
     let mut zip = open_zip(path)?;
-    let xml = zip_text(&mut zip, "word/document.xml").context(crate::tr::tr("Belgede metin bulunamadı"))?;
+    let xml = zip_text(&mut zip, "word/document.xml")
+        .context(crate::tr::tr("Belgede metin bulunamadı"))?;
     let doc = roxmltree::Document::parse(&xml).context(crate::tr::tr("Belge okunamadı"))?;
-    let Some(body) = doc.descendants().find(|n| n.tag_name().name() == "body") else { bail!(crate::tr::tr("Belgede metin bulunamadı")) };
+    let Some(body) = doc.descendants().find(|n| n.tag_name().name() == "body") else {
+        bail!(crate::tr::tr("Belgede metin bulunamadı"))
+    };
     let mut out = String::new();
     docx_blocks(body, &mut out);
     Ok(end(out))
@@ -324,9 +347,13 @@ fn docx(path: &Path) -> Result<String> {
 /// structure only, as for the other documents here: no fonts, alignment, pictures or page layout.
 fn udf(path: &Path) -> Result<String> {
     let mut zip = open_zip(path)?;
-    let xml = zip_text(&mut zip, "content.xml").context(crate::tr::tr("Belgede metin bulunamadı"))?;
+    let xml =
+        zip_text(&mut zip, "content.xml").context(crate::tr::tr("Belgede metin bulunamadı"))?;
     let mut out = udf_content(&xml)?;
-    if let Some(notes) = zip_text(&mut zip, "comments.xml").map(|x| udf_notes(&x)).filter(|n| !n.is_empty()) {
+    if let Some(notes) = zip_text(&mut zip, "comments.xml")
+        .map(|x| udf_notes(&x))
+        .filter(|n| !n.is_empty())
+    {
         push_block(&mut out, &format!("### {}", crate::tr::tr("Notlar")));
         for note in notes {
             push_block(&mut out, &note);
@@ -334,23 +361,35 @@ fn udf(path: &Path) -> Result<String> {
     }
     // (said, not checked: checking a signature needs the courts' certificates, and a preview must not pass for a verdict)
     if zip.by_name("sign.sgn").is_ok() {
-        push_block(&mut out, &format!("*{}*", crate::tr::tr("Belgede bir imza var (doğrulanmadı)")));
+        push_block(
+            &mut out,
+            &format!("*{}*", crate::tr::tr("Belgede bir imza var (doğrulanmadı)")),
+        );
     }
     Ok(end(out))
 }
 
 /// The text a UYAP element points at: `startOffset` and `length` in UTF-16 units of the document's one text.
 fn udf_slice(n: roxmltree::Node, units: &[u16]) -> String {
-    let at = |name: &str| attr(n, name).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let at = |name: &str| {
+        attr(n, name)
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+    };
     let start = at("startOffset").min(units.len());
     let end = start.saturating_add(at("length")).min(units.len());
     String::from_utf16_lossy(&units[start..end])
 }
 
 /// The `template`'s own text as UTF-16 units, and its `elements`.
-fn udf_parts<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> Option<(Vec<u16>, roxmltree::Node<'a, 'i>)> {
+fn udf_parts<'a, 'i>(
+    doc: &'a roxmltree::Document<'i>,
+) -> Option<(Vec<u16>, roxmltree::Node<'a, 'i>)> {
     let template = doc.root_element();
-    let text: String = child(template, "content")?.children().filter_map(|t| t.text()).collect();
+    let text: String = child(template, "content")?
+        .children()
+        .filter_map(|t| t.text())
+        .collect();
     Some((text.encode_utf16().collect(), child(template, "elements")?))
 }
 
@@ -393,16 +432,27 @@ impl UdfLists {
     }
 }
 
-fn udf_blocks(parent: roxmltree::Node, units: &[u16], lists: &mut UdfLists, out: &mut String) -> bool {
+fn udf_blocks(
+    parent: roxmltree::Node,
+    units: &[u16],
+    lists: &mut UdfLists,
+    out: &mut String,
+) -> bool {
     for n in parent.children().filter(|n| n.is_element()) {
         let ok = match n.tag_name().name() {
             "paragraph" => {
                 let text = udf_para(n, units);
                 let text = text.trim();
-                let (numbered, bulleted) = (attr(n, "Numbered") == Some("true"), attr(n, "Bulleted") == Some("true"));
+                let (numbered, bulleted) = (
+                    attr(n, "Numbered") == Some("true"),
+                    attr(n, "Bulleted") == Some("true"),
+                );
                 // a list item stands as deep as its level, but never more than one below the item before it: a deeper line
                 // with nothing above it would be read as a code block
-                let asked = attr(n, "ListLevel").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 6);
+                let asked = attr(n, "ListLevel")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 6);
                 let level = asked.min(lists.last_level + 1);
                 let indent = "   ".repeat(level - 1);
                 if text.is_empty() {
@@ -429,7 +479,13 @@ fn udf_blocks(parent: roxmltree::Node, units: &[u16], lists: &mut UdfLists, out:
                     .map(|r| {
                         r.children()
                             .filter(|c| c.tag_name().name() == "cell")
-                            .map(|c| c.children().filter(|p| p.tag_name().name() == "paragraph").map(|p| udf_para(p, units)).collect::<Vec<_>>().join(" "))
+                            .map(|c| {
+                                c.children()
+                                    .filter(|p| p.tag_name().name() == "paragraph")
+                                    .map(|p| udf_para(p, units))
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
                             .collect()
                     })
                     .collect();
@@ -440,7 +496,12 @@ fn udf_blocks(parent: roxmltree::Node, units: &[u16], lists: &mut UdfLists, out:
                     t.push('|');
                     for c in 0..cols {
                         t.push(' ');
-                        t.push_str(r.get(c).map(|s| s.trim().replace('|', "\\|")).unwrap_or_default().as_str());
+                        t.push_str(
+                            r.get(c)
+                                .map(|s| s.trim().replace('|', "\\|"))
+                                .unwrap_or_default()
+                                .as_str(),
+                        );
                         t.push_str(" |");
                     }
                     t.push('\n');
@@ -474,7 +535,9 @@ fn udf_blocks(parent: roxmltree::Node, units: &[u16], lists: &mut UdfLists, out:
 
 fn udf_content(xml: &str) -> Result<String> {
     let doc = roxmltree::Document::parse(xml).context(crate::tr::tr("Belge okunamadı"))?;
-    let Some((units, elements)) = udf_parts(&doc) else { bail!(crate::tr::tr("Belgede metin bulunamadı")) };
+    let Some((units, elements)) = udf_parts(&doc) else {
+        bail!(crate::tr::tr("Belgede metin bulunamadı"))
+    };
     let mut out = String::new();
     udf_blocks(elements, &units, &mut UdfLists::default(), &mut out);
     Ok(out)
@@ -482,17 +545,28 @@ fn udf_content(xml: &str) -> Result<String> {
 
 /// The notes of `comments.xml`, one line each: who wrote it, then the note. Empty when it cannot be read.
 fn udf_notes(xml: &str) -> Vec<String> {
-    let Ok(doc) = roxmltree::Document::parse(xml) else { return Vec::new() };
-    let Some((units, elements)) = udf_parts(&doc) else { return Vec::new() };
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return Vec::new();
+    };
+    let Some((units, elements)) = udf_parts(&doc) else {
+        return Vec::new();
+    };
     elements
         .children()
         .filter(|c| c.tag_name().name() == "comment")
         .filter_map(|c| {
-            let text = c.children().filter(|p| p.tag_name().name() == "paragraph").map(|p| udf_para(p, &units)).collect::<Vec<_>>().join(" ");
+            let text = c
+                .children()
+                .filter(|p| p.tag_name().name() == "paragraph")
+                .map(|p| udf_para(p, &units))
+                .collect::<Vec<_>>()
+                .join(" ");
             let text = text.trim();
-            (!text.is_empty()).then(|| match attr(c, "usr").map(str::trim).filter(|u| !u.is_empty()) {
-                Some(who) => format!("- **{}:** {text}", esc(who)),
-                None => format!("- {text}"),
+            (!text.is_empty()).then(|| {
+                match attr(c, "usr").map(str::trim).filter(|u| !u.is_empty()) {
+                    Some(who) => format!("- **{}:** {text}", esc(who)),
+                    None => format!("- {text}"),
+                }
             })
         })
         .collect()
@@ -502,7 +576,13 @@ fn udf_notes(xml: &str) -> Vec<String> {
 
 /// "BC12" -> column 54 (0-based).
 fn column_of(cell_ref: &str) -> usize {
-    cell_ref.bytes().take_while(u8::is_ascii_alphabetic).fold(0usize, |n, b| n * 26 + (b.to_ascii_uppercase() - b'A') as usize + 1).saturating_sub(1)
+    cell_ref
+        .bytes()
+        .take_while(u8::is_ascii_alphabetic)
+        .fold(0usize, |n, b| {
+            n * 26 + (b.to_ascii_uppercase() - b'A') as usize + 1
+        })
+        .saturating_sub(1)
 }
 
 const SHEET_ROWS: usize = 500;
@@ -526,8 +606,17 @@ fn xlsx_sheet(xml: &str, shared: &[String]) -> Result<(Vec<Vec<String>>, bool)> 
             }
             let raw = child(c, "v").and_then(|v| v.text()).unwrap_or("");
             let value = match attr(c, "t") {
-                Some("s") => raw.parse::<usize>().ok().and_then(|i| shared.get(i)).cloned().unwrap_or_default(),
-                Some("inlineStr") => c.descendants().filter(|t| t.tag_name().name() == "t").filter_map(|t| t.text()).collect(),
+                Some("s") => raw
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| shared.get(i))
+                    .cloned()
+                    .unwrap_or_default(),
+                Some("inlineStr") => c
+                    .descendants()
+                    .filter(|t| t.tag_name().name() == "t")
+                    .filter_map(|t| t.text())
+                    .collect(),
                 Some("b") => if raw == "1" { "TRUE" } else { "FALSE" }.to_string(),
                 _ => raw.to_string(),
             };
@@ -548,12 +637,19 @@ fn xlsx(path: &Path) -> Result<String> {
     // the texts of the cells are kept once, apart from the sheets
     let shared: Vec<String> = match zip_text(&mut zip, "xl/sharedStrings.xml") {
         Some(xml) => {
-            let doc = roxmltree::Document::parse(&xml).context(crate::tr::tr("Çalışma kitabı okunamadı"))?;
+            let doc = roxmltree::Document::parse(&xml)
+                .context(crate::tr::tr("Çalışma kitabı okunamadı"))?;
             doc.descendants()
                 .filter(|n| n.tag_name().name() == "si")
                 .map(|si| {
                     // (phonetic guides of East Asian text are not part of the cell's text)
-                    si.descendants().filter(|t| t.tag_name().name() == "t" && !t.ancestors().any(|a| a.tag_name().name() == "rPh")).filter_map(|t| t.text()).collect()
+                    si.descendants()
+                        .filter(|t| {
+                            t.tag_name().name() == "t"
+                                && !t.ancestors().any(|a| a.tag_name().name() == "rPh")
+                        })
+                        .filter_map(|t| t.text())
+                        .collect()
                 })
                 .collect()
         }
@@ -562,12 +658,19 @@ fn xlsx(path: &Path) -> Result<String> {
     let names: Vec<String> = zip_text(&mut zip, "xl/workbook.xml")
         .and_then(|xml| {
             let doc = roxmltree::Document::parse(&xml).ok()?;
-            Some(doc.descendants().filter(|n| n.tag_name().name() == "sheet").filter_map(|s| attr(s, "name").map(str::to_string)).collect())
+            Some(
+                doc.descendants()
+                    .filter(|n| n.tag_name().name() == "sheet")
+                    .filter_map(|s| attr(s, "name").map(str::to_string))
+                    .collect(),
+            )
         })
         .unwrap_or_default();
     let mut out = String::new();
     for i in 1..=16usize {
-        let Some(xml) = zip_text(&mut zip, &format!("xl/worksheets/sheet{i}.xml")) else { break };
+        let Some(xml) = zip_text(&mut zip, &format!("xl/worksheets/sheet{i}.xml")) else {
+            break;
+        };
         let (rows, cut) = xlsx_sheet(&xml, &shared)?;
         let name = names.get(i - 1).cloned().unwrap_or_else(|| format!("{i}"));
         if !push_block(&mut out, &format!("## {}", esc(&name))) {
@@ -590,11 +693,17 @@ fn pptx(path: &Path) -> Result<String> {
     let mut zip = open_zip(path)?;
     let mut out = String::new();
     for i in 1..=2000usize {
-        let Some(xml) = zip_text(&mut zip, &format!("ppt/slides/slide{i}.xml")) else { break };
+        let Some(xml) = zip_text(&mut zip, &format!("ppt/slides/slide{i}.xml")) else {
+            break;
+        };
         let doc = roxmltree::Document::parse(&xml).context(crate::tr::tr("Slayt okunamadı"))?;
         let mut lines: Vec<String> = Vec::new();
         for p in doc.descendants().filter(|n| n.tag_name().name() == "p") {
-            let text: String = p.descendants().filter(|t| t.tag_name().name() == "t").filter_map(|t| t.text()).collect();
+            let text: String = p
+                .descendants()
+                .filter(|t| t.tag_name().name() == "t")
+                .filter_map(|t| t.text())
+                .collect();
             if !text.trim().is_empty() {
                 lines.push(text.trim().to_string());
             }
@@ -604,7 +713,11 @@ fn pptx(path: &Path) -> Result<String> {
         if !push_block(&mut out, &format!("## {i}. {}", esc(&title))) {
             break;
         }
-        let rest: Vec<String> = lines.iter().skip(1).map(|l| format!("- {}", esc(l))).collect();
+        let rest: Vec<String> = lines
+            .iter()
+            .skip(1)
+            .map(|l| format!("- {}", esc(l)))
+            .collect();
         push_block(&mut out, &rest.join("\n"));
     }
     if out.is_empty() {
@@ -617,7 +730,8 @@ fn pptx(path: &Path) -> Result<String> {
 
 fn odf(path: &Path) -> Result<String> {
     let mut zip = open_zip(path)?;
-    let xml = zip_text(&mut zip, "content.xml").context(crate::tr::tr("Belgede metin bulunamadı"))?;
+    let xml =
+        zip_text(&mut zip, "content.xml").context(crate::tr::tr("Belgede metin bulunamadı"))?;
     let doc = roxmltree::Document::parse(&xml).context(crate::tr::tr("Belge okunamadı"))?;
     let mut out = String::new();
     for n in doc.descendants() {
@@ -626,9 +740,16 @@ fn odf(path: &Path) -> Result<String> {
             continue;
         }
         // (a paragraph inside a paragraph-like parent is that parent's text already)
-        let text: String = n.descendants().filter(|t| t.is_text()).filter_map(|t| t.text()).collect();
+        let text: String = n
+            .descendants()
+            .filter(|t| t.is_text())
+            .filter_map(|t| t.text())
+            .collect();
         let block = if name == "h" {
-            let level = attr(n, "outline-level").and_then(|l| l.parse::<usize>().ok()).unwrap_or(1).clamp(1, 6);
+            let level = attr(n, "outline-level")
+                .and_then(|l| l.parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 6);
             format!("{} {}", "#".repeat(level), esc(text.trim()))
         } else {
             esc(text.trim())
@@ -645,14 +766,44 @@ fn odf(path: &Path) -> Result<String> {
 /// Decodes one byte of an RTF `\'hh` escape with the document's code page.
 fn ansi_char(byte: u8, codepage: u32) -> char {
     let label = format!("windows-{codepage}");
-    let enc = encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::WINDOWS_1252);
-    enc.decode_without_bom_handling(&[byte]).0.chars().next().unwrap_or('?')
+    let enc =
+        encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::WINDOWS_1252);
+    enc.decode_without_bom_handling(&[byte])
+        .0
+        .chars()
+        .next()
+        .unwrap_or('?')
 }
 
 /// Groups whose content is not the document's text.
 const RTF_SKIP: &[&str] = &[
-    "fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "header", "footer", "headerl", "headerr", "footerl", "footerr", "footnote", "themedata", "colorschememapping",
-    "latentstyles", "datastore", "listtable", "listoverridetable", "rsidtbl", "generator", "xmlnstbl", "mmathPr", "fldinst", "revtbl", "bkmkstart", "bkmkend",
+    "fonttbl",
+    "colortbl",
+    "stylesheet",
+    "info",
+    "pict",
+    "object",
+    "header",
+    "footer",
+    "headerl",
+    "headerr",
+    "footerl",
+    "footerr",
+    "footnote",
+    "themedata",
+    "colorschememapping",
+    "latentstyles",
+    "datastore",
+    "listtable",
+    "listoverridetable",
+    "rsidtbl",
+    "generator",
+    "xmlnstbl",
+    "mmathPr",
+    "fldinst",
+    "revtbl",
+    "bkmkstart",
+    "bkmkend",
 ];
 
 /// RTF as Markdown: the text with its paragraphs, bold and italic. Tables come out as their
@@ -667,7 +818,12 @@ fn rtf(bytes: &[u8]) -> String {
         uc: usize,
     }
     let mut stack: Vec<State> = Vec::new();
-    let mut st = State { bold: false, italic: false, skip: false, uc: 1 };
+    let mut st = State {
+        bold: false,
+        italic: false,
+        skip: false,
+        uc: 1,
+    };
     let mut codepage = 1252u32;
     let mut out = String::new();
     let mut para = Para::default();
@@ -714,7 +870,9 @@ fn rtf(bytes: &[u8]) -> String {
                             i += 1;
                         }
                     }
-                    let num: Option<i32> = std::str::from_utf8(&bytes[num_start..i]).ok().and_then(|s| s.parse().ok());
+                    let num: Option<i32> = std::str::from_utf8(&bytes[num_start..i])
+                        .ok()
+                        .and_then(|s| s.parse().ok());
                     // one space after a control word belongs to it
                     if i < n && bytes[i] == b' ' {
                         i += 1;
@@ -760,7 +918,10 @@ fn rtf(bytes: &[u8]) -> String {
                     i += 1;
                     match c {
                         b'\'' => {
-                            let hex = bytes.get(i..i + 2).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+                            let hex = bytes
+                                .get(i..i + 2)
+                                .and_then(|h| std::str::from_utf8(h).ok())
+                                .and_then(|h| u8::from_str_radix(h, 16).ok());
                             i = (i + 2).min(n);
                             if let Some(b) = hex {
                                 let mut buf = [0u8; 4];
@@ -795,7 +956,11 @@ fn rtf(bytes: &[u8]) -> String {
                 if !st.skip {
                     for &b in &bytes[start..i] {
                         let mut buf = [0u8; 4];
-                        let ch = if b < 0x80 { b as char } else { ansi_char(b, codepage) };
+                        let ch = if b < 0x80 {
+                            b as char
+                        } else {
+                            ansi_char(b, codepage)
+                        };
                         put!(ch.encode_utf8(&mut buf));
                     }
                 }
@@ -817,7 +982,11 @@ fn strip_blocks(html: &str, tag: &str) -> String {
     while let Some(i) = lower[at..].find(&open) {
         let start = at + i;
         // "<style" but not "<styles"
-        let after = lower.as_bytes().get(start + open.len()).copied().unwrap_or(b'>');
+        let after = lower
+            .as_bytes()
+            .get(start + open.len())
+            .copied()
+            .unwrap_or(b'>');
         if after.is_ascii_alphanumeric() {
             out.push_str(&html[at..start + open.len()]);
             at = start + open.len();
@@ -844,7 +1013,10 @@ fn html(bytes: &[u8]) -> String {
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).to_ascii_lowercase();
     let named = head.find("charset=").map(|i| {
         let rest = head[i + 8..].trim_start_matches(['"', '\'', ' ']);
-        rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).next().unwrap_or("").to_string()
+        rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .next()
+            .unwrap_or("")
+            .to_string()
     });
     let enc = encoding_rs::Encoding::for_bom(bytes)
         .map(|(e, _)| e)
@@ -866,7 +1038,8 @@ mod tests {
     fn zip_of(path: &Path, files: &[(&str, &str)]) {
         let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
         for (name, text) in files {
-            z.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            z.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
             z.write_all(text.as_bytes()).unwrap();
         }
         z.finish().unwrap();
@@ -890,12 +1063,17 @@ mod tests {
 </w:body></w:document>"#;
         zip_of(&p, &[("word/document.xml", xml)]);
         assert_eq!(kind_of("docx", b"PK\x03\x04"), Some(Kind::Docx));
-        let Doc::Markdown(md) = read(&p, Kind::Docx, &|s| s.to_string()).unwrap() else { panic!() };
+        let Doc::Markdown(md) = read(&p, Kind::Docx, &|s| s.to_string()).unwrap() else {
+            panic!()
+        };
         assert!(md.starts_with("# Rapor\n\n"), "{md}");
         // adjacent bold runs are one; the spaces stay outside the marks; "*" is escaped
         assert!(md.contains("Bu **önemli bir** *not*: 2\\*3\n\n"), "{md}");
         assert!(md.contains("- madde\n\n"), "{md}");
-        assert!(md.contains("| Ad | Tutar |\n| --- | --- |\n| a\\|b | 5 |\n"), "{md}");
+        assert!(
+            md.contains("| Ad | Tutar |\n| --- | --- |\n| a\\|b | 5 |\n"),
+            "{md}"
+        );
     }
 
     #[test]
@@ -904,24 +1082,47 @@ mod tests {
         zip_of(
             &p,
             &[
-                ("xl/sharedStrings.xml", r#"<sst xmlns="x"><si><t>Ürün</t></si><si><r><t>Fi</t></r><r><t>yat</t></r></si><si><t>Elma</t></si></sst>"#),
-                ("xl/workbook.xml", r#"<workbook xmlns="x"><sheets><sheet name="Satış" sheetId="1"/></sheets></workbook>"#),
+                (
+                    "xl/sharedStrings.xml",
+                    r#"<sst xmlns="x"><si><t>Ürün</t></si><si><r><t>Fi</t></r><r><t>yat</t></r></si><si><t>Elma</t></si></sst>"#,
+                ),
+                (
+                    "xl/workbook.xml",
+                    r#"<workbook xmlns="x"><sheets><sheet name="Satış" sheetId="1"/></sheets></workbook>"#,
+                ),
                 (
                     "xl/worksheets/sheet1.xml",
                     r#"<worksheet xmlns="x"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="C2"><v>12.5</v></c></row></sheetData></worksheet>"#,
                 ),
             ],
         );
-        let Doc::Markdown(md) = read(&p, Kind::Xlsx, &|s| s.to_string()).unwrap() else { panic!() };
+        let Doc::Markdown(md) = read(&p, Kind::Xlsx, &|s| s.to_string()).unwrap() else {
+            panic!()
+        };
         // (C2 with B2 empty: the cell stays in its column)
-        assert_eq!(md, "## Satış\n\n| Ürün | Fiyat |  |\n| --- | --- | --- |\n| Elma |  | 12.5 |\n\n");
+        assert_eq!(
+            md,
+            "## Satış\n\n| Ürün | Fiyat |  |\n| --- | --- | --- |\n| Elma |  | 12.5 |\n\n"
+        );
         assert_eq!(column_of("A1"), 0);
         assert_eq!(column_of("AB7"), 27);
 
         let p = tmp("a.pptx");
-        let slide = |t: &str, b: &str| format!(r#"<p:sld xmlns:p="p" xmlns:a="a"><p:sp><p:txBody><a:p><a:r><a:t>{t}</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:txBody><a:p><a:r><a:t>{b}</a:t></a:r></a:p><a:p/></p:txBody></p:sp></p:sld>"#);
-        zip_of(&p, &[("ppt/slides/slide1.xml", &slide("Giriş", "ilk madde")), ("ppt/slides/slide2.xml", &slide("Sonuç", "son"))]);
-        let Doc::Markdown(md) = read(&p, Kind::Pptx, &|s| s.to_string()).unwrap() else { panic!() };
+        let slide = |t: &str, b: &str| {
+            format!(
+                r#"<p:sld xmlns:p="p" xmlns:a="a"><p:sp><p:txBody><a:p><a:r><a:t>{t}</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:txBody><a:p><a:r><a:t>{b}</a:t></a:r></a:p><a:p/></p:txBody></p:sp></p:sld>"#
+            )
+        };
+        zip_of(
+            &p,
+            &[
+                ("ppt/slides/slide1.xml", &slide("Giriş", "ilk madde")),
+                ("ppt/slides/slide2.xml", &slide("Sonuç", "son")),
+            ],
+        );
+        let Doc::Markdown(md) = read(&p, Kind::Pptx, &|s| s.to_string()).unwrap() else {
+            panic!()
+        };
         assert_eq!(md, "## 1. Giriş\n\n- ilk madde\n\n## 2. Sonuç\n\n- son\n\n");
     }
 
@@ -933,7 +1134,13 @@ mod tests {
         let text = "Esas No: 2026/1\nderin\nBAŞLIK\nDAVACI\t: Ali 😀 Veli\nSilinen söz kalır\nbir\naçıklama\niki\nalt\nmadde\n\u{200b}\nA\nB\nC\n\u{200b}\nİkinci sayfa\n";
         let off = |needle: &str| text[..text.find(needle).unwrap()].encode_utf16().count();
         let len = |s: &str| s.encode_utf16().count();
-        let run = |s: &str, more: &str| format!(r#"<content resolver="hvl-default" {more} startOffset="{}" length="{}"/>"#, off(s), len(s));
+        let run = |s: &str, more: &str| {
+            format!(
+                r#"<content resolver="hvl-default" {more} startOffset="{}" length="{}"/>"#,
+                off(s),
+                len(s)
+            )
+        };
         let content = format!(
             r#"<?xml version="1.0" encoding="UTF-8" ?>
 
@@ -981,10 +1188,19 @@ mod tests {
 <elements resolver="hvl-default" ><comment type="1" strtOffs="3" endOffs="9" indx="0" time="1" usr="Deneme Büro"><paragraph><content startOffset="0" length="16"/></paragraph></comment></elements>
 </template>"#;
         let p = tmp("a.udf");
-        zip_of(&p, &[("content.xml", &content), ("comments.xml", notes), ("sign.sgn", "x")]);
+        zip_of(
+            &p,
+            &[
+                ("content.xml", &content),
+                ("comments.xml", notes),
+                ("sign.sgn", "x"),
+            ],
+        );
         assert_eq!(kind_of("udf", b"PK\x03\x04"), Some(Kind::Udf));
         assert_eq!(kind_of("udf", b"not a zip"), None);
-        let Doc::Markdown(md) = read(&p, Kind::Udf, &|s| s.to_string()).unwrap() else { panic!() };
+        let Doc::Markdown(md) = read(&p, Kind::Udf, &|s| s.to_string()).unwrap() else {
+            panic!()
+        };
         assert_eq!(
             md,
             "Esas No: 2026/1\n\n1. derin\n\n**BAŞLIK**\n\n**DAVACI**\t: Ali 😀 Veli\n\n~~Silinen söz~~ *kalır*\n\n1. bir\n\naçıklama\n\n2. iki\n\n   1. alt\n\n- madde\n\n| A | **B** |\n| --- | --- |\n| C |  |\n\n---\n\nİkinci sayfa\n\n### Notlar\n\n- **Deneme Büro:** Bu kısım önemli\n\n*Belgede bir imza var (doğrulanmadı)*\n\n"
@@ -992,15 +1208,31 @@ mod tests {
         // no notes and no signature: neither is said; a zip that is no UYAP document says so and does not panic
         let p = tmp("b.udf");
         zip_of(&p, &[("content.xml", &content)]);
-        let Doc::Markdown(md) = read(&p, Kind::Udf, &|s| s.to_string()).unwrap() else { panic!() };
+        let Doc::Markdown(md) = read(&p, Kind::Udf, &|s| s.to_string()).unwrap() else {
+            panic!()
+        };
         assert!(md.ends_with("İkinci sayfa\n\n"), "{md}");
         let p = tmp("c.udf");
-        zip_of(&p, &[("content.xml", "<template><elements/></template>"), ("other.xml", "<a/>")]);
+        zip_of(
+            &p,
+            &[
+                ("content.xml", "<template><elements/></template>"),
+                ("other.xml", "<a/>"),
+            ],
+        );
         assert!(read(&p, Kind::Udf, &|s| s.to_string()).is_err());
         // an element that points past the end of the text gives what there is
         let p = tmp("d.udf");
-        zip_of(&p, &[("content.xml", r#"<template><content><![CDATA[kısa]]></content><elements><paragraph><content startOffset="2" length="900"/></paragraph><paragraph><content startOffset="900" length="5"/></paragraph></elements></template>"#)]);
-        let Doc::Markdown(md) = read(&p, Kind::Udf, &|s| s.to_string()).unwrap() else { panic!() };
+        zip_of(
+            &p,
+            &[(
+                "content.xml",
+                r#"<template><content><![CDATA[kısa]]></content><elements><paragraph><content startOffset="2" length="900"/></paragraph><paragraph><content startOffset="900" length="5"/></paragraph></elements></template>"#,
+            )],
+        );
+        let Doc::Markdown(md) = read(&p, Kind::Udf, &|s| s.to_string()).unwrap() else {
+            panic!()
+        };
         assert_eq!(md, "sa\n\n");
     }
 
@@ -1008,7 +1240,10 @@ mod tests {
     fn rtf_becomes_markdown() {
         let src = br"{\rtf1\ansi\ansicpg1254\deff0{\fonttbl{\f0 Arial;}}{\colortbl;\red0\green0\blue0;}{\*\generator Riched20;}\pard Merhaba {\b kal\'fdn} ve {\i e\u287?ik}\par \'dd\'fe \u8364?5 \{tamam\}\line ikinci sat\u305?r\par}";
         let md = rtf(src);
-        assert_eq!(md, "Merhaba **kalın** ve *eğik*\n\nİş €5 {tamam}  \nikinci satır\n\n");
+        assert_eq!(
+            md,
+            "Merhaba **kalın** ve *eğik*\n\nİş €5 {tamam}  \nikinci satır\n\n"
+        );
         assert_eq!(kind_of("rtf", br"{\rtf1\ansi"), Some(Kind::Rtf));
     }
 
@@ -1016,7 +1251,10 @@ mod tests {
     fn html_loses_scripts_and_keeps_its_encoding() {
         let page = b"<html><head><meta charset=\"windows-1254\"><style>p{color:red}</style></head><body><SCRIPT>alert(1)</SCRIPT><p>\xdd\xfe <styles>x</styles></p></body></html>";
         let out = html(page);
-        assert!(!out.to_lowercase().contains("alert") && !out.contains("color:red"), "{out}");
+        assert!(
+            !out.to_lowercase().contains("alert") && !out.contains("color:red"),
+            "{out}"
+        );
         assert!(out.contains("<p>İş <styles>x</styles></p>"), "{out}");
         // UTF-8 by default
         assert!(html("<p>çğ</p>".as_bytes()).contains("çğ"));

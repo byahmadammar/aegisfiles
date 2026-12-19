@@ -35,6 +35,7 @@ struct Store {
     /// Most recently visited first.
     visits: Vec<Visit>,
     loaded: bool,
+    unreadable_on_load: bool,
     save_pending: bool,
     /// The sidebar's recent folders, as listed last.
     listed: Vec<PathBuf>,
@@ -53,11 +54,44 @@ fn file() -> Option<PathBuf> {
 }
 
 fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 fn read_file() -> Vec<Visit> {
-    file().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let Some(p) = file() else { return Vec::new() };
+    read_file_from(&p)
+}
+
+fn read_file_checked(path: &Path) -> Result<Vec<Visit>, std::io::Error> {
+    let text = match rf_core::read_config(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            rf_core::backup_corrupt_checked(path)?;
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_str::<Vec<Visit>>(text.trim_start_matches('\u{feff}')) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            log::warn!("folder history parse {}: {e}", path.display());
+            rf_core::backup_corrupt_checked(path)?;
+            Ok(Vec::new())
+        }
+    }
+}
+
+pub(crate) fn read_file_from(path: &Path) -> Vec<Visit> {
+    match read_file_checked(path) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("folder history load {}: {e}", path.display());
+            Vec::new()
+        }
+    }
 }
 
 fn loaded(st: &mut Store) -> &mut Vec<Visit> {
@@ -71,13 +105,21 @@ fn loaded(st: &mut Store) -> &mut Vec<Visit> {
 fn take_in(st: &mut Store, on_disk: Vec<Visit>) {
     st.loaded = true;
     st.visits = merge(std::mem::take(&mut st.visits), on_disk);
-    let Store { visits, forgotten, .. } = st;
-    visits.retain(|v| !forgotten.iter().any(|(k, at)| v.last_ms <= *at && (k.is_empty() || *k == key(&v.path))));
+    let Store {
+        visits, forgotten, ..
+    } = st;
+    visits.retain(|v| {
+        !forgotten
+            .iter()
+            .any(|(k, at)| v.last_ms <= *at && (k.is_empty() || *k == key(&v.path)))
+    });
 }
 
 /// The same folder whatever its case or a trailing separator (Windows paths).
 fn key(p: &Path) -> String {
-    p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()
+    p.to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase()
 }
 
 /// Notes a visit to `loc` (folders on disk or the network only; a path carrying a password is never kept).
@@ -93,10 +135,12 @@ pub fn record(loc: &Location) {
     touch(&mut st.visits, p, now_ms());
     if !st.save_pending {
         st.save_pending = true;
-        let _ = std::thread::Builder::new().name("rf-history-save".into()).spawn(|| {
-            std::thread::sleep(SAVE_AFTER);
-            save();
-        });
+        let _ = std::thread::Builder::new()
+            .name("rf-history-save".into())
+            .spawn(|| {
+                std::thread::sleep(SAVE_AFTER);
+                save();
+            });
     }
 }
 
@@ -114,7 +158,14 @@ fn touch(visits: &mut Vec<Visit>, p: &Path, now: i64) {
             visits.insert(0, v);
         }
         None => {
-            visits.insert(0, Visit { path: p.to_path_buf(), last_ms: now, count: 1 });
+            visits.insert(
+                0,
+                Visit {
+                    path: p.to_path_buf(),
+                    last_ms: now,
+                    count: 1,
+                },
+            );
             visits.truncate(KEEP);
         }
     }
@@ -141,23 +192,68 @@ fn merge(a: Vec<Visit>, b: Vec<Visit>) -> Vec<Visit> {
     out
 }
 
+fn save_to_checked(path: &Path, incoming: &[Visit]) -> std::io::Result<()> {
+    let on_disk = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+        Ok(_) => read_file_checked(path)?,
+    };
+    let merged = merge(incoming.to_vec(), on_disk);
+    let json = serde_json::to_vec(&merged).map_err(std::io::Error::other)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let res = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 fn save() {
     let Some(path) = file() else { return };
-    // what another process wrote meanwhile is kept; the file is read before the lock is taken, so a visit never waits for the disk
-    let on_disk = read_file();
+    // Fail-closed (A11): never overwrite an unreadable/locked/access-denied history file.
+    let on_disk = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            log::error!("folder history save ABORTED (stat failed): {e}");
+            STORE.lock().unreadable_on_load = true;
+            return;
+        }
+        Ok(_) => match read_file_checked(&path) {
+            Ok(v) => v,
+            Err(e) => {
+                log::error!("folder history save ABORTED (read/backup failed): {e}");
+                STORE.lock().unreadable_on_load = true;
+                return;
+            }
+        },
+    };
     let mut st = STORE.lock();
+    st.unreadable_on_load = false;
     st.save_pending = false;
     take_in(&mut st, on_disk);
     let all = st.visits.clone();
     drop(st);
-    let Ok(json) = serde_json::to_vec(&all) else { return };
+    let Ok(json) = serde_json::to_vec(&all) else {
+        return;
+    };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    // written beside and moved over, so a crash mid-write cannot leave half a file
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     if let Err(e) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &path)) {
+        let _ = std::fs::remove_file(&tmp);
         log::warn!("folder history save: {e}");
+    }
+}
+
+/// Synchronously flushes any pending debounced folder-history write (called on shutdown/logoff).
+pub fn flush_now() {
+    let pending = STORE.lock().save_pending;
+    if pending {
+        save();
     }
 }
 
@@ -207,7 +303,9 @@ fn latest(visits: &[Visit], n: usize, pins: &[PathBuf]) -> Vec<PathBuf> {
         .iter()
         .filter(|v| {
             let k = key(&v.path);
-            let passed = after.as_ref().is_some_and(|(next, ms)| ms - v.last_ms < PASSING_MS && *next != k && Path::new(next).starts_with(&k));
+            let passed = after.as_ref().is_some_and(|(next, ms)| {
+                ms - v.last_ms < PASSING_MS && *next != k && Path::new(next).starts_with(&k)
+            });
             // ("c:", and "" for the root on Linux: those are under Drives)
             let keep = !passed && !k.is_empty() && !k.ends_with(':') && !pins.contains(&k);
             after = Some((k, v.last_ms));
@@ -221,7 +319,12 @@ fn latest(visits: &[Visit], n: usize, pins: &[PathBuf]) -> Vec<PathBuf> {
 /// `latest` as the sidebar shows it: a folder that is listed already keeps its row, so that rows do not move under the pointer.
 /// One visited since goes first; an older one that gets the place of a removed one goes last.
 fn in_place(shown: &[PathBuf], mut latest: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut rest = latest.split_off(latest.iter().position(|p| shown.contains(p)).unwrap_or(latest.len()));
+    let mut rest = latest.split_off(
+        latest
+            .iter()
+            .position(|p| shown.contains(p))
+            .unwrap_or(latest.len()),
+    );
     rest.sort_by_key(|p| shown.iter().position(|s| s == p).unwrap_or(usize::MAX));
     latest.append(&mut rest);
     latest
@@ -258,7 +361,11 @@ mod tests {
     use super::*;
 
     fn visit(p: &str, last_ms: i64, count: u32) -> Visit {
-        Visit { path: PathBuf::from(p), last_ms, count }
+        Visit {
+            path: PathBuf::from(p),
+            last_ms,
+            count,
+        }
     }
 
     #[test]
@@ -276,9 +383,22 @@ mod tests {
 
     #[test]
     fn merging_keeps_the_latest_visit_and_the_larger_count() {
-        let m = merge(vec![visit(r"C:\a", 5, 1), visit(r"C:\b", 1, 9)], vec![visit(r"c:\B", 7, 2), visit(r"C:\c", 3, 1)]);
-        let got: Vec<_> = m.iter().map(|v| (v.path.to_string_lossy().into_owned(), v.last_ms, v.count)).collect();
-        assert_eq!(got, [(r"c:\B".into(), 7, 9), (r"C:\a".into(), 5, 1), (r"C:\c".into(), 3, 1)]);
+        let m = merge(
+            vec![visit(r"C:\a", 5, 1), visit(r"C:\b", 1, 9)],
+            vec![visit(r"c:\B", 7, 2), visit(r"C:\c", 3, 1)],
+        );
+        let got: Vec<_> = m
+            .iter()
+            .map(|v| (v.path.to_string_lossy().into_owned(), v.last_ms, v.count))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (r"c:\B".into(), 7, 9),
+                (r"C:\a".into(), 5, 1),
+                (r"C:\c".into(), 3, 1)
+            ]
+        );
     }
 
     #[test]
@@ -293,11 +413,30 @@ mod tests {
             visit(r"C:\Work\Plans", 30_000, 1),
             visit(r"D:\Old", 1, 1),
         ];
-        let of = |n, pins: &[PathBuf]| latest(&v, n, pins).iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        assert_eq!(of(3, &[]), [r"C:\Work\App\src", r"D:\Music", r"C:\Work\Notes"]);
-        assert_eq!(of(9, &[PathBuf::from(r"d:\music\")]), [r"C:\Work\App\src", r"C:\Work\Notes", r"C:\Work\Plans", r"D:\Old"]);
+        let of = |n, pins: &[PathBuf]| {
+            latest(&v, n, pins)
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of(3, &[]),
+            [r"C:\Work\App\src", r"D:\Music", r"C:\Work\Notes"]
+        );
+        assert_eq!(
+            of(9, &[PathBuf::from(r"d:\music\")]),
+            [
+                r"C:\Work\App\src",
+                r"C:\Work\Notes",
+                r"C:\Work\Plans",
+                r"D:\Old"
+            ]
+        );
         // stayed in before going on to the one inside
-        let v = [visit(r"C:\Work\App", 60_000, 1), visit(r"C:\Work", 50_000, 1)];
+        let v = [
+            visit(r"C:\Work\App", 60_000, 1),
+            visit(r"C:\Work", 50_000, 1),
+        ];
         assert_eq!(latest(&v, 5, &[]).len(), 2);
     }
 
@@ -305,30 +444,54 @@ mod tests {
     fn a_listed_folder_keeps_its_row() {
         let p = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
         assert_eq!(in_place(&[], p(&["a", "b"])), p(&["a", "b"]));
-        assert_eq!(in_place(&p(&["a", "b", "c"]), p(&["c", "a", "b"])), p(&["a", "b", "c"]), "opened from the list");
-        assert_eq!(in_place(&p(&["a", "b", "c"]), p(&["new", "c", "a"])), p(&["new", "a", "c"]));
-        assert_eq!(in_place(&p(&["a", "b", "c"]), p(&["c", "a", "older"])), p(&["a", "c", "older"]), "b was removed");
+        assert_eq!(
+            in_place(&p(&["a", "b", "c"]), p(&["c", "a", "b"])),
+            p(&["a", "b", "c"]),
+            "opened from the list"
+        );
+        assert_eq!(
+            in_place(&p(&["a", "b", "c"]), p(&["new", "c", "a"])),
+            p(&["new", "a", "c"])
+        );
+        assert_eq!(
+            in_place(&p(&["a", "b", "c"]), p(&["c", "a", "older"])),
+            p(&["a", "c", "older"]),
+            "b was removed"
+        );
     }
 
     #[test]
     fn a_forgotten_folder_does_not_come_back_from_the_file() {
         let disk = || vec![visit(r"C:\a", 5, 1), visit(r"C:\b", 4, 1)];
-        let mut st = Store { forgotten: vec![(key(Path::new(r"C:\A")), 10)], ..Default::default() };
+        let mut st = Store {
+            forgotten: vec![(key(Path::new(r"C:\A")), 10)],
+            ..Default::default()
+        };
         take_in(&mut st, disk());
         assert_eq!(st.visits, [visit(r"C:\b", 4, 1)]);
         // visited again since: it is back
         st.visits.insert(0, visit(r"C:\a", 11, 1));
         take_in(&mut st, disk());
         assert_eq!(st.visits.len(), 2);
-        let mut st = Store { forgotten: vec![(String::new(), 10)], ..Default::default() };
+        let mut st = Store {
+            forgotten: vec![(String::new(), 10)],
+            ..Default::default()
+        };
         take_in(&mut st, disk());
         assert!(st.visits.is_empty(), "all of them");
     }
 
     #[test]
     fn the_name_beats_the_parents_and_recency_breaks_ties() {
-        let v = [visit(r"C:\Users\me\Downloads\old", 3, 1), visit(r"D:\Downloads", 2, 1), visit(r"E:\x", 1, 1)];
-        let r: Vec<_> = rank(&v, "down").into_iter().map(|(_, v)| v.path.to_string_lossy().into_owned()).collect();
+        let v = [
+            visit(r"C:\Users\me\Downloads\old", 3, 1),
+            visit(r"D:\Downloads", 2, 1),
+            visit(r"E:\x", 1, 1),
+        ];
+        let r: Vec<_> = rank(&v, "down")
+            .into_iter()
+            .map(|(_, v)| v.path.to_string_lossy().into_owned())
+            .collect();
         assert_eq!(r, [r"D:\Downloads", r"C:\Users\me\Downloads\old"]);
         // nothing typed: all of them, most recent first
         let all: Vec<_> = rank(&v, "").into_iter().map(|(_, v)| v.last_ms).collect();
@@ -339,7 +502,9 @@ mod tests {
     #[test]
     fn a_path_with_a_password_is_not_kept() {
         let before = snapshot().len();
-        record(&Location::Path(PathBuf::from("ftp://user:secret@host/share")));
+        record(&Location::Path(PathBuf::from(
+            "ftp://user:secret@host/share",
+        )));
         assert_eq!(snapshot().len(), before);
     }
 }

@@ -27,6 +27,10 @@ pub struct TagStore {
     /// Key: lower-cased absolute path.
     pub items: BTreeMap<String, Tagged>,
     pub next_id: u32,
+    /// Set when `load` could not read an existing file (such as a lock or permission error)
+    /// so a later `save` does not overwrite the user's tags with an empty store.
+    #[serde(skip)]
+    unreadable: bool,
 }
 
 impl Default for TagStore {
@@ -44,10 +48,15 @@ impl Default for TagStore {
             defs: defaults
                 .iter()
                 .enumerate()
-                .map(|(i, (n, c))| TagDef { id: i as u32 + 1, name: n.to_string(), color: *c })
+                .map(|(i, (n, c))| TagDef {
+                    id: i as u32 + 1,
+                    name: n.to_string(),
+                    color: *c,
+                })
                 .collect(),
             items: BTreeMap::new(),
             next_id: defaults.len() as u32 + 1,
+            unreadable: false,
         }
     }
 }
@@ -66,9 +75,15 @@ impl TagStore {
 
     /// Creates a tag; returns its id.
     pub fn add(&mut self, name: &str, color: u32) -> u32 {
-        let id = self.next_id.max(self.defs.iter().map(|d| d.id + 1).max().unwrap_or(1));
+        let id = self
+            .next_id
+            .max(self.defs.iter().map(|d| d.id + 1).max().unwrap_or(1));
         self.next_id = id + 1;
-        self.defs.push(TagDef { id, name: name.trim().to_string(), color });
+        self.defs.push(TagDef {
+            id,
+            name: name.trim().to_string(),
+            color,
+        });
         id
     }
 
@@ -94,7 +109,10 @@ impl TagStore {
     }
 
     pub fn tags_of(&self, p: &Path) -> &[u32] {
-        self.items.get(&key(p)).map(|v| v.tags.as_slice()).unwrap_or(&[])
+        self.items
+            .get(&key(p))
+            .map(|v| v.tags.as_slice())
+            .unwrap_or(&[])
     }
 
     pub fn has(&self, p: &Path, id: u32) -> bool {
@@ -106,7 +124,10 @@ impl TagStore {
         if self.items.is_empty() {
             return None;
         }
-        self.tags_of(p).iter().find_map(|id| self.def(*id)).map(|d| d.color)
+        self.tags_of(p)
+            .iter()
+            .find_map(|id| self.def(*id))
+            .map(|d| d.color)
     }
 
     /// Adds `id` to all paths, or removes it from all when every path already has it.
@@ -114,7 +135,10 @@ impl TagStore {
         let all = !paths.is_empty() && paths.iter().all(|p| self.has(p, id));
         for p in paths {
             let k = key(p);
-            let v = self.items.entry(k.clone()).or_insert_with(|| Tagged { path: p.clone(), tags: Vec::new() });
+            let v = self.items.entry(k.clone()).or_insert_with(|| Tagged {
+                path: p.clone(),
+                tags: Vec::new(),
+            });
             if all {
                 v.tags.retain(|t| *t != id);
             } else if !v.tags.contains(&id) {
@@ -134,7 +158,11 @@ impl TagStore {
             prefix.push('\\');
         }
         let n = prefix.len();
-        self.items.range(prefix.clone()..).take_while(move |(k, _)| k.starts_with(&prefix)).filter(move |(k, _)| !k[n..].contains('\\')).map(|(_, v)| v)
+        self.items
+            .range(prefix.clone()..)
+            .take_while(move |(k, _)| k.starts_with(&prefix))
+            .filter(move |(k, _)| !k[n..].contains('\\'))
+            .map(|(_, v)| v)
     }
 
     /// Every tagged path.
@@ -143,7 +171,11 @@ impl TagStore {
     }
 
     pub fn paths_with(&self, id: u32) -> Vec<PathBuf> {
-        self.items.values().filter(|v| v.tags.contains(&id)).map(|v| v.path.clone()).collect()
+        self.items
+            .values()
+            .filter(|v| v.tags.contains(&id))
+            .map(|v| v.path.clone())
+            .collect()
     }
 
     /// Whether `p` itself or anything under it carries a tag (any letter case).
@@ -153,7 +185,12 @@ impl TagStore {
         if !under.ends_with('\\') {
             under.push('\\');
         }
-        self.items.contains_key(&k) || self.items.range(under.clone()..).next().is_some_and(|(key, _)| key.starts_with(&under))
+        self.items.contains_key(&k)
+            || self
+                .items
+                .range(under.clone()..)
+                .next()
+                .is_some_and(|(key, _)| key.starts_with(&under))
     }
 
     /// Forgets `paths` and everything tagged under them: items that were deleted. The caller makes sure they are gone (a folder on
@@ -166,7 +203,12 @@ impl TagStore {
                 under.push('\\');
             }
             self.items.remove(&k);
-            let inside: Vec<String> = self.items.range(under.clone()..).take_while(|(key, _)| key.starts_with(&under)).map(|(key, _)| key.clone()).collect();
+            let inside: Vec<String> = self
+                .items
+                .range(under.clone()..)
+                .take_while(|(key, _)| key.starts_with(&under))
+                .map(|(key, _)| key.clone())
+                .collect();
             for key in inside {
                 self.items.remove(&key);
             }
@@ -179,7 +221,10 @@ impl TagStore {
     fn rekey(&mut self) {
         let old = std::mem::take(&mut self.items);
         for v in old.into_values() {
-            let e = self.items.entry(key(&v.path)).or_insert_with(|| Tagged { path: v.path.clone(), tags: Vec::new() });
+            let e = self.items.entry(key(&v.path)).or_insert_with(|| Tagged {
+                path: v.path.clone(),
+                tags: Vec::new(),
+            });
             for t in v.tags {
                 if !e.tags.contains(&t) {
                     e.tags.push(t);
@@ -191,7 +236,11 @@ impl TagStore {
     /// The tagged paths at or under one of `roots` (what a move of `roots` would carry along).
     pub fn under(&self, roots: &[PathBuf]) -> Vec<PathBuf> {
         let roots: Vec<String> = roots.iter().map(|r| key(r)).collect();
-        self.items.iter().filter(|(k, _)| roots.iter().any(|r| is_at_or_under(k, r))).map(|(_, v)| v.path.clone()).collect()
+        self.items
+            .iter()
+            .filter(|(k, _)| roots.iter().any(|r| is_at_or_under(k, r)))
+            .map(|(_, v)| v.path.clone())
+            .collect()
     }
 
     /// Keep tags when a file is renamed/moved inside the app. A folder takes what is tagged
@@ -202,20 +251,42 @@ impl TagStore {
         // (the place inside the folder is read off the spelling, segment by segment, so the
         // item keeps its own letter case below the new name)
         let depth = from_key.split('\\').filter(|c| !c.is_empty()).count();
-        let keys: Vec<String> = self.items.keys().filter(|k| is_at_or_under(k, &from_key)).cloned().collect();
+        let keys: Vec<String> = self
+            .items
+            .keys()
+            .filter(|k| is_at_or_under(k, &from_key))
+            .cloned()
+            .collect();
         for k in keys {
-            let Some(mut v) = self.items.remove(&k) else { continue };
+            let Some(mut v) = self.items.remove(&k) else {
+                continue;
+            };
             let spelled = v.path.to_string_lossy();
             // (a long path's verbatim prefix is not a segment, as `key` reads it)
-            let spelled = spelled.strip_prefix(r"\\?\").filter(|r| !r.starts_with("UNC\\")).unwrap_or(&spelled).to_string();
-            let inside: Vec<&str> = spelled.split(['\\', '/']).filter(|c| !c.is_empty()).skip(depth).collect();
+            let spelled = spelled
+                .strip_prefix(r"\\?\")
+                .filter(|r| !r.starts_with("UNC\\"))
+                .unwrap_or(&spelled)
+                .to_string();
+            let inside: Vec<&str> = spelled
+                .split(['\\', '/'])
+                .filter(|c| !c.is_empty())
+                .skip(depth)
+                .collect();
             v.path = if inside.is_empty() {
                 to.to_path_buf()
             } else {
-                PathBuf::from(format!("{}\\{}", to.to_string_lossy().trim_end_matches(['\\', '/']), inside.join("\\")))
+                PathBuf::from(format!(
+                    "{}\\{}",
+                    to.to_string_lossy().trim_end_matches(['\\', '/']),
+                    inside.join("\\")
+                ))
             };
             // a stale item already at the new place keeps its tags too, as in `rekey`
-            let e = self.items.entry(key(&v.path)).or_insert_with(|| Tagged { path: v.path.clone(), tags: Vec::new() });
+            let e = self.items.entry(key(&v.path)).or_insert_with(|| Tagged {
+                path: v.path.clone(),
+                tags: Vec::new(),
+            });
             e.path = v.path;
             for t in v.tags {
                 if !e.tags.contains(&t) {
@@ -227,16 +298,34 @@ impl TagStore {
 
     pub fn load(path: &Path) -> Self {
         let text = match crate::read_config(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
-            // Not valid text (a damaged file, not a passing lock): keep it aside like a bad JSON.
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                crate::backup_corrupt(path);
+            Ok(t) => {
+                clear_unreadable_tag_path(path);
+                t
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                clear_unreadable_tag_path(path);
                 return Self::default();
             }
+            // Not valid text (a damaged file, not a passing lock): keep it aside like a bad JSON.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                if crate::backup_corrupt_checked(path).is_ok() {
+                    clear_unreadable_tag_path(path);
+                    return Self::default();
+                } else {
+                    mark_unreadable_tag_path(path);
+                    return Self {
+                        unreadable: true,
+                        ..Self::default()
+                    };
+                }
+            }
             Err(e) => {
-                log::warn!("tags load {}: {e}", path.display());
-                return Self::default();
+                log::warn!("tags load unreadable {}: {e}", path.display());
+                mark_unreadable_tag_path(path);
+                return Self {
+                    unreadable: true,
+                    ..Self::default()
+                };
             }
         };
         match serde_json::from_str::<TagStore>(text.trim_start_matches('\u{feff}')) {
@@ -247,16 +336,54 @@ impl TagStore {
             Err(_) => {
                 // Unreadable: keep it aside instead of letting the next save overwrite the
                 // user's tags with an empty store.
-                crate::backup_corrupt(path);
+                if crate::backup_corrupt_checked(path).is_err() {
+                    mark_unreadable_tag_path(path);
+                    return Self {
+                        unreadable: true,
+                        ..Self::default()
+                    };
+                }
                 Self::default()
             }
         }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if self.unreadable {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "tags file could not be read; refusing to overwrite",
+            ));
+        }
         static LOCK: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
         let mut n = LOCK.lock();
         *n += 1;
+        if is_unreadable_tag_path(path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "tags file '{}' was unreadable when loaded; reload after restoring access before saving",
+                    path.display()
+                ),
+            ));
+        }
+        // Fail-closed (A11): probe `symlink_metadata`, refuse overwriting unreadable/locked files,
+        // and abort save if backing up a corrupt file fails.
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => match crate::read_config(path) {
+                Ok(t) => {
+                    if serde_json::from_str::<TagStore>(t.trim_start_matches('\u{feff}')).is_err() {
+                        crate::backup_corrupt_checked(path)?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    crate::backup_corrupt_checked(path)?;
+                }
+                Err(e) => return Err(e),
+            },
+        }
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
@@ -268,9 +395,29 @@ impl TagStore {
     }
 }
 
+fn unreadable_tag_paths() -> &'static parking_lot::Mutex<std::collections::HashSet<PathBuf>> {
+    static SET: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| parking_lot::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn mark_unreadable_tag_path(path: &Path) {
+    unreadable_tag_paths().lock().insert(path.to_path_buf());
+}
+
+fn clear_unreadable_tag_path(path: &Path) {
+    unreadable_tag_paths().lock().remove(path);
+}
+
+fn is_unreadable_tag_path(path: &Path) -> bool {
+    unreadable_tag_paths().lock().contains(path)
+}
+
 /// Whether the key `k` is the key `root` or lies under it (both as [`key`] makes them).
 fn is_at_or_under(k: &str, root: &str) -> bool {
-    k == root || k.strip_prefix(root).is_some_and(|rest| root.ends_with('\\') || rest.starts_with('\\'))
+    k == root
+        || k.strip_prefix(root)
+            .is_some_and(|rest| root.ends_with('\\') || rest.starts_with('\\'))
 }
 
 /// Where tagged items went in a move: for each of `tagged`, its new path as the engine's (source, result) `pairs` tell it; an item
@@ -285,7 +432,10 @@ pub fn moved_to(tagged: &[PathBuf], pairs: &[(PathBuf, PathBuf)]) -> Vec<(PathBu
     if tagged.is_empty() {
         return Vec::new();
     }
-    let keyed: Vec<(String, &PathBuf, &PathBuf)> = pairs.iter().map(|(src, dst)| (key(src), src, dst)).collect();
+    let keyed: Vec<(String, &PathBuf, &PathBuf)> = pairs
+        .iter()
+        .map(|(src, dst)| (key(src), src, dst))
+        .collect();
     let depth = |p: &Path| p.components().count();
     let mut out = Vec::new();
     for item in tagged {
@@ -310,10 +460,17 @@ pub fn moved_to(tagged: &[PathBuf], pairs: &[(PathBuf, PathBuf)]) -> Vec<(PathBu
         let to = if let Some(dst) = exact {
             Some(dst.clone())
         } else if let Some((src, dst)) = above {
-            Some(item.components().skip(depth(src)).fold(dst.clone(), |p, c| p.join(c)))
+            Some(
+                item.components()
+                    .skip(depth(src))
+                    .fold(dst.clone(), |p, c| p.join(c)),
+            )
         } else if let Some((src, dst)) = inside {
             let down = depth(src).saturating_sub(depth(item));
-            dst.ancestors().nth(down).filter(|p| depth(p) > 1).map(Path::to_path_buf)
+            dst.ancestors()
+                .nth(down)
+                .filter(|p| depth(p) > 1)
+                .map(Path::to_path_buf)
         } else {
             None
         };
@@ -331,11 +488,23 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this"
+    )]
     fn tags_follow_a_move_in_each_shape_the_engine_reports_it() {
         let p = |s: &str| PathBuf::from(s);
         let mut t = TagStore::default();
-        t.toggle(&[p(r"C:\A\one.txt"), p(r"C:\A\Folder"), p(r"C:\A\Folder\sub\deep.txt"), p(r"C:\A\Split"), p(r"C:\AB\other.txt")], 5);
+        t.toggle(
+            &[
+                p(r"C:\A\one.txt"),
+                p(r"C:\A\Folder"),
+                p(r"C:\A\Folder\sub\deep.txt"),
+                p(r"C:\A\Split"),
+                p(r"C:\AB\other.txt"),
+            ],
+            5,
+        );
         // what a move of these three would carry (not the neighbour whose name only begins the same way)
         let tagged = t.under(&[p(r"c:\a\ONE.txt"), p(r"C:\A\Folder"), p(r"C:\A\Split")]);
         assert_eq!(tagged.len(), 4);
@@ -353,7 +522,10 @@ mod tests {
             went,
             vec![
                 (p(r"C:\A\Folder"), p(r"D:\Dest\Folder")),
-                (p(r"C:\A\Folder\sub\deep.txt"), p(r"D:\Dest\Folder\sub\deep.txt")),
+                (
+                    p(r"C:\A\Folder\sub\deep.txt"),
+                    p(r"D:\Dest\Folder\sub\deep.txt")
+                ),
                 (p(r"C:\A\Split"), p(r"D:\Dest\Split")),
                 (p(r"C:\A\one.txt"), p(r"D:\Dest\one (2).txt")),
             ]
@@ -361,39 +533,97 @@ mod tests {
         for (from, to) in &went {
             t.moved(from, to);
         }
-        let mut now: Vec<String> = t.paths_with(5).iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let mut now: Vec<String> = t
+            .paths_with(5)
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         now.sort();
-        assert_eq!(now, [r"C:\AB\other.txt", r"D:\Dest\Folder", r"D:\Dest\Folder\sub\deep.txt", r"D:\Dest\Split", r"D:\Dest\one (2).txt"]);
+        assert_eq!(
+            now,
+            [
+                r"C:\AB\other.txt",
+                r"D:\Dest\Folder",
+                r"D:\Dest\Folder\sub\deep.txt",
+                r"D:\Dest\Split",
+                r"D:\Dest\one (2).txt"
+            ]
+        );
         // nothing tagged, or nothing moved: nothing to do
         assert!(moved_to(&[], &pairs).is_empty());
         assert!(moved_to(&[p(r"C:\Elsewhere\z.txt")], &pairs).is_empty());
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this"
+    )]
     fn a_deleted_folder_forgets_its_own_tag_and_those_under_it_only() {
         let mut t = TagStore::default();
-        let paths = [r"C:\A", r"C:\A\b.txt", r"C:\A\sub\c.txt", r"C:\AB\d.txt", r"C:\X\e.txt"].map(PathBuf::from);
+        let paths = [
+            r"C:\A",
+            r"C:\A\b.txt",
+            r"C:\A\sub\c.txt",
+            r"C:\AB\d.txt",
+            r"C:\X\e.txt",
+        ]
+        .map(PathBuf::from);
         t.toggle(&paths, 5);
-        assert!(t.holds(Path::new(r"c:\a\SUB")) && t.holds(Path::new(r"C:\X")) && !t.holds(Path::new(r"C:\Y")) && !t.holds(Path::new(r"C:\A\sub\c")));
+        assert!(
+            t.holds(Path::new(r"c:\a\SUB"))
+                && t.holds(Path::new(r"C:\X"))
+                && !t.holds(Path::new(r"C:\Y"))
+                && !t.holds(Path::new(r"C:\A\sub\c"))
+        );
         t.forget(&[PathBuf::from(r"c:\a\")]);
-        let mut left: Vec<String> = t.paths_with(5).iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let mut left: Vec<String> = t
+            .paths_with(5)
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         left.sort();
         assert_eq!(left, [r"C:\AB\d.txt", r"C:\X\e.txt"]);
     }
 
     #[test]
-
-    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
+    #[cfg_attr(
+        not(windows),
+        ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this"
+    )]
     fn the_tagged_items_of_one_folder() {
         let mut s = TagStore::default();
         let p = |x: &str| PathBuf::from(x);
-        s.toggle(&[p(r"C:\Work\a.txt"), p(r"C:\Work\Sub\deep.txt"), p(r"C:\Workshop\b.txt"), p(r"C:\work\Z.txt"), p(r"D:\Work\a.txt")], 1);
+        s.toggle(
+            &[
+                p(r"C:\Work\a.txt"),
+                p(r"C:\Work\Sub\deep.txt"),
+                p(r"C:\Workshop\b.txt"),
+                p(r"C:\work\Z.txt"),
+                p(r"D:\Work\a.txt"),
+            ],
+            1,
+        );
         s.toggle(&[p(r"C:\Work\a.txt")], 3);
-        let names = |dir: &str| -> Vec<String> { s.tagged_in(Path::new(dir)).map(|t| t.path.file_name().unwrap().to_string_lossy().into_owned()).collect() };
-        assert_eq!(names(r"C:\Work"), ["a.txt", "Z.txt"], "its own items, not a subfolder's and not a folder's whose name only begins the same");
-        assert_eq!(names(r"c:\WORK\"), ["a.txt", "Z.txt"], "any letter case, a trailing separator");
-        assert_eq!(s.tagged_in(Path::new(r"C:\Work")).next().unwrap().tags, [1, 3]);
+        let names = |dir: &str| -> Vec<String> {
+            s.tagged_in(Path::new(dir))
+                .map(|t| t.path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            names(r"C:\Work"),
+            ["a.txt", "Z.txt"],
+            "its own items, not a subfolder's and not a folder's whose name only begins the same"
+        );
+        assert_eq!(
+            names(r"c:\WORK\"),
+            ["a.txt", "Z.txt"],
+            "any letter case, a trailing separator"
+        );
+        assert_eq!(
+            s.tagged_in(Path::new(r"C:\Work")).next().unwrap().tags,
+            [1, 3]
+        );
         assert_eq!(names(r"C:\Work\Sub"), ["deep.txt"]);
         assert!(names(r"C:\Nothing").is_empty() && names(r"E:\").is_empty());
     }
@@ -402,11 +632,33 @@ mod tests {
     fn renaming_a_folder_keeps_the_tags_of_what_is_inside_it() {
         let p = |x: &str| PathBuf::from(x);
         let mut s = TagStore::default();
-        s.toggle(&[p(r"C:\Work"), p(r"C:\Work\a.txt"), p(r"C:\Work\Sub\deep.txt"), p(r"\\?\C:\Work\long.txt"), p(r"C:\Workshop\b.txt")], 5);
+        s.toggle(
+            &[
+                p(r"C:\Work"),
+                p(r"C:\Work\a.txt"),
+                p(r"C:\Work\Sub\deep.txt"),
+                p(r"\\?\C:\Work\long.txt"),
+                p(r"C:\Workshop\b.txt"),
+            ],
+            5,
+        );
         s.moved(Path::new(r"c:\work"), Path::new(r"C:\Jobs"));
-        let mut now: Vec<String> = s.paths_with(5).iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let mut now: Vec<String> = s
+            .paths_with(5)
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         now.sort();
-        assert_eq!(now, [r"C:\Jobs", r"C:\Jobs\Sub\deep.txt", r"C:\Jobs\a.txt", r"C:\Jobs\long.txt", r"C:\Workshop\b.txt"]);
+        assert_eq!(
+            now,
+            [
+                r"C:\Jobs",
+                r"C:\Jobs\Sub\deep.txt",
+                r"C:\Jobs\a.txt",
+                r"C:\Jobs\long.txt",
+                r"C:\Workshop\b.txt"
+            ]
+        );
         assert!(s.has(Path::new(r"C:\Jobs\a.txt"), 5) && !s.has(Path::new(r"C:\Work\a.txt"), 5));
     }
 
@@ -466,7 +718,9 @@ mod tests {
 
         s.forget(&[p("c:/A")]);
         assert!(s.items.is_empty(), "the delete leaves nothing of it");
-        assert!(s.paths_with(1).is_empty() && s.paths_with(2).is_empty() && s.paths_with(3).is_empty());
+        assert!(
+            s.paths_with(1).is_empty() && s.paths_with(2).is_empty() && s.paths_with(3).is_empty()
+        );
 
         // a drive root keeps its separator: "C:" and "C:\\" are one place
         let mut s = TagStore::default();
@@ -494,6 +748,141 @@ mod tests {
         assert_eq!(s.tags_of(Path::new(r"C:\A")).to_vec(), [3]);
         s.forget(&[PathBuf::from(r"C:\A")]);
         assert!(s.items.is_empty(), "a delete takes away what it found");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a11_v3_locked_tagstore_preserved_and_recovered_after_unlock() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rf-tags-a11-v3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let file = dir.join("tags.json");
+        let file2 = dir.join("tags_unloaded.json");
+        let item_one = PathBuf::from(r"C:\Work\important.txt");
+        let item_two = PathBuf::from(r"C:\Work\second.txt");
+
+        let mut initial = TagStore::default();
+        initial.toggle(std::slice::from_ref(&item_one), 1);
+        initial.save(&file).unwrap();
+        initial.save(&file2).unwrap();
+        let original_bytes = std::fs::read(&file).unwrap();
+        let original_bytes2 = std::fs::read(&file2).unwrap();
+
+        // Hold exclusive sharing locks (share_mode = 0) simulating AV/sync/editor locks.
+        let lock1 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let lock2 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&file2)
+            .unwrap();
+
+        // (1) load() on a locked file returns empty default, marks path unreadable, and save() fails closed.
+        let loaded = TagStore::load(&file);
+        assert!(
+            loaded.items.is_empty(),
+            "locked load returns empty fallback store"
+        );
+        assert!(
+            is_unreadable_tag_path(&file),
+            "locked load must mark path unreadable"
+        );
+        let err = loaded
+            .save(&file)
+            .expect_err("save must refuse overwriting unreadable tags.json");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Even without a prior failed load(), save() must refuse overwriting a locked existing file.
+        let err2 = TagStore::default()
+            .save(&file2)
+            .expect_err("save must fail closed when existing tags file cannot be read");
+        assert_ne!(err2.kind(), std::io::ErrorKind::NotFound);
+
+        drop(lock1);
+        drop(lock2);
+
+        // No destructive overwrite and no spurious .bozuk-* backup created for transient locks.
+        assert_eq!(std::fs::read(&file).unwrap(), original_bytes);
+        assert_eq!(std::fs::read(&file2).unwrap(), original_bytes2);
+        let has_backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".bozuk-"));
+        assert!(
+            !has_backup,
+            "transient sharing violation must not rename tags.json to .bozuk-*"
+        );
+
+        // (2) After unlock, reload clears unreadable tracking and preserves original tags; save() succeeds.
+        let mut recovered = TagStore::load(&file);
+        assert!(
+            !is_unreadable_tag_path(&file),
+            "successful load must clear unreadable marker"
+        );
+        assert!(
+            recovered.has(&item_one, 1),
+            "original tag must be preserved after unlock"
+        );
+
+        recovered.toggle(std::slice::from_ref(&item_two), 2);
+        recovered.save(&file).unwrap();
+
+        let reloaded = TagStore::load(&file);
+        assert!(reloaded.has(&item_one, 1));
+        assert!(reloaded.has(&item_two, 2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_unreadable_store_is_not_overwritten_on_save() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rf-tags-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tags.json");
+
+        let mut original = TagStore::default();
+        let custom_id = original.add("Client", 0x123456);
+        original.toggle(&[PathBuf::from(r"C:\Work\keep.txt")], custom_id);
+        original.save(&file).unwrap();
+
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let mut loaded = TagStore::load(&file);
+        drop(lock);
+
+        assert!(loaded.items.is_empty());
+        loaded.toggle(&[PathBuf::from(r"C:\Work\new.txt")], 1);
+        let err = loaded.save(&file).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let recovered = TagStore::load(&file);
+        assert!(
+            recovered
+                .defs
+                .iter()
+                .any(|d| d.id == custom_id && d.name == "Client")
+        );
+        assert!(recovered.has(Path::new(r"C:\Work\keep.txt"), custom_id));
+        assert!(!recovered.has(Path::new(r"C:\Work\new.txt"), 1));
+        recovered.save(&file).unwrap();
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

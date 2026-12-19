@@ -14,8 +14,12 @@ pub fn dir() -> Option<PathBuf> {
 
 /// The recent local items, newest first, each once: (path, when it was last used in ms since 1970).
 pub fn items(limit: usize) -> Vec<(PathBuf, i64)> {
-    let Some(file) = dir().map(|d| d.join("recently-used.xbel")) else { return Vec::new() };
-    let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
+    let Some(file) = dir().map(|d| d.join("recently-used.xbel")) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return Vec::new();
+    };
     let mut out = parse(&text);
     out.sort_by(|a, b| b.1.cmp(&a.1));
     let mut seen: Vec<PathBuf> = Vec::new();
@@ -39,8 +43,13 @@ pub(crate) fn parse(text: &str) -> Vec<(PathBuf, i64)> {
         rest = &rest[at + "<bookmark ".len()..];
         let Some(end) = rest.find('>') else { break };
         let tag = &rest[..end];
-        let Some(path) = attr(tag, "href").and_then(|h| file_uri_path(&unescape(h))) else { continue };
-        let used = ["modified", "visited", "added"].iter().filter_map(|k| attr(tag, k).and_then(parse_time)).max();
+        let Some(path) = attr(tag, "href").and_then(|h| file_uri_path(&unescape(h))) else {
+            continue;
+        };
+        let used = ["modified", "visited", "added"]
+            .iter()
+            .filter_map(|k| attr(tag, k).and_then(parse_time))
+            .max();
         if let Some(ms) = used {
             out.push((path, ms));
         }
@@ -81,7 +90,9 @@ fn unescape(s: &str) -> String {
             "gt" => Some('>'),
             "quot" => Some('"'),
             "apos" => Some('\''),
-            n if n.starts_with("#x") => u32::from_str_radix(&n[2..], 16).ok().and_then(char::from_u32),
+            n if n.starts_with("#x") => u32::from_str_radix(&n[2..], 16)
+                .ok()
+                .and_then(char::from_u32),
             n if n.starts_with('#') => n[1..].parse().ok().and_then(char::from_u32),
             _ => None,
         };
@@ -109,7 +120,9 @@ fn file_uri_path(uri: &str) -> Option<PathBuf> {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
+            && let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
         {
             raw.push(b);
             i += 3;
@@ -135,7 +148,9 @@ fn parse_time(s: &str) -> Option<i64> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&day) || hh > 23 || mm > 59 || ss > 60 {
         return None;
     }
-    let ms: i64 = format!("{:0<3}", frac.chars().take(3).collect::<String>()).parse().ok()?;
+    let ms: i64 = format!("{:0<3}", frac.chars().take(3).collect::<String>())
+        .parse()
+        .ok()?;
     Some(((days_from_civil(y, m, day) * 24 + hh) * 60 + mm) * 60_000 + ss * 1000 + ms)
 }
 
@@ -166,20 +181,35 @@ mod tests {
 </xbel>"#;
         let items = parse(text);
         assert_eq!(items.len(), 3, "the sftp one is not a local file");
-        assert_eq!(items[0], (PathBuf::from("/home/u/Documents"), 1_759_927_089_638));
+        assert_eq!(
+            items[0],
+            (PathBuf::from("/home/u/Documents"), 1_759_927_089_638)
+        );
         assert_eq!(items[1], (PathBuf::from("/home/u/a b&c/ф.txt"), 2_500));
-        assert_eq!(items[2], (PathBuf::from("/home/u/it's&more.txt"), 951_868_799_000));
+        assert_eq!(
+            items[2],
+            (PathBuf::from("/home/u/it's&more.txt"), 951_868_799_000)
+        );
     }
 
     #[test]
     fn odd_uris_and_times_are_left_out() {
-        assert_eq!(file_uri_path("file://localhost/tmp/x"), Some(PathBuf::from("/tmp/x")));
+        assert_eq!(
+            file_uri_path("file://localhost/tmp/x"),
+            Some(PathBuf::from("/tmp/x"))
+        );
         assert_eq!(file_uri_path("file://otherhost/tmp/x"), None);
         assert_eq!(file_uri_path("trash:///x"), None);
-        assert_eq!(file_uri_path("file:///bad%2"), Some(PathBuf::from("/bad%2")));
+        assert_eq!(
+            file_uri_path("file:///bad%2"),
+            Some(PathBuf::from("/bad%2"))
+        );
         assert_eq!(parse_time("2025-13-01T00:00:00Z"), None);
         assert_eq!(parse_time("2025-01-01T00:00:00+02:00"), None);
         assert_eq!(parse_time("1970-01-01T00:00:00Z"), Some(0));
-        assert!(parse(r#"<bookmark href="file:///a" />"#).is_empty(), "no time: not listed");
+        assert!(
+            parse(r#"<bookmark href="file:///a" />"#).is_empty(),
+            "no time: not listed"
+        );
     }
 }

@@ -30,3 +30,9 @@ from a local folder feed into a scratch install: check, download (by delta throu
 `Update.exe` taken out of the package, and the update found as the one waiting for the restart. Run on 2026-12-19 from
 1.3.1-local.9 to 1.3.1-local.10 with zip 9.9.0: both ways pass, and the package rebuilt from the delta has all 14 entries
 (169,239,758 bytes) equal to the full package's. How to run it is in the test's comment.
+
+The fifth change (Community Enhanced Edition security hardening), in `src/bundle.rs`, `src/lib.rs`, `src/manager.rs`, and `src/download.rs`:
+- Exposed `pub mod bundle` for integration verification and kept `zip` at `9.3` (resolving to `9.9.0` via workspace).
+- Hardened `BundleZip::extract_lib_contents_to_path`, `extract_stubs_to_dir`, and `.__symlink` target validation with `safe_join_under`, `validate_relative_symlink_target`, private staging roots, reparse-point checks, and fail-closed rollback reporting to block Zip-Slip path traversal and escaping symlinks.
+- Added `UpdateManager::package_path_for_asset` (rejecting path traversal/separators) and `UpdateManager::verify_package_checksum_strict` (requiring valid 64-hex SHA-256, disabling SHA-1 fallback) and verified existing cached packages before reuse.
+- Marked live-network tests in `src/download.rs` as `#[ignore]` for offline Sandbox QA.

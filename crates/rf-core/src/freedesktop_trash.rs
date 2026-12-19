@@ -42,7 +42,10 @@ pub struct TrashItem {
 impl TrashItem {
     /// The folder the item was deleted from, as the Recycle Bin page shows it.
     pub fn original_location(&self) -> String {
-        self.original_path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+        self.original_path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
     }
 }
 
@@ -58,7 +61,9 @@ pub fn escape_path(path: &Path) -> String {
     let mut out = String::new();
     for &b in path.as_os_str().as_encoded_bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -111,7 +116,10 @@ fn hex_val(b: u8) -> Option<u8> {
 /// The content of a `.trashinfo` file for an item deleted from `original` at
 /// `deletion_date` (already in `YYYY-MM-DDTHH:MM:SS` form, see [`deletion_date_now`]).
 pub fn format_trashinfo(original: &Path, deletion_date: &str) -> String {
-    format!("[Trash Info]\nPath={}\nDeletionDate={deletion_date}\n", escape_path(original))
+    format!(
+        "[Trash Info]\nPath={}\nDeletionDate={deletion_date}\n",
+        escape_path(original)
+    )
 }
 
 /// Reads a `.trashinfo` file back: the original path and the deletion date.
@@ -172,7 +180,9 @@ pub fn unique_name(name: &str, exists: &dyn Fn(&str) -> bool) -> String {
     let mut n = 0u32;
     loop {
         // `name` is text, so the numbered name is text too
-        let candidate = numbered_name(std::ffi::OsStr::new(name), n).to_string_lossy().into_owned();
+        let candidate = numbered_name(std::ffi::OsStr::new(name), n)
+            .to_string_lossy()
+            .into_owned();
         if !exists(&candidate) {
             return candidate;
         }
@@ -189,7 +199,10 @@ fn numbered_name(name: &std::ffi::OsStr, n: u32) -> std::ffi::OsString {
         return name.to_os_string();
     }
     let path = Path::new(name);
-    let mut out = path.file_stem().map(|s| s.to_os_string()).unwrap_or_default();
+    let mut out = path
+        .file_stem()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
     out.push(format!(" {n}"));
     if let Some(ext) = path.extension() {
         out.push(".");
@@ -214,13 +227,17 @@ pub fn home_trash_dir_from(xdg_data_home: Option<&str>, home: Option<&str>) -> O
             return Some(PathBuf::from(xdg).join("Trash"));
         }
     }
-    home.filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".local/share/Trash"))
+    home.filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".local/share/Trash"))
 }
 
 /// The home trash directory, from the process's own environment.
 #[cfg(target_os = "linux")]
 pub fn home_trash_dir() -> Option<PathBuf> {
-    home_trash_dir_from(std::env::var("XDG_DATA_HOME").ok().as_deref(), std::env::var("HOME").ok().as_deref())
+    home_trash_dir_from(
+        std::env::var("XDG_DATA_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
 }
 
 /// The home trash: a directory holding `files/` and `info/`.
@@ -277,11 +294,22 @@ impl Trash {
 
     fn trash_one(&self, path: &Path) -> std::io::Result<PathBuf> {
         let original = absolute(path);
-        if original == self.root || original.starts_with(self.files_dir()) || original.starts_with(self.info_dir()) {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "path is inside the trash already"));
+        if original == self.root
+            || original.starts_with(self.files_dir())
+            || original.starts_with(self.info_dir())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is inside the trash already",
+            ));
         }
         self.ensure_dirs()?;
-        let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"))?.to_os_string();
+        let name = path
+            .file_name()
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+            })?
+            .to_os_string();
         let files = self.files_dir();
         let info = self.info_dir();
         // The specification has the `.trashinfo` created first, with O_EXCL:
@@ -301,7 +329,11 @@ impl Trash {
             let mut record = candidate.clone();
             record.push(".trashinfo");
             let info_path = info.join(record);
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&info_path) {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&info_path)
+            {
                 Ok(mut file) => {
                     use std::io::Write;
                     if let Err(e) = file.write_all(text.as_bytes()) {
@@ -342,7 +374,10 @@ impl Trash {
             if path.extension().is_none_or(|e| e != "trashinfo") {
                 continue;
             }
-            let Some((original, date)) = std::fs::read_to_string(&path).ok().and_then(|t| parse_trashinfo(&t)) else {
+            let Some((original, date)) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| parse_trashinfo(&t))
+            else {
                 continue;
             };
             // the name in `files/` as it is, bytes and all: read as text it
@@ -384,10 +419,16 @@ impl Trash {
 
     fn restore_one(&self, item: &TrashItem) -> std::io::Result<PathBuf> {
         if !item.trashed_path.exists() && std::fs::symlink_metadata(&item.trashed_path).is_err() {
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "trashed file is gone"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "trashed file is gone",
+            ));
         }
         if item.original_path.exists() || std::fs::symlink_metadata(&item.original_path).is_ok() {
-            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a file is already at the original path"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "a file is already at the original path",
+            ));
         }
         if let Some(parent) = item.original_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -404,7 +445,11 @@ impl Trash {
     /// for showing, and for a name that is not valid UTF-8 the text form
     /// would not find the record.
     fn record_path(&self, item: &TrashItem) -> PathBuf {
-        let mut record = item.trashed_path.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| std::ffi::OsString::from(&item.name));
+        let mut record = item
+            .trashed_path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from(&item.name));
         record.push(".trashinfo");
         self.info_dir().join(record)
     }
@@ -443,8 +488,14 @@ impl Trash {
             let path = self.files_dir().join(name);
             // `symlink_metadata`, not `is_dir`: a link to a folder is removed
             // as a link, never as the folder it points at.
-            let is_dir = std::fs::symlink_metadata(&path).map(|m| m.is_dir()).unwrap_or(false);
-            let gone = if is_dir { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+            let is_dir = std::fs::symlink_metadata(&path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            let gone = if is_dir {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
             match gone {
                 Ok(()) => {
                     let mut record = name.clone();
@@ -532,7 +583,9 @@ fn absolute(path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(path)
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
     }
 }
 
@@ -553,7 +606,9 @@ fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
                 // path, which would block every later restore attempt).
                 // `to` did not exist before the copy: trashing reserves
                 // the name first, and restoring refuses a taken path.
-                let is_dir = std::fs::symlink_metadata(to).map(|m| m.is_dir()).unwrap_or(false);
+                let is_dir = std::fs::symlink_metadata(to)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
                 if is_dir {
                     let _ = std::fs::remove_dir_all(to);
                 } else {
@@ -563,8 +618,14 @@ fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
             }
             // `symlink_metadata`, not `is_dir`: a link to a folder is removed
             // as a link, never as the folder it points at.
-            let is_dir = std::fs::symlink_metadata(from).map(|m| m.is_dir()).unwrap_or(false);
-            if is_dir { std::fs::remove_dir_all(from) } else { std::fs::remove_file(from) }
+            let is_dir = std::fs::symlink_metadata(from)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            if is_dir {
+                std::fs::remove_dir_all(from)
+            } else {
+                std::fs::remove_file(from)
+            }
         }
         Err(e) => Err(e),
     }
@@ -596,7 +657,10 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     } else {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            format!("{} is not a regular file, so it cannot be copied to another device", from.display()),
+            format!(
+                "{} is not a regular file, so it cannot be copied to another device",
+                from.display()
+            ),
         ))
     }
 }
@@ -639,7 +703,10 @@ mod tests {
         let original = PathBuf::from("/home/sijan/My Photos/çiçek & çay.txt");
         let date = "2026-12-11T00:53:36";
         let text = format_trashinfo(&original, date);
-        assert_eq!(text, "[Trash Info]\nPath=/home/sijan/My%20Photos/%C3%A7i%C3%A7ek%20%26%20%C3%A7ay.txt\nDeletionDate=2026-12-11T00:53:36\n");
+        assert_eq!(
+            text,
+            "[Trash Info]\nPath=/home/sijan/My%20Photos/%C3%A7i%C3%A7ek%20%26%20%C3%A7ay.txt\nDeletionDate=2026-12-11T00:53:36\n"
+        );
         assert_eq!(parse_trashinfo(&text), Some((original, date.to_string())));
     }
 
@@ -650,7 +717,10 @@ mod tests {
         assert!(text.contains("100%25%20sure.txt"));
         assert_eq!(parse_trashinfo(&text).map(|(p, _)| p), Some(original));
         // a lone % that is not an escape stays a % (no panic, no dropped byte)
-        assert_eq!(unescape_path("/home/100% sure"), PathBuf::from("/home/100% sure"));
+        assert_eq!(
+            unescape_path("/home/100% sure"),
+            PathBuf::from("/home/100% sure")
+        );
         assert_eq!(unescape_path("/home/100%zz"), PathBuf::from("/home/100%zz"));
     }
 
@@ -660,17 +730,25 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         // a name with a byte no UTF-8 reading accepts: the escape writes the
         // byte, and reading it back must give the same bytes, not U+FFFD
-        let original = PathBuf::from(std::ffi::OsStr::from_bytes(b"/home/sijan/bad-\xff-name.txt"));
+        let original = PathBuf::from(std::ffi::OsStr::from_bytes(
+            b"/home/sijan/bad-\xff-name.txt",
+        ));
         let text = format_trashinfo(&original, "2026-12-11T00:00:00");
         assert!(text.contains("bad-%FF-name.txt"), "{text}");
         assert_eq!(parse_trashinfo(&text).map(|(p, _)| p), Some(original));
-        assert_eq!(unescape_path("/home/%FF.txt").as_os_str().as_bytes(), b"/home/\xff.txt");
+        assert_eq!(
+            unescape_path("/home/%FF.txt").as_os_str().as_bytes(),
+            b"/home/\xff.txt"
+        );
     }
 
     #[test]
     fn a_trashinfo_file_that_is_not_one_is_not_parsed() {
         assert_eq!(parse_trashinfo(""), None);
-        assert_eq!(parse_trashinfo("[Trash Info]\nDeletionDate=2026-12-11T00:00:00\n"), None);
+        assert_eq!(
+            parse_trashinfo("[Trash Info]\nDeletionDate=2026-12-11T00:00:00\n"),
+            None
+        );
         assert_eq!(parse_trashinfo("[Something Else]\nPath=/home/x\n"), None);
         // a missing date leaves the date empty rather than losing the item
         assert_eq!(
@@ -679,8 +757,13 @@ mod tests {
         );
         // lines in the other order, and Windows line endings, still parse
         assert_eq!(
-            parse_trashinfo("[Trash Info]\r\nDeletionDate=2026-12-11T00:00:00\r\nPath=/home/x/file.txt\r\n"),
-            Some((PathBuf::from("/home/x/file.txt"), "2026-12-11T00:00:00".to_string()))
+            parse_trashinfo(
+                "[Trash Info]\r\nDeletionDate=2026-12-11T00:00:00\r\nPath=/home/x/file.txt\r\n"
+            ),
+            Some((
+                PathBuf::from("/home/x/file.txt"),
+                "2026-12-11T00:00:00".to_string()
+            ))
         );
     }
 
@@ -692,8 +775,14 @@ mod tests {
         assert_eq!(unique_name("fresh.txt", &exists), "fresh.txt");
         // a name without an extension, and a dotfile, keep their shape
         assert_eq!(unique_name("notes", &|n: &str| n == "notes"), "notes 1");
-        assert_eq!(unique_name(".bashrc", &|n: &str| n == ".bashrc"), ".bashrc 1");
-        assert_eq!(unique_name("archive.tar.gz", &|n: &str| n == "archive.tar.gz"), "archive.tar 1.gz");
+        assert_eq!(
+            unique_name(".bashrc", &|n: &str| n == ".bashrc"),
+            ".bashrc 1"
+        );
+        assert_eq!(
+            unique_name("archive.tar.gz", &|n: &str| n == "archive.tar.gz"),
+            "archive.tar 1.gz"
+        );
     }
 
     #[test]
@@ -715,7 +804,10 @@ mod linux_tests {
     use std::path::PathBuf;
 
     fn test_trash(name: &str) -> (Trash, PathBuf) {
-        let root = std::env::temp_dir().join(format!("rf-freedesktop-trash-{name}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "rf-freedesktop-trash-{name}-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         (Trash::new(root.join("Trash")), root)
@@ -731,15 +823,12 @@ mod linux_tests {
     /// effective uid is the one permission checks use (the `Uid:` line in
     /// `/proc/self/status` is real, effective, saved, filesystem).
     fn running_as_root() -> bool {
-        fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|s| {
-                s.lines()
-                    .find(|l| l.starts_with("Uid:"))
-                    .and_then(|l| l.split_whitespace().nth(2))
-                    .and_then(|n| n.parse::<u32>().ok())
-            })
-            == Some(0)
+        fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2))
+                .and_then(|n| n.parse::<u32>().ok())
+        }) == Some(0)
     }
 
     #[test]
@@ -792,7 +881,10 @@ mod linux_tests {
         assert!(done.iter().all(|(_, r)| r.is_ok()));
         assert!(trash.files_dir().join("report.txt").exists());
         assert!(trash.files_dir().join("report 1.txt").exists());
-        assert_eq!(fs::read_to_string(trash.files_dir().join("report 1.txt")).unwrap(), "two");
+        assert_eq!(
+            fs::read_to_string(trash.files_dir().join("report 1.txt")).unwrap(),
+            "two"
+        );
         let items = trash.list().unwrap();
         assert_eq!(items.len(), 2);
         let second = items.iter().find(|i| i.name == "report 1.txt").unwrap();
@@ -811,9 +903,15 @@ mod linux_tests {
         let back = trash.restore(&items);
         assert_eq!(back.len(), 1);
         assert!(back[0].1.is_err());
-        assert_eq!(back[0].1.as_ref().unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            back[0].1.as_ref().unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
         // nothing was overwritten, and the trashed item is still there
-        assert_eq!(fs::read_to_string(&file).unwrap(), "a newer file with the same name");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "a newer file with the same name"
+        );
         assert!(trash.files_dir().join("keep.txt").exists());
         assert!(trash.info_dir().join("keep.txt.trashinfo").exists());
         let _ = fs::remove_dir_all(&root);
@@ -824,13 +922,24 @@ mod linux_tests {
         let (trash, root) = test_trash("corrupt");
         trash.ensure_dirs().unwrap();
         write_file(&trash.files_dir().join("good.txt"), "good");
-        fs::write(trash.info_dir().join("good.txt.trashinfo"), format_trashinfo(&root.join("good.txt"), "2026-12-11T00:00:00")).unwrap();
+        fs::write(
+            trash.info_dir().join("good.txt.trashinfo"),
+            format_trashinfo(&root.join("good.txt"), "2026-12-11T00:00:00"),
+        )
+        .unwrap();
         // a file with no info file at all, and one with a corrupt info file
         write_file(&trash.files_dir().join("orphan.txt"), "orphan");
-        fs::write(trash.info_dir().join("broken.txt.trashinfo"), "this is not a trashinfo file").unwrap();
+        fs::write(
+            trash.info_dir().join("broken.txt.trashinfo"),
+            "this is not a trashinfo file",
+        )
+        .unwrap();
         write_file(&trash.files_dir().join("broken.txt"), "broken");
         let items = trash.list().unwrap();
-        assert_eq!(items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["good.txt"]);
+        assert_eq!(
+            items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            vec!["good.txt"]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -879,7 +988,7 @@ mod linux_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-#[test]
+    #[test]
     fn an_empty_that_fails_is_reported_and_the_item_stays_listed() {
         use std::os::unix::fs::PermissionsExt;
         if running_as_root() {
@@ -958,7 +1067,12 @@ mod linux_tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let copied = root.join("copied-link.txt");
         copy_tree(&link, &copied).unwrap();
-        assert!(fs::symlink_metadata(&copied).unwrap().file_type().is_symlink());
+        assert!(
+            fs::symlink_metadata(&copied)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(fs::read_link(&copied).unwrap(), target);
 
         // a dangling link copies too, and a link inside a copied folder stays a link
@@ -969,10 +1083,20 @@ mod linux_tests {
         std::os::unix::fs::symlink(&target, dir.join("inside.txt")).unwrap();
         let copied_dir = root.join("folder-copy");
         copy_tree(&dir, &copied_dir).unwrap();
-        assert!(fs::symlink_metadata(copied_dir.join("inside.txt")).unwrap().file_type().is_symlink());
+        assert!(
+            fs::symlink_metadata(copied_dir.join("inside.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         let copied_dangling = root.join("dangling-copy.txt");
         copy_tree(&dangling, &copied_dangling).unwrap();
-        assert!(fs::symlink_metadata(&copied_dangling).unwrap().file_type().is_symlink());
+        assert!(
+            fs::symlink_metadata(&copied_dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -983,7 +1107,11 @@ mod linux_tests {
         // A FIFO with no writer: opening it for reading waits forever, so
         // the copy must refuse it rather than hang the trash or restore.
         let fifo = root.join("pipe");
-        let made = std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false);
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
         assert!(made, "mkfifo is needed for this test");
         let err = copy_tree(&fifo, &root.join("pipe-copy")).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
@@ -994,7 +1122,11 @@ mod linux_tests {
         let dir = root.join("folder");
         fs::create_dir_all(&dir).unwrap();
         write_file(&dir.join("real.txt"), "real");
-        let made = std::process::Command::new("mkfifo").arg(dir.join("inside-pipe")).status().map(|s| s.success()).unwrap_or(false);
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join("inside-pipe"))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
         assert!(made, "mkfifo is needed for this test");
         let err = copy_tree(&dir, &root.join("folder-copy")).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
@@ -1044,15 +1176,26 @@ mod linux_tests {
         // numbered before the extension without mangling them either
         assert!(trash.files_dir().join(name).exists());
         let numbered = std::ffi::OsStr::from_bytes(b"bad-\xff-name 1.txt");
-        assert_eq!(fs::read_to_string(trash.files_dir().join(numbered)).unwrap(), "two");
+        assert_eq!(
+            fs::read_to_string(trash.files_dir().join(numbered)).unwrap(),
+            "two"
+        );
         let mut record = name.to_os_string();
         record.push(".trashinfo");
         assert!(trash.info_dir().join(record).exists());
 
         let items = trash.list().unwrap();
         assert_eq!(items.len(), 2);
-        assert!(items.iter().any(|i| i.original_path == absolute(&a.join(name))));
-        assert!(items.iter().any(|i| i.original_path == absolute(&b.join(name))));
+        assert!(
+            items
+                .iter()
+                .any(|i| i.original_path == absolute(&a.join(name)))
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.original_path == absolute(&b.join(name)))
+        );
         let back = trash.restore(&items);
         assert!(back.iter().all(|(_, r)| r.is_ok()), "{back:?}");
         assert_eq!(fs::read_to_string(a.join(name)).unwrap(), "one");
@@ -1074,7 +1217,10 @@ mod linux_tests {
             home_trash_dir_from(Some("relative/path"), Some("/home/sijan")),
             Some(PathBuf::from("/home/sijan/.local/share/Trash"))
         );
-        assert_eq!(home_trash_dir_from(None, Some("/home/sijan")), Some(PathBuf::from("/home/sijan/.local/share/Trash")));
+        assert_eq!(
+            home_trash_dir_from(None, Some("/home/sijan")),
+            Some(PathBuf::from("/home/sijan/.local/share/Trash"))
+        );
         assert_eq!(home_trash_dir_from(None, None), None);
         assert_eq!(home_trash_dir_from(Some(""), Some("")), None);
     }

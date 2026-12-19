@@ -91,7 +91,13 @@ pub fn clear(cx: &mut App) {
 /// the animations on the dashes march round the island; off, they stand still. `plus`: the island adds what is dropped at its end
 /// (the left island, whose outline also wraps Start and the search field and read as "drag here to search"), so a "+" at that end
 /// says where it goes.
-pub fn overlay(hint: Hint, pal: Palette, glass: Option<[Pixels; 4]>, radius: Pixels, plus: bool) -> Option<Div> {
+pub fn overlay(
+    hint: Hint,
+    pal: Palette,
+    glass: Option<[Pixels; 4]>,
+    radius: Pixels,
+    plus: bool,
+) -> Option<Div> {
     let frame = || {
         let d = div().absolute().rounded(radius);
         match glass {
@@ -116,7 +122,11 @@ pub fn overlay(hint: Hint, pal: Palette, glass: Option<[Pixels; 4]>, radius: Pix
                         .items_center()
                         .justify_center()
                         .bg(outline(pal, alpha))
-                        .child(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Plus).size(px(13.)).text_color(pal.fallback_fill().hsla())),
+                        .child(
+                            gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Plus)
+                                .size(px(13.))
+                                .text_color(pal.fallback_fill().hsla()),
+                        ),
                 )
         })
     };
@@ -132,10 +142,25 @@ pub fn overlay(hint: Hint, pal: Palette, glass: Option<[Pixels; 4]>, radius: Pix
                         canvas(
                             |_, _, _| (),
                             move |bounds, _, window, _| {
-                                let shift = if moving { march_offset(START.with(|s| s.elapsed()).as_secs_f32()) } else { 0.0 };
-                                for (x, y) in dash_points(f32::from(bounds.size.width), f32::from(bounds.size.height), r, shift) {
-                                    let at = point(bounds.origin.x + px(x - DASH_W / 2.0), bounds.origin.y + px(y - DASH_W / 2.0));
-                                    window.paint_quad(fill(Bounds::new(at, size(px(DASH_W), px(DASH_W))), color));
+                                let shift = if moving {
+                                    march_offset(START.with(|s| s.elapsed()).as_secs_f32())
+                                } else {
+                                    0.0
+                                };
+                                for (x, y) in dash_points(
+                                    f32::from(bounds.size.width),
+                                    f32::from(bounds.size.height),
+                                    r,
+                                    shift,
+                                ) {
+                                    let at = point(
+                                        bounds.origin.x + px(x - DASH_W / 2.0),
+                                        bounds.origin.y + px(y - DASH_W / 2.0),
+                                    );
+                                    window.paint_quad(fill(
+                                        Bounds::new(at, size(px(DASH_W), px(DASH_W))),
+                                        color,
+                                    ));
                                 }
                                 if moving {
                                     window.request_animation_frame();
@@ -148,7 +173,13 @@ pub fn overlay(hint: Hint, pal: Palette, glass: Option<[Pixels; 4]>, radius: Pix
                     .children(badge(CAN_ALPHA)),
             )
         }
-        Hint::Over => Some(frame().border_2().bg(pal.hover_fill().hsla()).border_color(outline(pal, OVER_ALPHA)).children(badge(OVER_ALPHA))),
+        Hint::Over => Some(
+            frame()
+                .border_2()
+                .bg(pal.hover_fill().hsla())
+                .border_color(outline(pal, OVER_ALPHA))
+                .children(badge(OVER_ALPHA)),
+        ),
     }
 }
 
@@ -249,7 +280,13 @@ mod tests {
     #[test]
     fn nothing_is_shown_until_a_drag_says_so() {
         // (no app here: only the pure default can be looked at)
-        assert_eq!(DropHints::default(), DropHints { middle: Hint::Off, left: Hint::Off });
+        assert_eq!(
+            DropHints::default(),
+            DropHints {
+                middle: Hint::Off,
+                left: Hint::Off
+            }
+        );
     }
 
     #[test]
@@ -257,23 +294,40 @@ mod tests {
         let (w, h, r) = (300.0, 50.0, 12.0);
         let pts = dash_points(w, h, r, 0.0);
         // about DASH / (DASH + GAP) of the outline is drawn, a point a pixel
-        let perimeter = 2.0 * ((w - DASH_W) + (h - DASH_W)) - (8.0 - 2.0 * std::f32::consts::PI) * r;
+        let perimeter =
+            2.0 * ((w - DASH_W) + (h - DASH_W)) - (8.0 - 2.0 * std::f32::consts::PI) * r;
         let share = pts.len() as f32 / perimeter;
         assert!((share - DASH / (DASH + GAP)).abs() < 0.05, "{share}");
         // every point is on the rounded outline: the radius away from the box shrunk by the radius (on a straight edge and on a
         // corner's arc alike); none in the middle of the box
         let inset = DASH_W / 2.0;
         let on_outline = |x: f32, y: f32| {
-            let (cx, cy) = (x.clamp(inset + r, w - inset - r), y.clamp(inset + r, h - inset - r));
+            let (cx, cy) = (
+                x.clamp(inset + r, w - inset - r),
+                y.clamp(inset + r, h - inset - r),
+            );
             (((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - r).abs() <= 1.5
         };
-        assert!(pts.iter().all(|&(x, y)| on_outline(x, y)), "{:?}", pts.iter().find(|&&(x, y)| !on_outline(x, y)));
-        assert!(pts.iter().any(|&(x, y)| x < r && y < r), "the top left corner is dashed too");
+        assert!(
+            pts.iter().all(|&(x, y)| on_outline(x, y)),
+            "{:?}",
+            pts.iter().find(|&&(x, y)| !on_outline(x, y))
+        );
+        assert!(
+            pts.iter().any(|&(x, y)| x < r && y < r),
+            "the top left corner is dashed too"
+        );
         // the pattern moves with the offset, and comes back after one period
         assert_ne!(dash_points(w, h, r, 3.0), pts);
         assert_eq!(march_offset(0.0), 0.0);
-        assert!((march_offset((DASH + GAP) / 18.0) - 0.0).abs() < 1e-3 || (march_offset((DASH + GAP) / 18.0) - (DASH + GAP)).abs() < 1e-3);
-        assert!(dash_points(1.0, 1.0, 4.0, 0.0).is_empty(), "a box with no room draws nothing");
+        assert!(
+            (march_offset((DASH + GAP) / 18.0) - 0.0).abs() < 1e-3
+                || (march_offset((DASH + GAP) / 18.0) - (DASH + GAP)).abs() < 1e-3
+        );
+        assert!(
+            dash_points(1.0, 1.0, 4.0, 0.0).is_empty(),
+            "a box with no room draws nothing"
+        );
     }
 
     #[test]

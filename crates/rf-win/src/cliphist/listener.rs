@@ -8,11 +8,14 @@ use std::time::{Duration, Instant};
 
 use rf_core::cliphist::Kept;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::DataExchange::{AddClipboardFormatListener, GetClipboardOwner, RemoveClipboardFormatListener};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, GetClipboardOwner, RemoveClipboardFormatListener,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    TranslateMessage, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
+    MSG, PostMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage, WM_CLIPBOARDUPDATE,
+    WM_CLOSE, WM_DESTROY, WNDCLASSEXW,
 };
 use windows::core::w;
 
@@ -39,7 +42,9 @@ pub fn is_own(expecting: bool, own_seq: u32, own_age_ms: Option<u64>, seq: u32) 
         return true;
     }
     match own_age_ms {
-        Some(age) if own_seq != 0 && age <= OWN_WINDOW_MS => (seq.wrapping_sub(own_seq) as i32) <= 0,
+        Some(age) if own_seq != 0 && age <= OWN_WINDOW_MS => {
+            (seq.wrapping_sub(own_seq) as i32) <= 0
+        }
         _ => false,
     }
 }
@@ -98,11 +103,17 @@ fn on_update(hwnd: HWND) {
             let at = st.own.at_ms.load(Ordering::Acquire);
             (at != 0).then(|| (st.start.elapsed().as_millis() as u64).saturating_sub(at))
         };
-        let ours = is_own(st.own.expecting.load(Ordering::Acquire), st.own.seq.load(Ordering::Acquire), age, seq)
-            || unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd);
+        let ours = is_own(
+            st.own.expecting.load(Ordering::Acquire),
+            st.own.seq.load(Ordering::Acquire),
+            age,
+            seq,
+        ) || unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd);
         match super::read::snapshot(hwnd, ours) {
             Ok(super::read::Outcome::Item(kept)) => (st.on_item)(kept),
-            Ok(super::read::Outcome::Skipped(why)) => log::debug!("clipboard history: a change was not recorded ({why:?})"),
+            Ok(super::read::Outcome::Skipped(why)) => {
+                log::debug!("clipboard history: a change was not recorded ({why:?})")
+            }
             Ok(super::read::Outcome::Nothing) => {}
             // (the event is dropped, not retried later)
             Err(e) => log::info!("clipboard history: the clipboard could not be read: {e}"),
@@ -115,42 +126,69 @@ pub fn start(on_item: impl Fn(Kept) + Send + 'static) -> anyhow::Result<Listener
     let own = Arc::new(Own::default());
     let start = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel::<anyhow::Result<isize>>();
-    let st = State { on_item: Box::new(on_item), own: own.clone(), start, last_seen: crate::clipboard::sequence() };
-    let thread = std::thread::Builder::new().name("rf-cliplisten".into()).spawn(move || unsafe {
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let class = w!("RustyFilesClipListener");
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wndproc),
-            hInstance: hinst.into(),
-            lpszClassName: class,
-            ..Default::default()
-        };
-        // (a second start finds the class registered already: that is fine)
-        RegisterClassExW(&wc);
-        let hwnd = match CreateWindowExW(Default::default(), class, w!(""), Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hinst.into()), None) {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = tx.send(Err(anyhow::anyhow!("the listener window: {e}")));
+    let st = State {
+        on_item: Box::new(on_item),
+        own: own.clone(),
+        start,
+        last_seen: crate::clipboard::sequence(),
+    };
+    let thread = std::thread::Builder::new()
+        .name("rf-cliplisten".into())
+        .spawn(move || unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let class = w!("RustyFilesClipListener");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wndproc),
+                hInstance: hinst.into(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            // (a second start finds the class registered already: that is fine)
+            RegisterClassExW(&wc);
+            let hwnd = match CreateWindowExW(
+                Default::default(),
+                class,
+                w!(""),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(hinst.into()),
+                None,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = tx.send(Err(anyhow::anyhow!("the listener window: {e}")));
+                    return;
+                }
+            };
+            if let Err(e) = AddClipboardFormatListener(hwnd) {
+                let _ = DestroyWindow(hwnd);
+                let _ = tx.send(Err(anyhow::anyhow!("AddClipboardFormatListener: {e}")));
                 return;
             }
-        };
-        if let Err(e) = AddClipboardFormatListener(hwnd) {
-            let _ = DestroyWindow(hwnd);
-            let _ = tx.send(Err(anyhow::anyhow!("AddClipboardFormatListener: {e}")));
-            return;
-        }
-        STATE.with(|s| *s.borrow_mut() = Some(st));
-        let _ = tx.send(Ok(hwnd.0 as isize));
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        STATE.with(|s| *s.borrow_mut() = None);
-    })?;
-    let hwnd = rx.recv_timeout(Duration::from_secs(5)).map_err(|_| anyhow::anyhow!("the listener thread did not start"))??;
-    Ok(Listener { hwnd, thread: parking_lot::Mutex::new(Some(thread)), own, start })
+            STATE.with(|s| *s.borrow_mut() = Some(st));
+            let _ = tx.send(Ok(hwnd.0 as isize));
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            STATE.with(|s| *s.borrow_mut() = None);
+        })?;
+    let hwnd = rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| anyhow::anyhow!("the listener thread did not start"))??;
+    Ok(Listener {
+        hwnd,
+        thread: parking_lot::Mutex::new(Some(thread)),
+        own,
+        start,
+    })
 }
 
 impl Listener {
@@ -166,8 +204,13 @@ impl Listener {
 
     /// Call after the write: remembers its sequence number.
     pub fn end_own_write(&self) {
-        self.own.seq.store(crate::clipboard::sequence(), Ordering::Release);
-        self.own.at_ms.store((self.start.elapsed().as_millis() as u64).max(1), Ordering::Release);
+        self.own
+            .seq
+            .store(crate::clipboard::sequence(), Ordering::Release);
+        self.own.at_ms.store(
+            (self.start.elapsed().as_millis() as u64).max(1),
+            Ordering::Release,
+        );
         self.own.expecting.store(false, Ordering::Release);
     }
 
@@ -175,7 +218,9 @@ impl Listener {
     /// a read of another program's data (a slow or hung program renders its copy late), and the caller is the interface. The thread
     /// ends by itself once that read returns; one more item may reach the callback before it does.
     pub fn stop(&self) {
-        let Some(t) = self.thread.lock().take() else { return };
+        let Some(t) = self.thread.lock().take() else {
+            return;
+        };
         unsafe {
             let _ = PostMessageW(Some(self.owner()), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
@@ -203,7 +248,10 @@ mod tests {
 
     #[test]
     fn the_sequence_number_may_wrap() {
-        assert!(is_own(false, 2, Some(10), u32::MAX), "just before the wrap is older");
+        assert!(
+            is_own(false, 2, Some(10), u32::MAX),
+            "just before the wrap is older"
+        );
         assert!(!is_own(false, u32::MAX, Some(10), 1));
     }
 }

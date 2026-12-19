@@ -17,7 +17,10 @@ use crate::theme::Palette;
 
 /// The names the list shows, one per item, in the order given: the last part of each path (a drive's root shows whole).
 pub(crate) fn item_names(paths: &[PathBuf]) -> Vec<String> {
-    paths.iter().map(|p| rf_core::history::display_name(p)).collect()
+    paths
+        .iter()
+        .map(|p| rf_core::history::display_name(p))
+        .collect()
 }
 
 /// What the target box holds, made into the folder to copy or move into: its edges trimmed and quotes taken off. `None` when it is
@@ -52,7 +55,13 @@ impl Render for Confirm {
         let p = Palette::for_window(window);
         let target = self.target.as_ref().map(|i| {
             let focused = i.read(cx).focus_handle(cx).is_focused(window);
-            div().w_full().child(text_box(i, false, None, if focused { p.accent } else { p.border }, &p))
+            div().w_full().child(text_box(
+                i,
+                false,
+                None,
+                if focused { p.accent } else { p.border },
+                &p,
+            ))
         });
         let mut list = v_flex()
             .id("tc-confirm-list")
@@ -65,13 +74,30 @@ impl Render for Confirm {
             .bg(p.content_bg)
             .py_1();
         for name in &self.names {
-            list = list.child(div().px_2().py(px(2.)).text_sm().text_color(p.text).truncate().child(name.clone()));
+            list = list.child(
+                div()
+                    .px_2()
+                    .py(px(2.))
+                    .text_sm()
+                    .text_color(p.text)
+                    .truncate()
+                    .child(name.clone()),
+            );
         }
-        v_flex().w_full().gap_2().track_focus(&self.focus).children(target).child(list)
+        v_flex()
+            .w_full()
+            .gap_2()
+            .track_focus(&self.focus)
+            .children(target)
+            .child(list)
     }
 }
 
-fn body(names: Vec<String>, target_text: Option<String>, made: Rc<RefCell<Option<Entity<InputState>>>>) -> crate::prompt::MakeBody {
+fn body(
+    names: Vec<String>,
+    target_text: Option<String>,
+    made: Rc<RefCell<Option<Entity<InputState>>>>,
+) -> crate::prompt::MakeBody {
     Box::new(move |submit, window, cx| {
         let target = target_text.map(|text| {
             cx.new(|cx| {
@@ -89,19 +115,33 @@ fn body(names: Vec<String>, target_text: Option<String>, made: Rc<RefCell<Option
         let names: Vec<SharedString> = names.into_iter().map(SharedString::from).collect();
         let view = cx.new(|cx| {
             let sub = target.as_ref().map(|i| {
-                cx.subscribe_in(i, window, move |_: &mut Confirm, _, ev: &InputEvent, window, cx| {
-                    // Enter in the box is OK
-                    if let InputEvent::PressEnter { .. } = ev {
-                        submit(window, cx);
-                    }
-                })
+                cx.subscribe_in(
+                    i,
+                    window,
+                    move |_: &mut Confirm, _, ev: &InputEvent, window, cx| {
+                        // Enter in the box is OK
+                        if let InputEvent::PressEnter { .. } = ev {
+                            submit(window, cx);
+                        }
+                    },
+                )
             });
-            Confirm { target, names, focus: cx.focus_handle(), _sub: sub }
+            Confirm {
+                target,
+                names,
+                focus: cx.focus_handle(),
+                _sub: sub,
+            }
         });
         let (keys, enter) = (view.clone(), view.clone());
         Body {
             view: view.into(),
-            has_keys: Rc::new(move |window: &Window, cx: &App| keys.read(cx).target.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))),
+            has_keys: Rc::new(move |window: &Window, cx: &App| {
+                keys.read(cx)
+                    .target
+                    .as_ref()
+                    .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
+            }),
             enter: Rc::new(move |_first: bool, window: &mut Window, cx: &mut App| {
                 let confirm = enter.read(cx);
                 let handle = match confirm.target.clone() {
@@ -116,18 +156,34 @@ fn body(names: Vec<String>, target_text: Option<String>, made: Rc<RefCell<Option
 
 /// F5 / F6: asks where `paths` go (`target` is what the box holds at first, the other pane's folder) and, when OK is pressed, calls
 /// `run` with the folder. A folder of a disk that is not there yet is made first, on a worker.
-pub(crate) fn show_transfer(kind: Transfer, paths: Vec<PathBuf>, target: String, window: &mut Window, cx: &mut App) {
+pub(crate) fn show_transfer(
+    kind: Transfer,
+    paths: Vec<PathBuf>,
+    target: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let n = crate::i18n::items(paths.len());
     let (title, message) = match kind {
-        Transfer::Copy => (t!("Kopyala"), t!("{items} şuraya kopyalansın:").replace("{items}", &n)),
-        Transfer::Move => (t!("Taşıma"), t!("{items} şuraya taşınsın:").replace("{items}", &n)),
+        Transfer::Copy => (
+            t!("Kopyala"),
+            t!("{items} şuraya kopyalansın:").replace("{items}", &n),
+        ),
+        Transfer::Move => (
+            t!("Taşıma"),
+            t!("{items} şuraya taşınsın:").replace("{items}", &n),
+        ),
     };
     let made: Rc<RefCell<Option<Entity<InputState>>>> = Rc::default();
     let form = body(item_names(&paths), Some(target), made.clone());
     let ok = Button::new(t!("Tamam"), Kind::Primary, move |_, _, cx| {
-        let Some(input) = made.borrow().clone() else { return Ok(()) };
+        let Some(input) = made.borrow().clone() else {
+            return Ok(());
+        };
         let text = input.read(cx).value().to_string();
-        let Some(dest) = target_from_text(&text) else { return Err(t!("Hedef klasörü yazın.").to_string()) };
+        let Some(dest) = target_from_text(&text) else {
+            return Err(t!("Hedef klasörü yazın.").to_string());
+        };
         // (a bare name would be made in whatever folder the program was started from: the box wants a whole path)
         if !is_whole_target(&dest) {
             return Err(t!("Hedef klasörü yazın.").to_string());
@@ -135,7 +191,14 @@ pub(crate) fn show_transfer(kind: Transfer, paths: Vec<PathBuf>, target: String,
         start_transfer(kind, paths.clone(), dest, cx);
         Ok(())
     });
-    crate::prompt::show_form(title, Some(message), form, vec![ok, Button::cancel()], window, cx);
+    crate::prompt::show_form(
+        title,
+        Some(message),
+        form,
+        vec![ok, Button::cancel()],
+        window,
+        cx,
+    );
 }
 
 /// Copies or moves `paths` into `dest`, making `dest` first when it is a disk folder that is missing.
@@ -147,7 +210,10 @@ fn start_transfer(kind: Transfer, paths: Vec<PathBuf>, dest: PathBuf, cx: &mut A
     cx.spawn(async move |cx| {
         let made = dest.clone();
         // (the disk is asked on a worker: a network folder can take its time)
-        let ready = cx.background_executor().spawn(async move { made.is_dir() || std::fs::create_dir_all(&made).is_ok() }).await;
+        let ready = cx
+            .background_executor()
+            .spawn(async move { made.is_dir() || std::fs::create_dir_all(&made).is_ok() })
+            .await;
         cx.update(|cx| {
             if ready {
                 crate::status_center::transfer(cx, kind, paths, dest);
@@ -160,12 +226,24 @@ fn start_transfer(kind: Transfer, paths: Vec<PathBuf>, dest: PathBuf, cx: &mut A
 }
 
 /// F8 / Delete: lists `paths` and says where they go (the Recycle Bin, or gone for good); OK runs `run`.
-pub(crate) fn show_delete(paths: &[PathBuf], permanent: bool, run: impl Fn(&mut App) + 'static, window: &mut Window, cx: &mut App) {
+pub(crate) fn show_delete(
+    paths: &[PathBuf],
+    permanent: bool,
+    run: impl Fn(&mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
     show_delete_named(item_names(paths), permanent, run, window, cx)
 }
 
 /// [`show_delete`] for items that are told by their names (a phone's items: their paths are shell ids, not names).
-pub(crate) fn show_delete_named(names: Vec<String>, permanent: bool, run: impl Fn(&mut App) + 'static, window: &mut Window, cx: &mut App) {
+pub(crate) fn show_delete_named(
+    names: Vec<String>,
+    permanent: bool,
+    run: impl Fn(&mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let n = crate::i18n::items(names.len());
     let message = if permanent {
         t!("{items} geri alınamayacak şekilde silinsin mi?").replace("{items}", &n)
@@ -173,11 +251,26 @@ pub(crate) fn show_delete_named(names: Vec<String>, permanent: bool, run: impl F
         t!("{items} geri dönüşüm kutusuna taşınsın mı?").replace("{items}", &n)
     };
     let form = body(names, None, Rc::default());
-    let ok = Button::new(t!("Sil"), if permanent { Kind::Danger } else { Kind::Primary }, move |_, _, cx| {
-        run(cx);
-        Ok(())
-    });
-    crate::prompt::show_form(t!("Sil"), Some(message), form, vec![ok, Button::cancel()], window, cx);
+    let ok = Button::new(
+        t!("Sil"),
+        if permanent {
+            Kind::Danger
+        } else {
+            Kind::Primary
+        },
+        move |_, _, cx| {
+            run(cx);
+            Ok(())
+        },
+    );
+    crate::prompt::show_form(
+        t!("Sil"),
+        Some(message),
+        form,
+        vec![ok, Button::cancel()],
+        window,
+        cx,
+    );
 }
 
 #[cfg(test)]
@@ -187,7 +280,10 @@ mod tests {
 
     #[test]
     fn the_target_box_is_a_folder_with_its_edges_and_quotes_taken_off() {
-        assert_eq!(target_from_text(r#"  "D:\Backup\new"  "#), Some(PathBuf::from(r"D:\Backup\new")));
+        assert_eq!(
+            target_from_text(r#"  "D:\Backup\new"  "#),
+            Some(PathBuf::from(r"D:\Backup\new"))
+        );
         assert_eq!(target_from_text(r"C:\x"), Some(PathBuf::from(r"C:\x")));
         assert_eq!(target_from_text("   "), None);
         assert_eq!(target_from_text(""), None);
@@ -204,7 +300,10 @@ mod tests {
 
     #[test]
     fn the_list_names_each_item_by_its_last_part() {
-        let names = item_names(&[PathBuf::from(r"C:\a\report.txt"), PathBuf::from(r"C:\a\Photos")]);
+        let names = item_names(&[
+            PathBuf::from(r"C:\a\report.txt"),
+            PathBuf::from(r"C:\a\Photos"),
+        ]);
         assert_eq!(names, vec!["report.txt".to_string(), "Photos".to_string()]);
     }
 }

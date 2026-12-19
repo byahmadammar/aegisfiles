@@ -18,7 +18,9 @@ static ANSWERS: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None
 /// Whether a text is a reference into a package's texts and not words. Pure.
 pub(super) fn is_reference(text: &str) -> bool {
     let t = text.trim_start();
-    t.starts_with("@{") || t.get(..12).is_some_and(|p| p.eq_ignore_ascii_case("ms-resource:"))
+    t.starts_with("@{")
+        || t.get(..12)
+            .is_some_and(|p| p.eq_ignore_ascii_case("ms-resource:"))
 }
 
 /// What to ask the shell for a reference, most likely first; nothing when it cannot be asked (no package to look in). Pure.
@@ -27,7 +29,9 @@ pub(super) fn specs(text: &str, package_full: &str) -> Vec<String> {
     if t.starts_with("@{") {
         return vec![t.to_string()];
     }
-    let Some(rest) = t.get(12..).filter(|_| is_reference(t)) else { return Vec::new() };
+    let Some(rest) = t.get(12..).filter(|_| is_reference(t)) else {
+        return Vec::new();
+    };
     if package_full.is_empty() || rest.is_empty() {
         return Vec::new();
     }
@@ -36,7 +40,10 @@ pub(super) fn specs(text: &str, package_full: &str) -> Vec<String> {
     if !rest.starts_with("//")
         && let Some(name) = package_full.split('_').next().filter(|n| !n.is_empty())
     {
-        out.push(format!("@{{{package_full}?ms-resource://{name}/Resources/{}}}", rest.trim_start_matches('/')));
+        out.push(format!(
+            "@{{{package_full}?ms-resource://{name}/Resources/{}}}",
+            rest.trim_start_matches('/')
+        ));
     }
     out.push(format!("@{{{package_full}?ms-resource:{rest}}}"));
     out
@@ -54,7 +61,10 @@ pub(super) fn real(text: String, package_full: &str) -> Option<String> {
     {
         return hit.clone();
     }
-    let answer = specs(&text, package_full).iter().filter_map(|s| crate::pkgverbs::load_indirect_string(s)).find(|s| !s.trim().is_empty() && !is_reference(s));
+    let answer = specs(&text, package_full)
+        .iter()
+        .filter_map(|s| crate::pkgverbs::load_indirect_string(s))
+        .find(|s| !s.trim().is_empty() && !is_reference(s));
     if let Ok(mut guard) = ANSWERS.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
         if map.len() >= KEEP {
@@ -78,7 +88,9 @@ mod tests {
         assert!(!is_reference("see ms-resource:Foo"));
         assert!(is_reference("ms-resource:TimerDoneText"));
         assert!(is_reference("MS-Resource:AppName"));
-        assert!(is_reference("@{Microsoft.Foo_1.0.0.0_x64__abc?ms-resource://Microsoft.Foo/Resources/Name}"));
+        assert!(is_reference(
+            "@{Microsoft.Foo_1.0.0.0_x64__abc?ms-resource://Microsoft.Foo/Resources/Name}"
+        ));
     }
 
     #[test]
@@ -92,7 +104,13 @@ mod tests {
             ]
         );
         // a reference that names its place already is asked as it is
-        assert_eq!(specs("ms-resource://Microsoft.Foo/Bar/Name", "Microsoft.Foo_1_x64__a"), ["@{Microsoft.Foo_1_x64__a?ms-resource://Microsoft.Foo/Bar/Name}"]);
+        assert_eq!(
+            specs(
+                "ms-resource://Microsoft.Foo/Bar/Name",
+                "Microsoft.Foo_1_x64__a"
+            ),
+            ["@{Microsoft.Foo_1_x64__a?ms-resource://Microsoft.Foo/Bar/Name}"]
+        );
         assert_eq!(specs("@{a?b}", ""), ["@{a?b}"]);
         // no package to look in, or nothing to look for: nothing is asked
         assert!(specs("ms-resource:TimerDoneText", "").is_empty());
@@ -102,7 +120,10 @@ mod tests {
 
     #[test]
     fn words_come_back_as_they_are_and_a_reference_without_a_package_is_left_out() {
-        assert_eq!(real("Timer done".to_string(), ""), Some("Timer done".to_string()));
+        assert_eq!(
+            real("Timer done".to_string(), ""),
+            Some("Timer done".to_string())
+        );
         assert_eq!(real("ms-resource:TimerDoneText".to_string(), ""), None);
     }
 
@@ -111,7 +132,9 @@ mod tests {
     #[ignore = "asks this PC's packages"]
     fn calculator_says_its_name() {
         // (RF_TEST_PACKAGE_FULL: `(Get-AppxPackage Microsoft.WindowsCalculator).PackageFullName`)
-        let Ok(full) = std::env::var("RF_TEST_PACKAGE_FULL") else { return };
+        let Ok(full) = std::env::var("RF_TEST_PACKAGE_FULL") else {
+            return;
+        };
         let name = real("ms-resource:AppName".to_string(), &full);
         println!("{full} -> {name:?}");
         assert!(name.is_some_and(|n| !n.is_empty() && !is_reference(&n)));

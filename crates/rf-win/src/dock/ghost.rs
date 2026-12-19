@@ -11,12 +11,14 @@
 
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    HGDIOBJ, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HGDIOBJ,
+    SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DestroyWindow, HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
+    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -62,9 +64,30 @@ impl Ghost {
         let pixels = premultiplied(bgra, w, h)?;
         let (x, y) = corner(at, w, h);
         unsafe {
-            let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-            let win = CreateWindowExW(ex, w!("Static"), w!(""), WS_POPUP, x, y, w as i32, h as i32, None, None, None, None).ok()?;
-            let ghost = Ghost { win: win.0 as isize, size: (w, h) };
+            let ex = WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOPMOST
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOOLWINDOW;
+            let win = CreateWindowExW(
+                ex,
+                w!("Static"),
+                w!(""),
+                WS_POPUP,
+                x,
+                y,
+                w as i32,
+                h as i32,
+                None,
+                None,
+                None,
+                None,
+            )
+            .ok()?;
+            let ghost = Ghost {
+                win: win.0 as isize,
+                size: (w, h),
+            };
             let dc = CreateCompatibleDC(None);
             if dc.is_invalid() {
                 return None;
@@ -82,7 +105,8 @@ impl Ghost {
                 ..Default::default()
             };
             let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            else {
                 let _ = DeleteDC(dc);
                 return None;
             };
@@ -90,9 +114,32 @@ impl Ghost {
             if !bits.is_null() {
                 std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u32>(), pixels.len());
                 let old = SelectObject(dc, HGDIOBJ(bmp.0));
-                let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: OPACITY, AlphaFormat: AC_SRC_ALPHA as u8 };
-                let (dst, size, src) = (POINT { x, y }, SIZE { cx: w as i32, cy: h as i32 }, POINT { x: 0, y: 0 });
-                ok = UpdateLayeredWindow(win, None, Some(&dst), Some(&size), Some(dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA).is_ok();
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: OPACITY,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let (dst, size, src) = (
+                    POINT { x, y },
+                    SIZE {
+                        cx: w as i32,
+                        cy: h as i32,
+                    },
+                    POINT { x: 0, y: 0 },
+                );
+                ok = UpdateLayeredWindow(
+                    win,
+                    None,
+                    Some(&dst),
+                    Some(&size),
+                    Some(dc),
+                    Some(&src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+                .is_ok();
                 SelectObject(dc, old);
             }
             let _ = DeleteObject(HGDIOBJ(bmp.0));
@@ -109,7 +156,15 @@ impl Ghost {
     pub fn move_to(&self, at: (i32, i32)) {
         let (x, y) = corner(at, self.size.0, self.size.1);
         unsafe {
-            let _ = SetWindowPos(HWND(self.win as *mut _), Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = SetWindowPos(
+                HWND(self.win as *mut _),
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
     }
 }
@@ -131,7 +186,10 @@ mod tests {
         // one opaque blue-ish pixel, one half-transparent white, one fully transparent with colour left in it
         let bgra = [200u8, 100, 50, 255, 255, 255, 255, 128, 90, 90, 90, 0];
         let px = premultiplied(&bgra, 3, 1).unwrap();
-        assert_eq!(px[0], 0xFF_32_64_C8, "opaque: as it is (A R G B from B G R A)");
+        assert_eq!(
+            px[0], 0xFF_32_64_C8,
+            "opaque: as it is (A R G B from B G R A)"
+        );
         assert_eq!(px[1], 0x80_80_80_80, "half: every colour halved");
         assert_eq!(px[2], 0, "transparent: nothing left of its colour");
         assert!(premultiplied(&bgra, 2, 2).is_none());
@@ -148,13 +206,20 @@ mod tests {
         assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
         ghost.move_to((-30_100, -30_100));
         drop(ghost);
-        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool(), "the window goes with the picture");
+        assert!(
+            !unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+            "the window goes with the picture"
+        );
         assert!(Ghost::show(&vec![0u8; 4], 600, 600, (0, 0)).is_none());
     }
 
     #[test]
     fn the_picture_is_centred_on_the_pointer() {
         assert_eq!(corner((100, 200), 48, 48), (76, 176));
-        assert_eq!(corner((10, 10), 64, 32), (-22, -6), "it may hang over the screen's edge");
+        assert_eq!(
+            corner((10, 10), 64, 32),
+            (-22, -6),
+            "it may hang over the screen's edge"
+        );
     }
 }

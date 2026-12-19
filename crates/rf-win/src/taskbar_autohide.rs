@@ -54,7 +54,9 @@ fn note(dir: &Path) -> PathBuf {
 
 /// What the note says the user's own value was (`None`: no note).
 pub fn noted(dir: &Path) -> Option<bool> {
-    std::fs::read_to_string(note(dir)).ok().map(|s| s.trim() == "1")
+    std::fs::read_to_string(note(dir))
+        .ok()
+        .map(|s| s.trim() == "1")
 }
 
 /// The hide is wanted: the user's value is noted (only when no note is there yet, so a second engage never notes our own "on"),
@@ -94,11 +96,15 @@ fn release_with(dir: &Path, get: impl FnOnce() -> Option<bool>, set: impl FnOnce
         // Explorer did not answer, so the noted value was not put back: keep the note for the next try instead of
         // forgetting the user's own setting while auto-hide may still be on.
         None => {
-            log::warn!("taskbar auto-hide: Explorer did not answer; the note is kept for the next try");
+            log::warn!(
+                "taskbar auto-hide: Explorer did not answer; the note is kept for the next try"
+            );
             return;
         }
         Some(now) if now != before && !set(before) => {
-            log::warn!("taskbar auto-hide: the user's value could not be put back; the note is kept for the next try");
+            log::warn!(
+                "taskbar auto-hide: the user's value could not be put back; the note is kept for the next try"
+            );
             return;
         }
         Some(_) => {}
@@ -122,21 +128,35 @@ mod tests {
 
     #[test]
     fn release_keeps_the_note_when_explorer_does_not_answer() {
-        let dir = std::env::temp_dir().join(format!("rf-autohide-release-none-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rf-autohide-release-none-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(super::NOTE_FILE), "0").unwrap();
-        super::release_with(&dir, || None, |_| panic!("nothing is set without an answer"));
-        assert_eq!(super::noted(&dir), Some(false), "the user's value is still noted for the next try");
+        super::release_with(
+            &dir,
+            || None,
+            |_| panic!("nothing is set without an answer"),
+        );
+        assert_eq!(
+            super::noted(&dir),
+            Some(false),
+            "the user's value is still noted for the next try"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn release_removes_the_note_once_the_value_is_back() {
-        let dir = std::env::temp_dir().join(format!("rf-autohide-release-back-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rf-autohide-release-back-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(super::NOTE_FILE), "0").unwrap();
         super::release_with(&dir, || Some(true), |on| !on);
-        assert_eq!(super::noted(&dir), None, "the note goes once the noted value is restored");
+        assert_eq!(
+            super::noted(&dir),
+            None,
+            "the note goes once the noted value is restored"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -152,23 +172,53 @@ mod live {
         std::fs::create_dir_all(&dir).unwrap();
         let before = super::get().expect("Explorer's taskbar");
         super::engage(&dir);
-        assert_eq!(super::get(), Some(true), "auto-hide on while the hide is wanted");
+        assert_eq!(
+            super::get(),
+            Some(true),
+            "auto-hide on while the hide is wanted"
+        );
         assert_eq!(super::noted(&dir), Some(before), "the user's value noted");
         super::engage(&dir);
-        assert_eq!(super::noted(&dir), Some(before), "a second engage keeps the first note");
+        assert_eq!(
+            super::noted(&dir),
+            Some(before),
+            "a second engage keeps the first note"
+        );
         super::release(&dir);
         assert_eq!(super::get(), Some(before), "the user's value is back");
         assert_eq!(super::noted(&dir), None, "and the note is gone");
         let _ = std::fs::remove_dir_all(&dir);
 
         let exe = std::env::current_exe().unwrap();
-        let name = format!("rustyfiles start ({})", std::env::var("USERNAME").unwrap_or_default());
-        let query = || std::process::Command::new("schtasks").args(["/Query", "/TN", &name]).output().map(|o| o.status.success()).unwrap_or(false);
+        let name = format!(
+            "rustyfiles start ({})",
+            std::env::var("USERNAME").unwrap_or_default()
+        );
+        let query = || {
+            std::process::Command::new("schtasks")
+                .args(["/Query", "/TN", &name])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
         crate::dialogs::set_sign_in_task(&exe, true).expect("made without administrator rights");
         assert!(query(), "the task is there");
-        let xml = std::process::Command::new("schtasks").args(["/Query", "/TN", &name, "/XML"]).output().unwrap();
+        let xml = std::process::Command::new("schtasks")
+            .args(["/Query", "/TN", &name, "/XML"])
+            .output()
+            .unwrap();
         let xml = String::from_utf8_lossy(&xml.stdout).into_owned();
-        eprintln!("{}", xml.lines().filter(|l| l.contains("LogonTrigger") || l.contains("Priority") || l.contains("Command") || l.contains("Arguments") || l.contains("RunLevel")).collect::<Vec<_>>().join("\n"));
+        eprintln!(
+            "{}",
+            xml.lines()
+                .filter(|l| l.contains("LogonTrigger")
+                    || l.contains("Priority")
+                    || l.contains("Command")
+                    || l.contains("Arguments")
+                    || l.contains("RunLevel"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
         crate::dialogs::set_sign_in_task(&exe, false).unwrap();
         assert!(!query(), "and gone");
     }

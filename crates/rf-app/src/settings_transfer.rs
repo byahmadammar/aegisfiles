@@ -32,6 +32,12 @@ pub const PROGRAM_KEYS: &[&str] = &[
     "ferry_enabled",
     "ferry_visibility",
     "ferry_auto_accept_trusted",
+    "address_commands",
+    "auto_update",
+    "addons_auto_update",
+    "space_seer",
+    "usb_stop_hotkey",
+    "usb_stop_hotkey_keys",
 ];
 
 /// What this PC keeps to itself: the history of searches and of the folders open, the sessions, the folders apps' dialogs start in,
@@ -45,6 +51,10 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "session_active",
     "saved_sessions",
     "dialog_folders",
+    "dialog_last_folders",
+    "drive_places",
+    "drive_place_icons",
+    "sidebar_groups",
     "dock_weather_city",
     // (a calendar feed's address often carries the account's private token: it must not travel in a file meant to be shared)
     "dock_calendar_url",
@@ -56,11 +66,16 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "recent_hidden",
     "recent_removed",
     "window",
+    "window_display",
 ];
 
 /// The keys of [`PROGRAM_KEYS`] whose value in `imported` is another than in `current` (missing counts as empty).
 pub fn changed_programs(imported: &toml::Table, current: &toml::Table) -> Vec<&'static str> {
-    PROGRAM_KEYS.iter().copied().filter(|k| imported.get(*k).is_some_and(|v| Some(v) != current.get(*k))).collect()
+    PROGRAM_KEYS
+        .iter()
+        .copied()
+        .filter(|k| imported.get(*k).is_some_and(|v| Some(v) != current.get(*k)))
+        .collect()
 }
 const PROFILE_VAR: &str = "%USERPROFILE%";
 
@@ -71,14 +86,22 @@ fn to_portable(value: &str, profile: &str) -> String {
         return value.to_string();
     }
     let (head, rest) = value.split_at(p.len());
-    if head.eq_ignore_ascii_case(p) && (rest.is_empty() || rest.starts_with('\\')) { format!("{PROFILE_VAR}{rest}") } else { value.to_string() }
+    if head.eq_ignore_ascii_case(p) && (rest.is_empty() || rest.starts_with('\\')) {
+        format!("{PROFILE_VAR}{rest}")
+    } else {
+        value.to_string()
+    }
 }
 
 /// `value` with a leading `%USERPROFILE%` (any letter case) replaced by `profile`.
 fn from_portable(value: &str, profile: &str) -> String {
     let n = PROFILE_VAR.len();
     // (the variable as a whole path part: "%USERPROFILE%x" is no profile path)
-    if value.len() >= n && value.is_char_boundary(n) && value[..n].eq_ignore_ascii_case(PROFILE_VAR) && (value.len() == n || value[n..].starts_with('\\')) {
+    if value.len() >= n
+        && value.is_char_boundary(n)
+        && value[..n].eq_ignore_ascii_case(PROFILE_VAR)
+        && (value.len() == n || value[n..].starts_with('\\'))
+    {
         format!("{}{}", profile.trim_end_matches('\\'), &value[n..])
     } else {
         value.to_string()
@@ -96,29 +119,138 @@ fn map_strings(v: &mut toml::Value, f: &dyn Fn(&str) -> String) {
 }
 
 /// The text of an exported settings file: the settings with the profile's paths made portable, and the Open / Save dialog choice.
-pub fn export_text(settings: &toml::Table, dialogs_on: bool, profile: &str) -> Result<String, toml::ser::Error> {
+pub fn export_text(
+    settings: &toml::Table,
+    dialogs_on: bool,
+    profile: &str,
+) -> Result<String, toml::ser::Error> {
     let mut t = settings.clone();
     for k in PRIVATE_KEYS {
         t.remove(*k);
     }
     let mut v = toml::Value::Table(t);
     map_strings(&mut v, &|s| to_portable(s, profile));
-    let toml::Value::Table(mut t) = v else { unreachable!() };
+    let toml::Value::Table(mut t) = v else {
+        unreachable!()
+    };
     t.insert(DIALOGS_KEY.into(), toml::Value::Boolean(dialogs_on));
     toml::to_string_pretty(&t)
 }
 
+/// Returns true when `s` points at a remote UNC/SMB/device/URI location while allowing valid
+/// extended-length local drive paths (`\\?\C:\...`, A14).
+pub fn contains_remote_path(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with(r"\\?\unc\")
+        || lower.starts_with(r"\\?\volume")
+        || lower.starts_with(r"\\?\globalroot")
+        || lower.starts_with(r"\??\")
+        || lower.starts_with(r"\\.\")
+        || t.starts_with("//")
+        || lower.starts_with("file:")
+        || lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || lower.starts_with("ftp:")
+        || lower.starts_with("sftp:")
+        || lower.contains("@ssl")
+        || lower.contains("davwwwroot")
+    {
+        return true;
+    }
+    if t.starts_with(r"\\") {
+        if let Some(rest) = t.strip_prefix(r"\\?\") {
+            let b = rest.as_bytes();
+            return !(b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/'));
+        }
+        return true;
+    }
+    false
+}
+
 /// An exported file read back: the settings text with this PC's profile put in, and the Open / Save dialog choice when the file has
-/// one (files exported before 1.0.5 do not).
+/// one. Rejects UNC/remote/`DRIVE_REMOTE` paths in program/theme/path keys BOTH before and after `%USERPROFILE%` expansion (Codex A14).
 pub fn import_text(text: &str, profile: &str) -> Result<(String, Option<bool>), String> {
+    fn check_program_keys(tbl: &toml::Table, post_expansion: bool) -> Result<(), String> {
+        for key in PROGRAM_KEYS {
+            if let Some(val) = tbl.get(*key) {
+                let mut found = None;
+                fn scan(
+                    key: &str,
+                    v: &toml::Value,
+                    found: &mut Option<String>,
+                    post_expansion: bool,
+                ) {
+                    if found.is_some() {
+                        return;
+                    }
+                    match v {
+                        toml::Value::String(s) => {
+                            let t = s.trim();
+                            if contains_remote_path(t) {
+                                *found = Some(t.to_string());
+                            } else if post_expansion
+                                && !t.is_empty()
+                                && matches!(
+                                    key,
+                                    "git_path"
+                                        | "ide_path"
+                                        | "terminal_path"
+                                        | "text_editor_path"
+                                        | "quicklook_path"
+                                        | "app_icon"
+                                        | "theme_folder"
+                                        | "background_image"
+                                        | "dock_start_icon"
+                                )
+                                && let Err(e) = rf_win::drives::validate_local_disk_path(t)
+                            {
+                                *found = Some(format!("{t} ({e})"));
+                            } else if post_expansion
+                                && (t.len() >= 2
+                                    && t.as_bytes()[0].is_ascii_alphabetic()
+                                    && t.as_bytes()[1] == b':')
+                                && let Err(e) = rf_win::drives::validate_local_disk_path(t)
+                            {
+                                *found = Some(format!("{t} ({e})"));
+                            }
+                        }
+                        toml::Value::Array(a) => {
+                            a.iter().for_each(|x| scan(key, x, found, post_expansion))
+                        }
+                        toml::Value::Table(sub) => sub
+                            .values()
+                            .for_each(|x| scan(key, x, found, post_expansion)),
+                        _ => {}
+                    }
+                }
+                scan(key, val, &mut found, post_expansion);
+                if let Some(bad) = found {
+                    return Err(format!(
+                        "Blocked remote/UNC path in imported setting '{key}': {bad}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
     let mut t: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    check_program_keys(&t, false)?;
     let dialogs = t.remove(DIALOGS_KEY).and_then(|v| v.as_bool());
     for k in PRIVATE_KEYS {
         t.remove(*k);
     }
     let mut v = toml::Value::Table(t);
     map_strings(&mut v, &|s| from_portable(s, profile));
-    // (a file that cannot be written back is an error the user hears about and not an empty text that imports as defaults: issue 2635)
+    if let toml::Value::Table(ref expanded) = v {
+        check_program_keys(expanded, true)?;
+    }
     Ok((toml::to_string(&v).map_err(|e| e.to_string())?, dialogs))
 }
 
@@ -133,30 +265,43 @@ pub fn profile() -> String {
 /// [`PROGRAM_KEYS`]: crate::settings_transfer::PROGRAM_KEYS
 /// False when the text could not be read as settings at all so the caller can say so instead of leaving the old settings in
 /// place without a word (issue 2635).
-pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx: &mut gpui_kit::App) -> bool {
+pub fn apply_import(
+    text: String,
+    dialogs: Option<bool>,
+    take_programs: bool,
+    cx: &mut gpui_kit::App,
+) -> bool {
     let classes = rf_win::dialog_reg::CLASSES;
-    // the file's Open / Save dialog choice, when it has one (issue 432); switching them on only when the programs were taken
-    if let Some(want) = dialogs
-        && want != rf_win::dialog_reg::is_enabled(classes)
-        && (!want || take_programs)
-    {
-        let r = crate::set_file_dialogs(want);
-        if let Err(e) = r {
-            log::warn!("import: Open / Save dialogs: {e:#}");
-        }
-        crate::FILE_DIALOGS.store(rf_win::dialog_reg::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
-    }
     match crate::settings::Settings::parse_lenient_pub(&text) {
         Err(e) => {
             log::warn!("import settings: the file could not be read as settings: {e}");
             false
         }
         Ok(new) => {
+            // Mandatory pre-import backup BEFORE mutating Settings or FILE_DIALOGS (A10).
+            if let Err(e) = crate::backups::snapshot_now("pre-import") {
+                log::error!("import settings ABORTED: mandatory pre-import backup failed: {e}");
+                return false;
+            }
+            if let Some(want) = dialogs
+                && want != rf_win::dialog_reg::is_enabled(classes)
+                && (!want || take_programs)
+            {
+                let r = crate::set_file_dialogs(want);
+                if let Err(e) = r {
+                    log::warn!("import: Open / Save dialogs: {e:#}");
+                }
+                crate::FILE_DIALOGS.store(
+                    rf_win::dialog_reg::is_enabled(classes),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             crate::settings::update(cx, |s| {
                 let old = s.clone();
                 *s = new;
                 // this machine's window placement, session and private things
                 s.window = old.window;
+                s.window_display = old.window_display.clone();
                 s.session_tabs = old.session_tabs.clone();
                 s.session_panes = old.session_panes.clone();
                 s.session_tab_marks = old.session_tab_marks.clone();
@@ -164,6 +309,10 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 s.saved_sessions = old.saved_sessions.clone();
                 s.search_history = old.search_history.clone();
                 s.dialog_folders = old.dialog_folders.clone();
+                s.dialog_last_folders = old.dialog_last_folders.clone();
+                s.drive_places = old.drive_places.clone();
+                s.drive_place_icons = old.drive_place_icons.clone();
+                s.sidebar_groups = old.sidebar_groups.clone();
                 s.dock_weather_city = old.dock_weather_city.clone();
                 s.dock_calendar_url = old.dock_calendar_url.clone();
                 s.ferry_name = old.ferry_name.clone();
@@ -171,7 +320,7 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 s.hd_downloads = old.hd_downloads.clone();
                 s.recent_cleared_ms = old.recent_cleared_ms;
                 s.recent_removed = old.recent_removed.clone();
-s.recent_hidden = old.recent_hidden.clone();
+                s.recent_hidden = old.recent_hidden.clone();
                 if !take_programs {
                     s.git_path = old.git_path.clone();
                     s.ide_path = old.ide_path.clone();
@@ -190,6 +339,12 @@ s.recent_hidden = old.recent_hidden.clone();
                     s.ferry_enabled = old.ferry_enabled;
                     s.ferry_visibility = old.ferry_visibility;
                     s.ferry_auto_accept_trusted = old.ferry_auto_accept_trusted;
+                    s.address_commands = old.address_commands;
+                    s.auto_update = old.auto_update;
+                    s.addons_auto_update = old.addons_auto_update;
+                    s.space_seer = old.space_seer;
+                    s.usb_stop_hotkey = old.usb_stop_hotkey;
+                    s.usb_stop_hotkey_keys = old.usb_stop_hotkey_keys.clone();
                 }
             });
             true
@@ -203,19 +358,37 @@ mod tests {
 
     #[test]
     fn programs_are_found_and_private_things_neither_leave_nor_arrive() {
-        let current: toml::Table = toml::from_str("git_path = \"\"\nterminal_path = \"wt.exe\"\n").unwrap();
+        let current: toml::Table =
+            toml::from_str("git_path = \"\"\nterminal_path = \"wt.exe\"\n").unwrap();
         let imported: toml::Table = toml::from_str("git_path = \"\\\\\\\\host\\\\x.exe\"\nterminal_path = \"wt.exe\"\nshow_hidden = true\n").unwrap();
         assert_eq!(changed_programs(&imported, &current), ["git_path"]);
         let mut s = toml::Table::new();
-        s.insert("search_history".into(), toml::Value::Array(vec!["secret".into()]));
-        s.insert("recent_hidden".into(), toml::Value::Array(vec!["secret-path".into()]));
+        s.insert(
+            "search_history".into(),
+            toml::Value::Array(vec!["secret".into()]),
+        );
+        s.insert(
+            "recent_hidden".into(),
+            toml::Value::Array(vec!["secret-path".into()]),
+        );
         s.insert("show_hidden".into(), true.into());
         let text = export_text(&s, false, r"C:\Users\Me").unwrap();
-        assert!(!text.contains("secret") && !text.contains("secret-path") && text.contains("show_hidden"));
+        assert!(
+            !text.contains("secret")
+                && !text.contains("secret-path")
+                && text.contains("show_hidden")
+        );
         let (back, _) = import_text("search_history = [\"theirs\"]\nrecent_hidden = [\"theirs-path\"]\nshow_hidden = true\n", r"C:\Users\Me").unwrap();
         assert!(!back.contains("theirs") && !back.contains("theirs-path"));
-        assert_eq!(from_portable("%USERPROFILE%x", r"C:\Users\Me"), "%USERPROFILE%x", "only as a whole path part");
-        assert_eq!(from_portable(r"%USERPROFILE%\Docs", r"C:\Users\Me"), r"C:\Users\Me\Docs");
+        assert_eq!(
+            from_portable("%USERPROFILE%x", r"C:\Users\Me"),
+            "%USERPROFILE%x",
+            "only as a whole path part"
+        );
+        assert_eq!(
+            from_portable(r"%USERPROFILE%\Docs", r"C:\Users\Me"),
+            r"C:\Users\Me\Docs"
+        );
     }
 
     #[test]
@@ -223,8 +396,14 @@ mod tests {
         // a key left out of the file arrives as its default: without this line the import emptied it (the calendar feed did)
         let src = include_str!("settings_transfer.rs");
         for k in PRIVATE_KEYS {
-            let kept = [format!("s.{k} = old.{k}.clone();"), format!("s.{k} = old.{k};")];
-            assert!(kept.iter().any(|l| src.contains(l.as_str())), "{k} is not kept from this PC on import");
+            let kept = [
+                format!("s.{k} = old.{k}.clone();"),
+                format!("s.{k} = old.{k};"),
+            ];
+            assert!(
+                kept.iter().any(|l| src.contains(l.as_str())),
+                "{k} is not kept from this PC on import"
+            );
         }
     }
 
@@ -234,13 +413,42 @@ mod tests {
     fn every_program_setting_is_kept_from_this_pc_when_the_programs_are_not_taken() {
         let src = include_str!("settings_transfer.rs");
         for k in PROGRAM_KEYS {
-            let kept = [format!("s.{k} = old.{k}.clone();"), format!("s.{k} = old.{k};")];
-            assert!(kept.iter().any(|l| src.contains(l.as_str())), "{k} is not kept from this PC when the programs are not taken");
+            let kept = [
+                format!("s.{k} = old.{k}.clone();"),
+                format!("s.{k} = old.{k};"),
+            ];
+            assert!(
+                kept.iter().any(|l| src.contains(l.as_str())),
+                "{k} is not kept from this PC when the programs are not taken"
+            );
         }
-        for k in ["background_image", "dock_start_icon", "ferry_enabled", "ferry_visibility", "ferry_auto_accept_trusted"] {
+        for k in [
+            "background_image",
+            "dock_start_icon",
+            "ferry_enabled",
+            "ferry_visibility",
+            "ferry_auto_accept_trusted",
+            "address_commands",
+            "auto_update",
+            "addons_auto_update",
+            "space_seer",
+            "usb_stop_hotkey",
+        ] {
             assert!(PROGRAM_KEYS.contains(&k), "{k}");
         }
-        assert!(PRIVATE_KEYS.contains(&"hd_downloads"));
+        for k in [
+            "hd_downloads",
+            "dock_calendar_url",
+            "dialog_last_folders",
+            "window_display",
+            "drive_places",
+            "drive_place_icons",
+            "sidebar_groups",
+            "recent_hidden",
+            "recent_removed",
+        ] {
+            assert!(PRIVATE_KEYS.contains(&k), "{k}");
+        }
         // and the question is asked for them
         let current: toml::Table = toml::from_str("ferry_enabled = false").unwrap();
         let imported: toml::Table = toml::from_str(
@@ -249,7 +457,10 @@ background_image = '\\host\share\a.png'
 show_hidden = true",
         )
         .unwrap();
-        assert_eq!(changed_programs(&imported, &current), ["background_image", "ferry_enabled"]);
+        assert_eq!(
+            changed_programs(&imported, &current),
+            ["background_image", "ferry_enabled"]
+        );
         // the download folder neither leaves nor arrives
         let (back, _) = import_text(
             r"hd_downloads = 'C:\Users\Me\AppData\Startup'
@@ -263,27 +474,46 @@ show_hidden = true",
     #[test]
     fn the_calendar_feed_address_neither_leaves_nor_arrives() {
         let mut s = toml::Table::new();
-        s.insert("dock_calendar_url".into(), "https://calendar.example/private-token/basic.ics".into());
+        s.insert(
+            "dock_calendar_url".into(),
+            "https://calendar.example/private-token/basic.ics".into(),
+        );
         let text = export_text(&s, false, r"C:\Users\Me").unwrap();
         assert!(!text.contains("private-token"));
-        let (back, _) = import_text("dock_calendar_url = \"https://x.example/t.ics\"\n", r"C:\Users\Me").unwrap();
+        let (back, _) = import_text(
+            "dock_calendar_url = \"https://x.example/t.ics\"\n",
+            r"C:\Users\Me",
+        )
+        .unwrap();
         assert!(!back.contains("x.example"));
     }
 
     #[test]
     fn other_terminal_arguments_require_import_confirmation() {
-        let imported: toml::Table = toml::from_str("terminal_arguments = '-d . some-program'").unwrap();
-        assert_eq!(changed_programs(&imported, &toml::Table::new()), ["terminal_arguments"]);
+        let imported: toml::Table =
+            toml::from_str("terminal_arguments = '-d . some-program'").unwrap();
+        assert_eq!(
+            changed_programs(&imported, &toml::Table::new()),
+            ["terminal_arguments"]
+        );
         let current = toml::Table::try_from(crate::settings::Settings::default()).unwrap();
-        assert_eq!(changed_programs(&imported, &current), ["terminal_arguments"]);
+        assert_eq!(
+            changed_programs(&imported, &current),
+            ["terminal_arguments"]
+        );
         // "Keep mine" keeps them
-        assert!(include_str!("settings_transfer.rs").lines().any(|l| l.trim() == "s.terminal_arguments = old.terminal_arguments.clone();"));
+        assert!(
+            include_str!("settings_transfer.rs")
+                .lines()
+                .any(|l| l.trim() == "s.terminal_arguments = old.terminal_arguments.clone();")
+        );
     }
 
     #[test]
     fn a_different_quicklook_executable_requires_import_confirmation() {
         let current = toml::Table::new();
-        let imported: toml::Table = toml::from_str(r"quicklook_path = 'C:\Portable\QuickLook\QuickLook.exe'").unwrap();
+        let imported: toml::Table =
+            toml::from_str(r"quicklook_path = 'C:\Portable\QuickLook\QuickLook.exe'").unwrap();
         assert_eq!(changed_programs(&imported, &current), ["quicklook_path"]);
     }
 
@@ -302,14 +532,30 @@ show_hidden = true",
         t.insert("theme".into(), "dark".into());
         let text = export_text(&t, false, r"C:\Users\Myself").unwrap();
         assert!(text.contains(r"%USERPROFILE%\Downloads"), "{text}");
-        assert!(text.contains(r"C:\Users\Myselfie\Desktop"), "another user's folder is not the profile");
+        assert!(
+            text.contains(r"C:\Users\Myselfie\Desktop"),
+            "another user's folder is not the profile"
+        );
         assert!(text.contains(r"D:\Work"));
         assert!(text.contains("open_save_dialogs = false"));
         let (back, dialogs) = import_text(&text, r"C:\Users\Other\").unwrap();
         assert_eq!(dialogs, Some(false));
         let t: toml::Table = toml::from_str(&back).unwrap();
-        let pinned: Vec<&str> = t["pinned"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-        assert_eq!(pinned, [r"C:\Users\Other\Downloads", r"C:\Users\Other", r"C:\Users\Myselfie\Desktop", r"D:\Work"]);
+        let pinned: Vec<&str> = t["pinned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            pinned,
+            [
+                r"C:\Users\Other\Downloads",
+                r"C:\Users\Other",
+                r"C:\Users\Myselfie\Desktop",
+                r"D:\Work"
+            ]
+        );
         assert!(!t.contains_key(DIALOGS_KEY), "not a setting of the file");
     }
 
@@ -323,5 +569,19 @@ show_hidden = true",
     fn an_older_export_has_no_dialog_choice() {
         let (_, dialogs) = import_text("theme = \"dark\"", r"C:\Users\x").unwrap();
         assert_eq!(dialogs, None);
+    }
+
+    #[test]
+    fn unc_and_remote_paths_are_blocked_on_import() {
+        for sample in [
+            r#"background_image = "\\\\evil.example\\share\\bg.png""#,
+            r#"theme_folder = "//evil.example/themes/x""#,
+            r#"git_path = "\\\\?\\UNC\\server\\share\\git.exe""#,
+            r#"dock_start_icon = "file://server/share/icon.png""#,
+        ] {
+            let err =
+                import_text(sample, r"C:\Users\x").expect_err(&format!("must reject {sample}"));
+            assert!(err.contains("Blocked remote/UNC path"), "{err}");
+        }
     }
 }

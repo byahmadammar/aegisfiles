@@ -87,7 +87,9 @@ pub fn parse(text: &str) -> Vec<Event> {
     let mut moved: Vec<(String, When)> = Vec::new();
     let mut cur: Option<Draft> = None;
     for line in unfold(text) {
-        let Some((name, params, value)) = split_property(&line) else { continue };
+        let Some((name, params, value)) = split_property(&line) else {
+            continue;
+        };
         match (name.as_str(), &mut cur) {
             ("BEGIN", None) if value.eq_ignore_ascii_case("VEVENT") => cur = Some(Draft::default()),
             ("END", Some(_)) if value.eq_ignore_ascii_case("VEVENT") => {
@@ -110,7 +112,11 @@ pub fn parse(text: &str) -> Vec<Event> {
                         start,
                         end_day: d.end_day,
                         // (an override is one occurrence, never a series of its own)
-                        rule: if d.recurrence_id.is_some() { None } else { d.rule },
+                        rule: if d.recurrence_id.is_some() {
+                            None
+                        } else {
+                            d.rule
+                        },
                         except: d.except,
                     });
                 }
@@ -187,7 +193,12 @@ impl Draft {
 
 /// The days in `from..=to` that the events fall on, in order of day and then time (whole-day events first). `offset_minutes`: the
 /// PC's offset from UTC, for the times written in UTC.
-pub fn occurrences(events: &[Event], from: NaiveDate, to: NaiveDate, offset_minutes: i32) -> Vec<Occurrence> {
+pub fn occurrences(
+    events: &[Event],
+    from: NaiveDate,
+    to: NaiveDate,
+    offset_minutes: i32,
+) -> Vec<Occurrence> {
     let mut out = Vec::new();
     for e in events {
         let (first_day, time) = e.start.local(offset_minutes);
@@ -200,7 +211,12 @@ pub fn occurrences(events: &[Event], from: NaiveDate, to: NaiveDate, offset_minu
             for k in 0..span {
                 let day = start + Duration::days(k);
                 if day >= from && day <= to {
-                    out.push(Occurrence { day, time, summary: e.summary.clone(), location: e.location.clone() });
+                    out.push(Occurrence {
+                        day,
+                        time,
+                        summary: e.summary.clone(),
+                        location: e.location.clone(),
+                    });
                 }
             }
         };
@@ -208,7 +224,8 @@ pub fn occurrences(events: &[Event], from: NaiveDate, to: NaiveDate, offset_minu
             None => push(first_day),
             Some(r) => {
                 // (a limit written in UTC is on the PC's own day, as the occurrences are: its UTC date can be the next one)
-                let except: Vec<NaiveDate> = e.except.iter().map(|w| w.local(offset_minutes).0).collect();
+                let except: Vec<NaiveDate> =
+                    e.except.iter().map(|w| w.local(offset_minutes).0).collect();
                 let until = r.until.map(|u| u.local(offset_minutes).0);
                 for start in starts(first_day, r, until, to) {
                     if !except.contains(&start) && start + Duration::days(span - 1) >= from {
@@ -238,12 +255,18 @@ fn starts(first: NaiveDate, r: &Rule, until: Option<NaiveDate>, to: NaiveDate) -
             days.dedup();
             for step in 0..MAX_STEPS {
                 // an interval too big to count with lands past any day that can be named, so the series is over
-                let Some(week) = Duration::try_weeks(i64::from(step) * i64::from(interval)).and_then(|w| week0.checked_add_signed(w)) else { break };
+                let Some(week) = Duration::try_weeks(i64::from(step) * i64::from(interval))
+                    .and_then(|w| week0.checked_add_signed(w))
+                else {
+                    break;
+                };
                 if week > last {
                     break;
                 }
                 for &d in &days {
-                    let Some(day) = week.checked_add_signed(Duration::days(i64::from(d))) else { return out };
+                    let Some(day) = week.checked_add_signed(Duration::days(i64::from(d))) else {
+                        return out;
+                    };
                     if day < first {
                         continue;
                     }
@@ -260,7 +283,9 @@ fn starts(first: NaiveDate, r: &Rule, until: Option<NaiveDate>, to: NaiveDate) -
                 let n = i64::from(step) * i64::from(interval);
                 let day = match r.freq {
                     Freq::Daily => Duration::try_days(n).and_then(|n| first.checked_add_signed(n)),
-                    Freq::Weekly => Duration::try_weeks(n).and_then(|n| first.checked_add_signed(n)),
+                    Freq::Weekly => {
+                        Duration::try_weeks(n).and_then(|n| first.checked_add_signed(n))
+                    }
                     Freq::Monthly => add_months(first, n),
                     Freq::Yearly => add_months(first, n * 12),
                 };
@@ -286,7 +311,11 @@ fn starts(first: NaiveDate, r: &Rule, until: Option<NaiveDate>, to: NaiveDate) -
 /// The same day of the month `n` months later; `None` when that month has no such day.
 fn add_months(d: NaiveDate, n: i64) -> Option<NaiveDate> {
     let total = i64::from(d.year()) * 12 + i64::from(d.month0()) + n;
-    NaiveDate::from_ymd_opt(i32::try_from(total.div_euclid(12)).ok()?, total.rem_euclid(12) as u32 + 1, d.day())
+    NaiveDate::from_ymd_opt(
+        i32::try_from(total.div_euclid(12)).ok()?,
+        total.rem_euclid(12) as u32 + 1,
+        d.day(),
+    )
 }
 
 /// Lines joined where the text folded them (a line that begins with a space or a tab goes on the one before).
@@ -314,7 +343,11 @@ fn split_property(line: &str) -> Option<(String, String, String)> {
     })?;
     let (head, value) = (&line[..colon.0], &line[colon.0 + 1..]);
     let (name, params) = head.split_once(';').unwrap_or((head, ""));
-    Some((name.trim().to_ascii_uppercase(), params.to_string(), value.trim().to_string()))
+    Some((
+        name.trim().to_ascii_uppercase(),
+        params.to_string(),
+        value.trim().to_string(),
+    ))
 }
 
 fn unescape(v: &str) -> String {
@@ -336,10 +369,13 @@ fn unescape(v: &str) -> String {
 
 fn when(params: &str, value: &str) -> Option<When> {
     let v = value.trim();
-    let date_only = params.to_ascii_uppercase().contains("VALUE=DATE") && !params.to_ascii_uppercase().contains("VALUE=DATE-TIME");
+    let date_only = params.to_ascii_uppercase().contains("VALUE=DATE")
+        && !params.to_ascii_uppercase().contains("VALUE=DATE-TIME");
     if date_only || v.len() == 8 {
         // (the first eight bytes, when they end on a character: a broken value need not)
-        return NaiveDate::parse_from_str(v.get(..8.min(v.len()))?, "%Y%m%d").ok().map(When::Day);
+        return NaiveDate::parse_from_str(v.get(..8.min(v.len()))?, "%Y%m%d")
+            .ok()
+            .map(When::Day);
     }
     let (body, utc) = match v.strip_suffix(['Z', 'z']) {
         Some(b) => (b, true),
@@ -401,7 +437,17 @@ fn rule(v: &str) -> Option<Rule> {
             _ => {}
         }
     }
-    Some(Rule { freq: freq?, interval, count, until, by_day: if freq == Some(Freq::Weekly) { by_day } else { Vec::new() } })
+    Some(Rule {
+        freq: freq?,
+        interval,
+        count,
+        until,
+        by_day: if freq == Some(Freq::Weekly) {
+            by_day
+        } else {
+            Vec::new()
+        },
+    })
 }
 
 #[cfg(test)]
@@ -430,19 +476,50 @@ END:VCALENDAR\r\n";
         let events = parse(CAL);
         assert_eq!(events.len(), 5, "the cancelled one is left out");
         let dec = occurrences(&events, d(2026, 12, 1), d(2026, 12, 31), 180);
-        let of = |name: &str| dec.iter().filter(|o| o.summary == name).map(|o| o.day).collect::<Vec<_>>();
+        let of = |name: &str| {
+            dec.iter()
+                .filter(|o| o.summary == name)
+                .map(|o| o.day)
+                .collect::<Vec<_>>()
+        };
         // UTC 09:00 is 12:00 at UTC+3, on the same day
         let dentist = dec.iter().find(|o| o.summary == "Dentist, Dr. Ay").unwrap();
-        assert_eq!((dentist.day, dentist.time), (d(2026, 12, 7), NaiveTime::from_hms_opt(12, 0, 0)));
+        assert_eq!(
+            (dentist.day, dentist.time),
+            (d(2026, 12, 7), NaiveTime::from_hms_opt(12, 0, 0))
+        );
         assert_eq!(dentist.location, "Erzincan");
         // a whole-day event over three days (DTEND is the day after), its folded name joined
-        assert_eq!(of("Holiday trip that has a long name folded"), [d(2026, 12, 10), d(2026, 12, 11), d(2026, 12, 12)]);
+        assert_eq!(
+            of("Holiday trip that has a long name folded"),
+            [d(2026, 12, 10), d(2026, 12, 11), d(2026, 12, 12)]
+        );
         // weekly on Tuesday and Thursday, the 8th left out, the 15th moved to the 16th
-        assert_eq!(of("Gym"), [d(2026, 12, 1), d(2026, 12, 3), d(2026, 12, 10), d(2026, 12, 17), d(2026, 12, 22), d(2026, 12, 24), d(2026, 12, 29), d(2026, 12, 31)]);
+        assert_eq!(
+            of("Gym"),
+            [
+                d(2026, 12, 1),
+                d(2026, 12, 3),
+                d(2026, 12, 10),
+                d(2026, 12, 17),
+                d(2026, 12, 22),
+                d(2026, 12, 24),
+                d(2026, 12, 29),
+                d(2026, 12, 31)
+            ]
+        );
         assert_eq!(of("Gym (moved)"), [d(2026, 12, 16)]);
         assert!(of("Birthday").is_empty(), "29 February: not in 2026");
         let feb = occurrences(&events, d(2028, 2, 1), d(2028, 2, 29), 180);
-        assert_eq!(days(&feb.iter().filter(|o| o.summary == "Birthday").cloned().collect::<Vec<_>>()), [d(2028, 2, 29)]);
+        assert_eq!(
+            days(
+                &feb.iter()
+                    .filter(|o| o.summary == "Birthday")
+                    .cloned()
+                    .collect::<Vec<_>>()
+            ),
+            [d(2028, 2, 29)]
+        );
     }
 
     #[test]
@@ -455,11 +532,26 @@ BEGIN:VEVENT\nSUMMARY:monthly on the 31st\nDTSTART;VALUE=DATE:20260131\nRRULE:FR
         let events = parse(text);
         let day = occurrences(&events, d(2026, 12, 5), d(2026, 12, 5), 0);
         let names: Vec<&str> = day.iter().map(|o| o.summary.as_str()).collect();
-        assert_eq!(names, ["all day", "every other day, 3 times", "early", "late"]);
+        assert_eq!(
+            names,
+            ["all day", "every other day, 3 times", "early", "late"]
+        );
         let dec = occurrences(&events, d(2026, 12, 1), d(2026, 12, 31), 0);
-        assert_eq!(dec.iter().filter(|o| o.summary.starts_with("every")).map(|o| o.day).collect::<Vec<_>>(), [d(2026, 12, 1), d(2026, 12, 3), d(2026, 12, 5)]);
+        assert_eq!(
+            dec.iter()
+                .filter(|o| o.summary.starts_with("every"))
+                .map(|o| o.day)
+                .collect::<Vec<_>>(),
+            [d(2026, 12, 1), d(2026, 12, 3), d(2026, 12, 5)]
+        );
         let year = occurrences(&events, d(2026, 1, 1), d(2026, 12, 31), 0);
-        assert_eq!(year.iter().filter(|o| o.summary.starts_with("monthly")).count(), 7, "only the months with a 31st");
+        assert_eq!(
+            year.iter()
+                .filter(|o| o.summary.starts_with("monthly"))
+                .count(),
+            7,
+            "only the months with a 31st"
+        );
     }
 
     #[test]
@@ -469,9 +561,17 @@ BEGIN:VEVENT\nSUMMARY:monthly on the 31st\nDTSTART;VALUE=DATE:20260131\nRRULE:FR
 RRULE:FREQ=DAILY;UNTIL=20261206T045959Z\nEXDATE:20261203T020000Z\nEND:VEVENT\n\
 BEGIN:VEVENT\nUID:w\nSUMMARY:Choir (moved)\nRECURRENCE-ID:20261204T020000Z\nDTSTART;TZID=America/New_York:20261210T210000\nEND:VEVENT\n";
         let dec = occurrences(&parse(text), d(2026, 12, 1), d(2026, 12, 31), -300);
-        let of = |name: &str| dec.iter().filter(|o| o.summary == name).map(|o| o.day).collect::<Vec<_>>();
+        let of = |name: &str| {
+            dec.iter()
+                .filter(|o| o.summary == name)
+                .map(|o| o.day)
+                .collect::<Vec<_>>()
+        };
         // the 2nd left out, the 3rd moved to the 10th, and the 5th the last (UNTIL is 23:59:59 that evening)
-        assert_eq!(of("Choir"), [d(2026, 12, 1), d(2026, 12, 4), d(2026, 12, 5)]);
+        assert_eq!(
+            of("Choir"),
+            [d(2026, 12, 1), d(2026, 12, 4), d(2026, 12, 5)]
+        );
         assert_eq!(of("Choir (moved)"), [d(2026, 12, 10)]);
     }
 
@@ -480,10 +580,16 @@ BEGIN:VEVENT\nUID:w\nSUMMARY:Choir (moved)\nRECURRENCE-ID:20261204T020000Z\nDTST
     #[test]
     #[ignore]
     fn a_real_feed_from_a_file() {
-        let Ok(path) = std::env::var("RF_ICS_FILE") else { return };
+        let Ok(path) = std::env::var("RF_ICS_FILE") else {
+            return;
+        };
         let text = std::fs::read_to_string(path).unwrap();
         let events = parse(&text);
-        println!("{} events (VEVENTs in the file: {})", events.len(), text.matches("BEGIN:VEVENT").count());
+        println!(
+            "{} events (VEVENTs in the file: {})",
+            events.len(),
+            text.matches("BEGIN:VEVENT").count()
+        );
         for o in occurrences(&events, d(2026, 12, 1), d(2027, 1, 31), 180) {
             println!("{} {:?} {}", o.day, o.time, o.summary);
         }
@@ -491,18 +597,29 @@ BEGIN:VEVENT\nUID:w\nSUMMARY:Choir (moved)\nRECURRENCE-ID:20261204T020000Z\nDTST
 
     #[test]
     fn broken_text_never_panics() {
-        for t in ["", "BEGIN:VEVENT", "BEGIN:VEVENT\nDTSTART:garbage\nEND:VEVENT", "BEGIN:VEVENT\nDTSTART;VALUE=DATE:2026\nRRULE:FREQ=DAILY;INTERVAL=0\nEND:VEVENT",
-            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nDTEND;VALUE=DATE:29991231\nRRULE:FREQ=WEEKLY;BYDAY=XX,2MO\nEND:VEVENT", "END:VEVENT\nSUMMARY:x",
+        for t in [
+            "",
+            "BEGIN:VEVENT",
+            "BEGIN:VEVENT\nDTSTART:garbage\nEND:VEVENT",
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:2026\nRRULE:FREQ=DAILY;INTERVAL=0\nEND:VEVENT",
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nDTEND;VALUE=DATE:29991231\nRRULE:FREQ=WEEKLY;BYDAY=XX,2MO\nEND:VEVENT",
+            "END:VEVENT\nSUMMARY:x",
             // a date value that is not ASCII, a rule interval and a duration too big to count with
             "BEGIN:VEVENT\nDTSTART;VALUE=DATE:€€€\nEND:VEVENT",
             "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nRRULE:FREQ=DAILY;INTERVAL=4294967295\nEND:VEVENT",
             "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nRRULE:FREQ=YEARLY;INTERVAL=4294967295\nEND:VEVENT",
-            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nDURATION:P999999999999999999W\nEND:VEVENT"] {
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nDURATION:P999999999999999999W\nEND:VEVENT",
+        ] {
             let e = parse(t);
             let _ = occurrences(&e, d(2026, 1, 1), d(2026, 12, 31), 0);
         }
         // a whole-day event that runs to the year 2999 is shown for a year at most
-        let e = parse("BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nDTEND;VALUE=DATE:29991231\nEND:VEVENT");
-        assert_eq!(occurrences(&e, d(2026, 1, 1), d(2030, 12, 31), 0).len(), MAX_SPAN_DAYS as usize);
+        let e = parse(
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260101\nDTEND;VALUE=DATE:29991231\nEND:VEVENT",
+        );
+        assert_eq!(
+            occurrences(&e, d(2026, 1, 1), d(2030, 12, 31), 0).len(),
+            MAX_SPAN_DAYS as usize
+        );
     }
 }

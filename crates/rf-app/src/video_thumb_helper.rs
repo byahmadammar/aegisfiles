@@ -41,21 +41,23 @@ pub fn run() -> i32 {
     // mode 15.3 s / 8.1 s (it starved for CPU beside other busy programs), so not that one.
     lower_priority();
     let (tx, rx) = std::sync::mpsc::channel();
-    let reader = std::thread::Builder::new().name("rf-thumb-helper-in".into()).spawn(move || {
-        let mut stdin = std::io::BufReader::new(std::io::stdin());
-        loop {
-            match crate::video_thumb::read_request(&mut stdin) {
-                Ok(Some(req)) => {
-                    if tx.send(req).is_err() {
-                        return;
+    let reader = std::thread::Builder::new()
+        .name("rf-thumb-helper-in".into())
+        .spawn(move || {
+            let mut stdin = std::io::BufReader::new(std::io::stdin());
+            loop {
+                match crate::video_thumb::read_request(&mut stdin) {
+                    Ok(Some(req)) => {
+                        if tx.send(req).is_err() {
+                            return;
+                        }
                     }
+                    // the parent is gone (or sent what is no request): end now, also when a decode is hanging
+                    Ok(None) => std::process::exit(0),
+                    Err(_) => std::process::exit(1),
                 }
-                // the parent is gone (or sent what is no request): end now, also when a decode is hanging
-                Ok(None) => std::process::exit(0),
-                Err(_) => std::process::exit(1),
             }
-        }
-    });
+        });
     if reader.is_err() {
         return 1;
     }
@@ -66,8 +68,16 @@ pub fn run() -> i32 {
             Ok(r) => r,
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => return 0,
         };
-        let pic = if allowed(&path) { std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&mut converters, &path, size.clamp(16, 1024)))).unwrap_or(None) } else { None };
-        if crate::video_thumb::write_reply(&mut out, pic.as_ref()).is_err() || out.flush().is_err() {
+        let pic = if allowed(&path) {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                make(&mut converters, &path, size.clamp(16, 1024))
+            }))
+            .unwrap_or(None)
+        } else {
+            None
+        };
+        if crate::video_thumb::write_reply(&mut out, pic.as_ref()).is_err() || out.flush().is_err()
+        {
             return 1;
         }
     }
@@ -85,10 +95,15 @@ fn allowed(path: &Path) -> bool {
 /// Opens the file, decodes its first picture and makes the thumbnail on the GPU.
 fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> Option<Bgra> {
     // (only the start of a Matroska file is indexed: its whole table of a long film took over 5 s, issue 2116)
-    let mut dec = rustdecoder::mkv::with_head_only(|| rustdecoder::VideoDecoder::open(path)).ok()?;
+    let mut dec =
+        rustdecoder::mkv::with_head_only(|| rustdecoder::VideoDecoder::open(path)).ok()?;
     let frame = dec.next_frame().ok()??;
     let info = dec.info().clone();
-    let params = Params { colour: Colorimetry::from_vui(&info.vui, info.width, info.height), rotation: info.rotation, flip: false };
+    let params = Params {
+        colour: Colorimetry::from_vui(&info.vui, info.width, info.height),
+        rotation: info.rotation,
+        flip: false,
+    };
     let gpu = dec.gpu();
     // (a device taken from rustdecoder's idle pool comes back as itself, so its converter is found again by the device's address)
     let key = windows::core::Interface::as_raw(&gpu.device) as usize;
@@ -106,20 +121,34 @@ fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> O
         converters.insert(key, conv);
     }
     let (w, h, mut data) = r.ok()?;
-    if w == 0 || h == 0 || w > crate::video_thumb::MAX_SIDE || h > crate::video_thumb::MAX_SIDE || data.len() != (w * h * 4) as usize || is_black(&data) {
+    if w == 0
+        || h == 0
+        || w > crate::video_thumb::MAX_SIDE
+        || h > crate::video_thumb::MAX_SIDE
+        || data.len() != (w * h * 4) as usize
+        || is_black(&data)
+        || is_empty_green(&data)
+    {
         return None;
     }
     // (the picture of a video is opaque)
     for p in data.chunks_exact_mut(4) {
         p[3] = 255;
     }
-    Some(Bgra { width: w, height: h, data })
+    Some(Bgra {
+        width: w,
+        height: h,
+        data,
+    })
 }
 
 /// This process's CPU priority below normal (see `run`). Nothing happens when Windows refuses. `RUSTYFILES_VIDEO_PRIORITY` =
 /// `normal` or `background` (Windows' background mode) instead, for measuring the choice.
 fn lower_priority() {
-    use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_MODE_BACKGROUND_BEGIN, SetPriorityClass};
+    use windows::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_MODE_BACKGROUND_BEGIN,
+        SetPriorityClass,
+    };
     let how = std::env::var("RUSTYFILES_VIDEO_PRIORITY").unwrap_or_default();
     unsafe {
         let _ = match how.trim() {
@@ -141,6 +170,23 @@ fn low_gpu_priority(device: &windows::Win32::Graphics::Direct3D11::ID3D11Device)
     if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
         let _ = unsafe { dxgi.SetGPUThreadPriority(-7) };
     }
+}
+
+/// Whether BGRA pixels are the green of an empty decoded picture (issue 4224): the decoder hands back a surface
+/// with nothing in it and the colour conversion turns that into one flat green with almost no blue or red in it.
+/// A real picture keeps some blue or red somewhere or varies across the frame. Every 7th pixel is looked at and
+/// nearly all of them have to be that green, so a green scene is still a thumbnail and only the empty picture is
+/// left to Windows like a black one.
+fn is_empty_green(bgra: &[u8]) -> bool {
+    let (mut green, mut n) = (0u64, 0u64);
+    for p in bgra.chunks_exact(4).step_by(7) {
+        let (b, g, r) = (p[0] as u32, p[1] as u32, p[2] as u32);
+        if (40..=190).contains(&g) && r < 32 && b < 32 && g > r + 40 && g > b + 40 {
+            green += 1;
+        }
+        n += 1;
+    }
+    n > 0 && green * 10 >= n * 9
 }
 
 /// Whether BGRA pixels are (nearly) black: the mean of the blue, green and red values below `BLACK`. Every 7th pixel is looked at.
@@ -165,6 +211,23 @@ mod tests {
         assert!(!is_black(&[30u8, 30, 30, 255].repeat(64)));
         assert!(!is_black(&[200u8, 200, 200, 255].repeat(64)));
         assert!(!is_black(&[]), "nothing to look at is not black");
+    }
+
+    /// An empty green picture is not a thumbnail; a green scene with blue and red in it is.
+    #[test]
+    fn an_empty_green_first_picture_is_told_from_a_green_scene() {
+        assert!(is_empty_green(&[0u8, 77, 0, 255].repeat(64)));
+        assert!(is_empty_green(&[2u8, 110, 3, 255].repeat(64)));
+        assert!(
+            !is_empty_green(&[40u8, 160, 60, 255].repeat(64)),
+            "grass keeps its blue and red"
+        );
+        assert!(!is_empty_green(&[200u8, 200, 200, 255].repeat(64)));
+        assert!(
+            !is_empty_green(&[0u8, 20, 0, 255].repeat(64)),
+            "a dark green picture is a picture"
+        );
+        assert!(!is_empty_green(&[]), "nothing to look at is not green");
     }
 
     /// The helper opens full paths of real video files only.

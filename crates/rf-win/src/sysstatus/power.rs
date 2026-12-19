@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows::Win32::System::Power::{
-    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING, PowerSettingRegisterNotification, PowerSettingUnregisterNotification, SYSTEM_POWER_STATUS,
+    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING,
+    PowerSettingRegisterNotification, PowerSettingUnregisterNotification, SYSTEM_POWER_STATUS,
 };
 use windows::Win32::UI::WindowsAndMessaging::REGISTER_NOTIFICATION_FLAGS;
 use windows::core::GUID;
@@ -36,7 +37,13 @@ pub struct BatterySnapshot {
 }
 
 /// The pure part: a `SYSTEM_POWER_STATUS` as its fields.
-pub fn from_status(ac_line: u8, battery_flag: u8, percent: u8, system_flag: u8, seconds_left: u32) -> BatterySnapshot {
+pub fn from_status(
+    ac_line: u8,
+    battery_flag: u8,
+    percent: u8,
+    system_flag: u8,
+    seconds_left: u32,
+) -> BatterySnapshot {
     // BatteryFlag: 128 no system battery, 255 unknown; bit 8 (value 8) charging
     let present = battery_flag != 255 && battery_flag & 128 == 0;
     if !present {
@@ -59,7 +66,13 @@ pub fn read() -> BatterySnapshot {
     if unsafe { GetSystemPowerStatus(&mut s) }.is_err() {
         return BatterySnapshot::default();
     }
-    let mut b = from_status(s.ACLineStatus, s.BatteryFlag, s.BatteryLifePercent, s.SystemStatusFlag, s.BatteryLifeTime);
+    let mut b = from_status(
+        s.ACLineStatus,
+        s.BatteryFlag,
+        s.BatteryLifePercent,
+        s.SystemStatusFlag,
+        s.BatteryLifeTime,
+    );
     b.saver |= b.present && ENERGY_SAVER.load(Ordering::Relaxed);
     b
 }
@@ -76,7 +89,8 @@ const ENERGY_SAVER_STATUS: GUID = GUID::from_u128(0x550e8400_e29b_41d4_a716_4466
 /// The pure part of the callback: whether a notification of `setting` with `data` says energy saver is on. `None`: it is about
 /// something else.
 fn energy_saver_from(setting: &GUID, data: &[u8]) -> Option<bool> {
-    (*setting == ENERGY_SAVER_STATUS && data.len() >= 4).then(|| u32::from_le_bytes([data[0], data[1], data[2], data[3]]) != 0)
+    (*setting == ENERGY_SAVER_STATUS && data.len() >= 4)
+        .then(|| u32::from_le_bytes([data[0], data[1], data[2], data[3]]) != 0)
 }
 
 static HUB: OnceLock<Hub<BatterySnapshot>> = OnceLock::new();
@@ -90,10 +104,17 @@ struct Reg {
     handles: Vec<isize>,
 }
 
-static REG: Mutex<Reg> = Mutex::new(Reg { count: 0, handles: Vec::new() });
+static REG: Mutex<Reg> = Mutex::new(Reg {
+    count: 0,
+    handles: Vec::new(),
+});
 
 /// Windows' callback. The system calls it on a thread of its own; it reads the battery again and tells every follower.
-unsafe extern "system" fn on_power(_context: *const c_void, _kind: u32, setting: *const c_void) -> u32 {
+unsafe extern "system" fn on_power(
+    _context: *const c_void,
+    _kind: u32,
+    setting: *const c_void,
+) -> u32 {
     // (a POWERBROADCAST_SETTING: the setting's GUID, the data's length, the data)
     if !setting.is_null() {
         let s = unsafe { &*(setting as *const POWERBROADCAST_SETTING) };
@@ -131,7 +152,12 @@ pub fn subscribe(callback: impl Fn(BatterySnapshot) + Send + Sync + 'static) -> 
     // The parameters are what the "recipient" handle points at; Windows may read them again later, so they live for the process (one
     // small block, made once; they only name the callback and carry no context).
     static PARAMS: OnceLock<usize> = OnceLock::new();
-    let params = *PARAMS.get_or_init(|| Box::into_raw(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(on_power), Context: std::ptr::null_mut() })) as usize);
+    let params = *PARAMS.get_or_init(|| {
+        Box::into_raw(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+            Callback: Some(on_power),
+            Context: std::ptr::null_mut(),
+        })) as usize
+    });
     {
         let mut reg = REG.lock();
         reg.count += 1;
@@ -141,7 +167,14 @@ pub fn subscribe(callback: impl Fn(BatterySnapshot) + Send + Sync + 'static) -> 
             let recipient = HANDLE(params as *mut c_void);
             for g in &SETTINGS {
                 let mut handle: *mut c_void = std::ptr::null_mut();
-                let err = unsafe { PowerSettingRegisterNotification(g, REGISTER_NOTIFICATION_FLAGS(DEVICE_NOTIFY_CALLBACK), recipient, &mut handle) };
+                let err = unsafe {
+                    PowerSettingRegisterNotification(
+                        g,
+                        REGISTER_NOTIFICATION_FLAGS(DEVICE_NOTIFY_CALLBACK),
+                        recipient,
+                        &mut handle,
+                    )
+                };
                 if err == ERROR_SUCCESS {
                     reg.handles.push(handle as isize);
                 } else {
@@ -174,7 +207,10 @@ mod tests {
     #[test]
     fn a_desktop_has_no_battery() {
         // AC on, "no system battery" (128), percent unknown (255), no saver, no time
-        assert_eq!(from_status(1, 128, 255, 0, u32::MAX), BatterySnapshot::default());
+        assert_eq!(
+            from_status(1, 128, 255, 0, u32::MAX),
+            BatterySnapshot::default()
+        );
         assert!(!from_status(1, 128, 255, 0, u32::MAX).present);
     }
 
@@ -182,7 +218,17 @@ mod tests {
     fn a_laptop_on_battery_and_on_the_charger() {
         // on battery, 63 %, high (1), 2 h 5 min left
         let a = from_status(0, 1, 63, 0, 7500);
-        assert_eq!(a, BatterySnapshot { present: true, percent: Some(63), charging: false, on_ac: false, saver: false, minutes_left: Some(125) });
+        assert_eq!(
+            a,
+            BatterySnapshot {
+                present: true,
+                percent: Some(63),
+                charging: false,
+                on_ac: false,
+                saver: false,
+                minutes_left: Some(125)
+            }
+        );
         // plugged in and charging (flag 8 | 1), no time known
         let b = from_status(1, 9, 80, 0, u32::MAX);
         assert!(b.present && b.charging && b.on_ac);
@@ -194,11 +240,30 @@ mod tests {
 
     #[test]
     fn windows_11s_energy_saver_is_read_from_its_own_notification() {
-        assert_eq!(energy_saver_from(&ENERGY_SAVER_STATUS, &1u32.to_le_bytes()), Some(true), "standard");
-        assert_eq!(energy_saver_from(&ENERGY_SAVER_STATUS, &2u32.to_le_bytes()), Some(true), "high savings");
-        assert_eq!(energy_saver_from(&ENERGY_SAVER_STATUS, &0u32.to_le_bytes()), Some(false));
-        assert_eq!(energy_saver_from(&ENERGY_SAVER_STATUS, &[1]), None, "too short to read");
-        assert_eq!(energy_saver_from(&SETTINGS[0], &1u32.to_le_bytes()), None, "the percentage, not energy saver");
+        assert_eq!(
+            energy_saver_from(&ENERGY_SAVER_STATUS, &1u32.to_le_bytes()),
+            Some(true),
+            "standard"
+        );
+        assert_eq!(
+            energy_saver_from(&ENERGY_SAVER_STATUS, &2u32.to_le_bytes()),
+            Some(true),
+            "high savings"
+        );
+        assert_eq!(
+            energy_saver_from(&ENERGY_SAVER_STATUS, &0u32.to_le_bytes()),
+            Some(false)
+        );
+        assert_eq!(
+            energy_saver_from(&ENERGY_SAVER_STATUS, &[1]),
+            None,
+            "too short to read"
+        );
+        assert_eq!(
+            energy_saver_from(&SETTINGS[0], &1u32.to_le_bytes()),
+            None,
+            "the percentage, not energy saver"
+        );
     }
 
     #[test]
@@ -224,12 +289,20 @@ mod tests {
 
         drop(s2);
         hub.publish(from_status(0, 1, 79, 0, 7200));
-        assert_eq!(first_hits.load(Ordering::SeqCst), 2, "the remaining follower still hears changes");
+        assert_eq!(
+            first_hits.load(Ordering::SeqCst),
+            2,
+            "the remaining follower still hears changes"
+        );
         assert_eq!(second_hits.load(Ordering::SeqCst), 1);
         drop(s1);
 
         hub.clear();
-        assert_eq!(hub.latest(), None, "clearing drops stale cached snapshots once nobody listens");
+        assert_eq!(
+            hub.latest(),
+            None,
+            "clearing drops stale cached snapshots once nobody listens"
+        );
     }
 
     #[test]
@@ -237,15 +310,30 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         static CALLS: AtomicUsize = AtomicUsize::new(0);
-        unsafe extern "system" fn cb(_ctx: *const c_void, _kind: u32, _setting: *const c_void) -> u32 {
+        unsafe extern "system" fn cb(
+            _ctx: *const c_void,
+            _kind: u32,
+            _setting: *const c_void,
+        ) -> u32 {
             CALLS.fetch_add(1, Ordering::SeqCst);
             0
         }
 
-        let params = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(cb), Context: std::ptr::null_mut() };
-        let recipient = HANDLE((&params as *const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS) as *mut c_void);
+        let params = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+            Callback: Some(cb),
+            Context: std::ptr::null_mut(),
+        };
+        let recipient =
+            HANDLE((&params as *const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS) as *mut c_void);
         let mut handle: *mut c_void = std::ptr::null_mut();
-        let err = unsafe { PowerSettingRegisterNotification(&SETTINGS[1], REGISTER_NOTIFICATION_FLAGS(DEVICE_NOTIFY_CALLBACK), recipient, &mut handle) };
+        let err = unsafe {
+            PowerSettingRegisterNotification(
+                &SETTINGS[1],
+                REGISTER_NOTIFICATION_FLAGS(DEVICE_NOTIFY_CALLBACK),
+                recipient,
+                &mut handle,
+            )
+        };
         assert_eq!(err, ERROR_SUCCESS);
         assert!(!handle.is_null());
         let unreg = unsafe { PowerSettingUnregisterNotification(HPOWERNOTIFY(handle as isize)) };

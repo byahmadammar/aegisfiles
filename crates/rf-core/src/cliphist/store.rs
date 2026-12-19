@@ -16,7 +16,12 @@ impl Default for Limits {
     fn default() -> Self {
         // (a picture may take half of the room at most: one screenshot must not push everything else out. Windows' own history
         // keeps no item over 4 MB either.)
-        Limits { max_entries: 50, max_total_bytes: 8 << 20, max_text_bytes: 1 << 20, max_image_bytes: 4 << 20 }
+        Limits {
+            max_entries: 50,
+            max_total_bytes: 8 << 20,
+            max_text_bytes: 1 << 20,
+            max_image_bytes: 4 << 20,
+        }
     }
 }
 
@@ -89,7 +94,12 @@ pub struct Store {
 
 impl Store {
     pub fn new(limits: Limits) -> Store {
-        Store { list: VecDeque::new(), next_id: 1, limits, total: 0 }
+        Store {
+            list: VecDeque::new(),
+            next_id: 1,
+            limits,
+            total: 0,
+        }
     }
 
     fn item_cap(&self, kept: &Kept) -> usize {
@@ -121,14 +131,21 @@ impl Store {
         }
         let size = kept.size();
         // Can it fit at all once every unpinned entry is gone? If not, nothing is evicted for it.
-        let (pinned, pinned_bytes) = self.list.iter().filter(|e| e.pinned).fold((0usize, 0usize), |(n, b), e| (n + 1, b + e.kept.size()));
-        if pinned + 1 > self.limits.max_entries || pinned_bytes + size > self.limits.max_total_bytes {
+        let (pinned, pinned_bytes) = self
+            .list
+            .iter()
+            .filter(|e| e.pinned)
+            .fold((0usize, 0usize), |(n, b), e| (n + 1, b + e.kept.size()));
+        if pinned + 1 > self.limits.max_entries || pinned_bytes + size > self.limits.max_total_bytes
+        {
             let mut kept = kept;
             kept.wipe();
             return None;
         }
         // Evict oldest unpinned first until the new one fits.
-        while self.list.len() + 1 > self.limits.max_entries || self.total + size > self.limits.max_total_bytes {
+        while self.list.len() + 1 > self.limits.max_entries
+            || self.total + size > self.limits.max_total_bytes
+        {
             match self.list.iter().rposition(|e| !e.pinned) {
                 Some(i) => {
                     let mut gone = self.list.remove(i).unwrap();
@@ -141,7 +158,12 @@ impl Store {
         let id = self.next_id;
         self.next_id += 1;
         self.total += size;
-        self.list.push_front(Entry { id, kept, pinned: false, at_ms: now_ms });
+        self.list.push_front(Entry {
+            id,
+            kept,
+            pinned: false,
+            at_ms: now_ms,
+        });
         Some(id)
     }
 
@@ -183,7 +205,10 @@ impl Store {
 
     /// Pinned first, then the rest; each group newest first.
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
-        self.list.iter().filter(|e| e.pinned).chain(self.list.iter().filter(|e| !e.pinned))
+        self.list
+            .iter()
+            .filter(|e| e.pinned)
+            .chain(self.list.iter().filter(|e| !e.pinned))
     }
 
     pub fn get(&self, id: u64) -> Option<&Entry> {
@@ -211,10 +236,20 @@ mod tests {
         Kept::Text(s.to_string())
     }
     fn texts(s: &Store) -> Vec<String> {
-        s.entries().map(|e| match &e.kept { Kept::Text(x) => x.clone(), _ => "?".into() }).collect()
+        s.entries()
+            .map(|e| match &e.kept {
+                Kept::Text(x) => x.clone(),
+                _ => "?".into(),
+            })
+            .collect()
     }
     fn small(max_entries: usize, max_total: usize) -> Store {
-        Store::new(Limits { max_entries, max_total_bytes: max_total, max_text_bytes: 100, max_image_bytes: 100 })
+        Store::new(Limits {
+            max_entries,
+            max_total_bytes: max_total,
+            max_text_bytes: 100,
+            max_image_bytes: 100,
+        })
     }
 
     #[test]
@@ -306,14 +341,26 @@ mod tests {
     #[test]
     fn a_picture_takes_half_the_room_at_most() {
         let l = Limits::default();
-        assert!(l.max_image_bytes * 2 <= l.max_total_bytes, "one screenshot must not push every other entry out");
+        assert!(
+            l.max_image_bytes * 2 <= l.max_total_bytes,
+            "one screenshot must not push every other entry out"
+        );
     }
 
     #[test]
     fn item_over_cap_is_refused() {
         let mut s = small(5, 1000);
         assert_eq!(s.add(t(&"x".repeat(101)), 1), None);
-        assert_eq!(s.add(Kept::Image { png_or_dib: vec![1; 101], is_png: true }, 1), None);
+        assert_eq!(
+            s.add(
+                Kept::Image {
+                    png_or_dib: vec![1; 101],
+                    is_png: true
+                },
+                1
+            ),
+            None
+        );
         assert!(s.is_empty());
     }
 
@@ -322,7 +369,16 @@ mod tests {
         let mut s = Store::new(Limits::default());
         assert_eq!(s.add(t(""), 1), None);
         assert_eq!(s.add(t("  \r\n\t"), 1), None);
-        assert_eq!(s.add(Kept::Files { paths: vec![], move_: false }, 1), None);
+        assert_eq!(
+            s.add(
+                Kept::Files {
+                    paths: vec![],
+                    move_: false
+                },
+                1
+            ),
+            None
+        );
     }
 
     #[test]
@@ -342,18 +398,30 @@ mod tests {
     #[test]
     fn files_dedup_by_path_list() {
         let mut s = Store::new(Limits::default());
-        let f = |m| Kept::Files { paths: vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\b.txt")], move_: m };
+        let f = |m| Kept::Files {
+            paths: vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\b.txt")],
+            move_: m,
+        };
         let id = s.add(f(false), 1).unwrap();
         assert_eq!(s.add(f(true), 2), Some(id));
         assert_eq!(s.len(), 1);
         // one entry, but it pastes the way the files were last taken: cut last, so a move;
         // copied again after that, so a copy (keeping the first flag would move files the
         // user had just copied)
-        assert!(matches!(s.get(id).map(|e| &e.kept), Some(Kept::Files { move_: true, .. })));
+        assert!(matches!(
+            s.get(id).map(|e| &e.kept),
+            Some(Kept::Files { move_: true, .. })
+        ));
         assert_eq!(s.add(f(false), 3), Some(id));
-        assert!(matches!(s.get(id).map(|e| &e.kept), Some(Kept::Files { move_: false, .. })));
+        assert!(matches!(
+            s.get(id).map(|e| &e.kept),
+            Some(Kept::Files { move_: false, .. })
+        ));
         assert_eq!(s.len(), 1);
-        let other = Kept::Files { paths: vec![PathBuf::from("C:\\a.txt")], move_: false };
+        let other = Kept::Files {
+            paths: vec![PathBuf::from("C:\\a.txt")],
+            move_: false,
+        };
         assert_ne!(s.add(other, 4), Some(id));
         assert_eq!(s.len(), 2);
     }
@@ -362,7 +430,13 @@ mod tests {
     fn bytes_counts_images_and_text() {
         let mut s = Store::new(Limits::default());
         s.add(t("abc"), 1);
-        s.add(Kept::Image { png_or_dib: vec![7; 40], is_png: false }, 2);
+        s.add(
+            Kept::Image {
+                png_or_dib: vec![7; 40],
+                is_png: false,
+            },
+            2,
+        );
         assert_eq!(s.bytes(), 43);
         assert_eq!(s.get(1).map(|e| e.kept.size()), Some(3));
     }

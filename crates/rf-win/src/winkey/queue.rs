@@ -118,7 +118,9 @@ const CODE_TASK_MANAGER: u32 = 26;
 
 fn effect_code(e: Effect) -> u32 {
     match e {
-        Effect::Open { scope, backwards } => u32::from(scope == Scope::ThisApp) | (u32::from(backwards) << 1),
+        Effect::Open { scope, backwards } => {
+            u32::from(scope == Scope::ThisApp) | (u32::from(backwards) << 1)
+        }
         Effect::Step { backwards } => 4 + u32::from(backwards),
         Effect::Move(Dir::Left) => 6,
         Effect::Move(Dir::Right) => 7,
@@ -132,7 +134,14 @@ fn effect_code(e: Effect) -> u32 {
 
 fn effect_of(code: u32) -> Option<Effect> {
     Some(match code {
-        0..=3 => Effect::Open { scope: if code & 1 == 0 { Scope::AllWindows } else { Scope::ThisApp }, backwards: code & 2 != 0 },
+        0..=3 => Effect::Open {
+            scope: if code & 1 == 0 {
+                Scope::AllWindows
+            } else {
+                Scope::ThisApp
+            },
+            backwards: code & 2 != 0,
+        },
         4 => Effect::Step { backwards: false },
         5 => Effect::Step { backwards: true },
         6 => Effect::Move(Dir::Left),
@@ -168,7 +177,9 @@ impl Posted {
             Posted::WinCombo(Combo::Notifications) => CODE_COMBO_NOTIFICATIONS,
             Posted::ClipKey(k) => CODE_CLIP + k.index() as u32,
             Posted::TaskManager => CODE_TASK_MANAGER,
-            Posted::Chord { effect, seq } => (u32::from(seq) << 16) | (CODE_CHORD + effect_code(effect)),
+            Posted::Chord { effect, seq } => {
+                (u32::from(seq) << 16) | (CODE_CHORD + effect_code(effect))
+            }
         }
     }
 
@@ -191,9 +202,14 @@ impl Posted {
             CODE_COMBO_CONTROL_CENTRE => Some(Posted::WinCombo(Combo::ControlCentre)),
             CODE_COMBO_NOTIFICATIONS => Some(Posted::WinCombo(Combo::Notifications)),
             CODE_TASK_MANAGER => Some(Posted::TaskManager),
-            c @ CODE_COMBO_APP..=14 => Some(Posted::WinCombo(Combo::App((c - CODE_COMBO_APP) as u8))),
+            c @ CODE_COMBO_APP..=14 => {
+                Some(Posted::WinCombo(Combo::App((c - CODE_COMBO_APP) as u8)))
+            }
             c @ CODE_CLIP..=0x48 => Some(Posted::ClipKey(ClipKey::ALL[(c - CODE_CLIP) as usize])),
-            c if c >= CODE_CHORD => effect_of(c - CODE_CHORD).map(|effect| Posted::Chord { effect, seq: (v >> 16) as u16 }),
+            c if c >= CODE_CHORD => effect_of(c - CODE_CHORD).map(|effect| Posted::Chord {
+                effect,
+                seq: (v >> 16) as u16,
+            }),
             _ => None,
         }
     }
@@ -214,7 +230,12 @@ pub struct Queue {
 
 impl Queue {
     pub fn new() -> Queue {
-        Queue { slots: std::array::from_fn(|_| AtomicU32::new(0)), head: AtomicUsize::new(0), tail: AtomicUsize::new(0), lost: AtomicBool::new(false) }
+        Queue {
+            slots: std::array::from_fn(|_| AtomicU32::new(0)),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            lost: AtomicBool::new(false),
+        }
     }
 
     /// The writer's side. Never blocks and never allocates: a full ring drops the post and raises the `lost` flag.
@@ -261,7 +282,10 @@ mod tests {
             let p = Posted::WinCombo(Combo::App(n));
             assert_eq!(Posted::decode(p.encode()), Some(p));
         }
-        assert!(Posted::WinCombo(Combo::App(8)).encode() < CODE_CHORD, "the digits stay below the chords' codes");
+        assert!(
+            Posted::WinCombo(Combo::App(8)).encode() < CODE_CHORD,
+            "the digits stay below the chords' codes"
+        );
     }
 
     #[test]
@@ -276,7 +300,10 @@ mod tests {
 
     #[test]
     fn the_task_manager_post_survives_the_trip_and_stays_clear_of_the_chord_codes() {
-        assert_eq!(Posted::decode(Posted::TaskManager.encode()), Some(Posted::TaskManager));
+        assert_eq!(
+            Posted::decode(Posted::TaskManager.encode()),
+            Some(Posted::TaskManager)
+        );
         assert!(Posted::TaskManager.encode() < CODE_CHORD);
     }
 
@@ -298,17 +325,47 @@ mod tests {
 
     #[test]
     fn every_post_survives_the_trip_through_one_u32() {
-        assert_eq!(Posted::decode(Posted::StartTap.encode()), Some(Posted::StartTap));
+        assert_eq!(
+            Posted::decode(Posted::StartTap.encode()),
+            Some(Posted::StartTap)
+        );
         assert_eq!(Posted::decode(Posted::Lost.encode()), Some(Posted::Lost));
-        assert_eq!(Posted::decode(Posted::WinCombo(Combo::Explorer).encode()), Some(Posted::WinCombo(Combo::Explorer)));
-        assert_eq!(Posted::decode(Posted::WinCombo(Combo::Desktop).encode()), Some(Posted::WinCombo(Combo::Desktop)));
-        assert_eq!(Posted::decode(Posted::WinCombo(Combo::Run).encode()), Some(Posted::WinCombo(Combo::Run)));
-        assert!(Posted::WinCombo(Combo::Run).encode() < CODE_CHORD, "Run stays below the chords' codes");
-        assert_eq!(Posted::decode(Posted::WinCombo(Combo::Snip).encode()), Some(Posted::WinCombo(Combo::Snip)));
-        assert_eq!(Posted::decode(Posted::WinCombo(Combo::NextLayout).encode()), Some(Posted::WinCombo(Combo::NextLayout)));
-        assert!(Posted::WinCombo(Combo::NextLayout).encode() < CODE_CHORD, "the layout key stays below the chords' codes");
-        assert_eq!(Posted::decode(Posted::WinCombo(Combo::Settings).encode()), Some(Posted::WinCombo(Combo::Settings)));
-        assert!(Posted::WinCombo(Combo::Settings).encode() < CODE_CHORD, "Win+I stays below the chords' codes");
+        assert_eq!(
+            Posted::decode(Posted::WinCombo(Combo::Explorer).encode()),
+            Some(Posted::WinCombo(Combo::Explorer))
+        );
+        assert_eq!(
+            Posted::decode(Posted::WinCombo(Combo::Desktop).encode()),
+            Some(Posted::WinCombo(Combo::Desktop))
+        );
+        assert_eq!(
+            Posted::decode(Posted::WinCombo(Combo::Run).encode()),
+            Some(Posted::WinCombo(Combo::Run))
+        );
+        assert!(
+            Posted::WinCombo(Combo::Run).encode() < CODE_CHORD,
+            "Run stays below the chords' codes"
+        );
+        assert_eq!(
+            Posted::decode(Posted::WinCombo(Combo::Snip).encode()),
+            Some(Posted::WinCombo(Combo::Snip))
+        );
+        assert_eq!(
+            Posted::decode(Posted::WinCombo(Combo::NextLayout).encode()),
+            Some(Posted::WinCombo(Combo::NextLayout))
+        );
+        assert!(
+            Posted::WinCombo(Combo::NextLayout).encode() < CODE_CHORD,
+            "the layout key stays below the chords' codes"
+        );
+        assert_eq!(
+            Posted::decode(Posted::WinCombo(Combo::Settings).encode()),
+            Some(Posted::WinCombo(Combo::Settings))
+        );
+        assert!(
+            Posted::WinCombo(Combo::Settings).encode() < CODE_CHORD,
+            "Win+I stays below the chords' codes"
+        );
         for view in [View::Emoji, View::Clipboard] {
             let p = Posted::WinCombo(Combo::InputPanel(view));
             assert_eq!(Posted::decode(p.encode()), Some(p));
@@ -329,10 +386,19 @@ mod tests {
         assert_eq!(q.pop(), None);
         for round in 0..5u16 {
             for i in 0..40u16 {
-                q.push(Posted::Chord { effect: Effect::Step { backwards: false }, seq: round * 100 + i });
+                q.push(Posted::Chord {
+                    effect: Effect::Step { backwards: false },
+                    seq: round * 100 + i,
+                });
             }
             for i in 0..40u16 {
-                assert_eq!(q.pop(), Some(Posted::Chord { effect: Effect::Step { backwards: false }, seq: round * 100 + i }));
+                assert_eq!(
+                    q.pop(),
+                    Some(Posted::Chord {
+                        effect: Effect::Step { backwards: false },
+                        seq: round * 100 + i
+                    })
+                );
             }
             assert_eq!(q.pop(), None);
         }
@@ -369,7 +435,10 @@ mod tests {
             let mut sent = 0u16;
             while sent < total {
                 // (the writer never waits for the reader; it retries only because this test wants every post delivered)
-                w.push(Posted::Chord { effect: Effect::Choose, seq: sent });
+                w.push(Posted::Chord {
+                    effect: Effect::Choose,
+                    seq: sent,
+                });
                 if w.take_lost() {
                     std::thread::yield_now();
                     continue;

@@ -10,7 +10,11 @@ pub(crate) const FIND_PEAK: f32 = 0.30;
 
 /// How long the mark of a picked setting lasts: all the pulses, or the one steady mark when animations are off.
 pub(crate) fn find_mark_for(animated: bool) -> std::time::Duration {
-    std::time::Duration::from_millis(if animated { FIND_PULSE_MS * FIND_PULSES as u64 + 50 } else { FIND_STEADY_MS })
+    std::time::Duration::from_millis(if animated {
+        FIND_PULSE_MS * FIND_PULSES as u64 + 50
+    } else {
+        FIND_STEADY_MS
+    })
 }
 
 /// The accent wash's strength at `t` (0..1) of the whole run: `FIND_PULSES` waves of `sin^2` (smooth at both ends, so the row fades
@@ -22,7 +26,6 @@ pub(crate) fn pulse_opacity(t: f32) -> f32 {
     let phase = (t * FIND_PULSES as f32).fract();
     FIND_PEAK * (std::f32::consts::PI * phase).sin().powi(2)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -42,7 +45,10 @@ mod tests {
             assert!(pulse_opacity(bottom - 1e-4) < 0.001, "between pulses {k}");
         }
         let samples: Vec<f32> = (0..300).map(|i| pulse_opacity(i as f32 / 300.0)).collect();
-        let peaks = samples.windows(3).filter(|w| w[1] > w[0] && w[1] >= w[2] && w[1] > FIND_PEAK * 0.9).count();
+        let peaks = samples
+            .windows(3)
+            .filter(|w| w[1] > w[0] && w[1] >= w[2] && w[1] > FIND_PEAK * 0.9)
+            .count();
         assert_eq!(peaks, FIND_PULSES as usize);
         assert!(samples.iter().all(|o| (0.0..=FIND_PEAK + 1e-6).contains(o)));
     }
@@ -60,7 +66,10 @@ mod tests {
     #[test]
     fn the_mark_lasts_for_the_pulses_or_one_steady_moment() {
         let animated = find_mark_for(true);
-        assert!(animated >= std::time::Duration::from_millis(FIND_PULSE_MS * FIND_PULSES as u64), "the timer must not cut the last pulse");
+        assert!(
+            animated >= std::time::Duration::from_millis(FIND_PULSE_MS * FIND_PULSES as u64),
+            "the timer must not cut the last pulse"
+        );
         assert!(animated <= std::time::Duration::from_millis(2100));
         assert_eq!(find_mark_for(false), std::time::Duration::from_millis(1500));
     }

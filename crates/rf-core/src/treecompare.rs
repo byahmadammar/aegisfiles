@@ -55,7 +55,12 @@ pub trait TreeSource {
     /// Whether the file at `left` (under the left root) and the one at `right` have the same bytes; `None` when the reading was
     /// cancelled. Asked only with [`Options::contents`], for files of the same name, size and time; `pair` holds those facts (a
     /// source may answer from a check made earlier on the same facts instead of reading).
-    fn same_content(&mut self, _left: &str, _right: &str, _pair: &ContentPair) -> std::io::Result<Option<bool>> {
+    fn same_content(
+        &mut self,
+        _left: &str,
+        _right: &str,
+        _pair: &ContentPair,
+    ) -> std::io::Result<Option<bool>> {
         Ok(Some(true))
     }
 }
@@ -77,7 +82,10 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { contents: false, max_depth: MAX_DEPTH }
+        Options {
+            contents: false,
+            max_depth: MAX_DEPTH,
+        }
     }
 }
 
@@ -135,7 +143,11 @@ impl Outcome {
     fn unreadable(&mut self, side: Option<Side>, path: &str, error: std::io::Error) {
         self.unreadable_count += 1;
         if self.unreadable.len() < MAX_REPORTED {
-            self.unreadable.push(Unreadable { side, path: path.to_string(), error: error.to_string() });
+            self.unreadable.push(Unreadable {
+                side,
+                path: path.to_string(),
+                error: error.to_string(),
+            });
         }
     }
 }
@@ -157,7 +169,11 @@ struct Frame {
 }
 
 fn join(parent: &str, name: &str) -> String {
-    if parent.is_empty() { name.to_string() } else { format!("{parent}\\{name}") }
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}\\{name}")
+    }
 }
 
 /// The key (as [`Found::key`] has it) of the item `name` in the folder whose key is `parent`.
@@ -170,7 +186,9 @@ pub fn key_under(root: &std::path::Path, dir: &std::path::Path) -> Option<String
     let rest = dir.strip_prefix(root).ok()?;
     let mut key = String::new();
     for c in rest.components() {
-        let std::path::Component::Normal(name) = c else { return None };
+        let std::path::Component::Normal(name) = c else {
+            return None;
+        };
         key = child_key(&key, &name.to_string_lossy());
     }
     Some(key)
@@ -179,11 +197,25 @@ pub fn key_under(root: &std::path::Path, dir: &std::path::Path) -> Option<String
 /// Walks the two trees of `source` from their roots, giving every item that differs to `found` (a folder with something different
 /// inside as [`Mark::DiffersInside`] on both sides, after its contents). `cancelled` is asked before every listing and every file
 /// read.
-pub fn walk(source: &mut dyn TreeSource, opts: &Options, cancelled: &dyn Fn() -> bool, found: &mut dyn FnMut(&Found)) -> Outcome {
+pub fn walk(
+    source: &mut dyn TreeSource,
+    opts: &Options,
+    cancelled: &dyn Fn() -> bool,
+    found: &mut dyn FnMut(&Found),
+) -> Outcome {
     let mut out = Outcome::default();
     let mut stack: Vec<Frame> = Vec::new();
     let mut pending_now = 0usize;
-    if let Some(root) = level(source, opts, cancelled, String::new(), String::new(), String::new(), &mut out, found) {
+    if let Some(root) = level(
+        source,
+        opts,
+        cancelled,
+        String::new(),
+        String::new(),
+        String::new(),
+        &mut out,
+        found,
+    ) {
         pending_now += root.pending.len();
         out.peak_pending = pending_now;
         stack.push(root);
@@ -192,14 +224,22 @@ pub fn walk(source: &mut dyn TreeSource, opts: &Options, cancelled: &dyn Fn() ->
         let depth = stack.len();
         let Some(top) = stack.last_mut() else { break };
         // (after a cancel the folders on the way down are still closed below: what they were found to hold is still true)
-        let next = if out.cancelled { None } else { top.pending.pop() };
+        let next = if out.cancelled {
+            None
+        } else {
+            top.pending.pop()
+        };
         if let Some(child) = next {
             pending_now -= 1;
             if depth > opts.max_depth {
                 out.too_deep += 1;
                 continue;
             }
-            let (left, right, key) = (join(&top.left, &child.left), join(&top.right, &child.right), join(&top.key, &child.key));
+            let (left, right, key) = (
+                join(&top.left, &child.left),
+                join(&top.right, &child.right),
+                join(&top.key, &child.key),
+            );
             if let Some(frame) = level(source, opts, cancelled, left, right, key, &mut out, found) {
                 pending_now += frame.pending.len();
                 out.peak_pending = out.peak_pending.max(pending_now);
@@ -214,7 +254,13 @@ pub fn walk(source: &mut dyn TreeSource, opts: &Options, cancelled: &dyn Fn() ->
                 if done.differs {
                     parent.differs = true;
                     let mark = Some(Mark::DiffersInside);
-                    found(&Found { key: &done.key, left: Some(&done.left), right: Some(&done.right), left_mark: mark, right_mark: mark });
+                    found(&Found {
+                        key: &done.key,
+                        left: Some(&done.left),
+                        right: Some(&done.right),
+                        left_mark: mark,
+                        right_mark: mark,
+                    });
                 }
             }
             None => out.differs = done.differs,
@@ -224,11 +270,21 @@ pub fn walk(source: &mut dyn TreeSource, opts: &Options, cancelled: &dyn Fn() ->
 }
 
 fn as_item(t: &TreeItem) -> Item<'_> {
-    Item { name: &t.name, dir: t.dir, size: t.size, modified_ms: t.modified_ms }
+    Item {
+        name: &t.name,
+        dir: t.dir,
+        size: t.size,
+        modified_ms: t.modified_ms,
+    }
 }
 
 /// One side's listing of `rel`, or `None` (noted in `out`) when it cannot be read.
-fn list_side(source: &mut dyn TreeSource, side: Side, rel: &str, out: &mut Outcome) -> Option<Vec<TreeItem>> {
+fn list_side(
+    source: &mut dyn TreeSource,
+    side: Side,
+    rel: &str,
+    out: &mut Outcome,
+) -> Option<Vec<TreeItem>> {
     out.folders_listed += 1;
     match source.list(side, rel) {
         Ok(items) => {
@@ -261,7 +317,10 @@ fn level(
     }
     let l = list_side(source, Side::Left, &left_rel, out)?;
     let r = list_side(source, Side::Right, &right_rel, out)?;
-    let (li, ri): (Vec<Item>, Vec<Item>) = (l.iter().map(as_item).collect(), r.iter().map(as_item).collect());
+    let (li, ri): (Vec<Item>, Vec<Item>) = (
+        l.iter().map(as_item).collect(),
+        r.iter().map(as_item).collect(),
+    );
     let mut checks = ContentChecks::new();
     if opts.contents {
         for pair in panecompare::content_pairs(&li, &ri, &ContentChecks::new()) {
@@ -284,20 +343,40 @@ fn level(
         }
     }
     let c = panecompare::compare(&li, &ri, &checks);
-    let mut frame = Frame { differs: c.left.summary.total() + c.right.summary.total() > 0, pending: Vec::new(), left: left_rel, right: right_rel, key };
-    let right_by_key: HashMap<String, &TreeItem> = r.iter().map(|t| (name_key(&t.name), t)).collect();
+    let mut frame = Frame {
+        differs: c.left.summary.total() + c.right.summary.total() > 0,
+        pending: Vec::new(),
+        left: left_rel,
+        right: right_rel,
+        key,
+    };
+    let right_by_key: HashMap<String, &TreeItem> =
+        r.iter().map(|t| (name_key(&t.name), t)).collect();
     for t in &l {
         let k = name_key(&t.name);
         let other = right_by_key.get(&k).copied();
-        let (lm, rm) = (c.left.by_key.get(&k).copied(), c.right.by_key.get(&k).copied());
+        let (lm, rm) = (
+            c.left.by_key.get(&k).copied(),
+            c.right.by_key.get(&k).copied(),
+        );
         if lm.is_some() || rm.is_some() {
             let right = other.map(|o| join(&frame.right, &o.name));
-            found(&Found { key: &join(&frame.key, &k), left: Some(&join(&frame.left, &t.name)), right: right.as_deref(), left_mark: lm, right_mark: rm });
+            found(&Found {
+                key: &join(&frame.key, &k),
+                left: Some(&join(&frame.left, &t.name)),
+                right: right.as_deref(),
+                left_mark: lm,
+                right_mark: rm,
+            });
         } else if let Some(o) = other.filter(|o| t.dir && o.dir) {
             if t.link || o.link {
                 out.links_not_entered += 1;
             } else {
-                frame.pending.push(Child { left: t.name.clone(), right: o.name.clone(), key: k });
+                frame.pending.push(Child {
+                    left: t.name.clone(),
+                    right: o.name.clone(),
+                    key: k,
+                });
             }
         }
     }
@@ -305,7 +384,13 @@ fn level(
         let k = name_key(&t.name);
         if c.right.by_key.get(&k) == Some(&Mark::Unique) {
             let right = join(&frame.right, &t.name);
-            found(&Found { key: &join(&frame.key, &k), left: None, right: Some(&right), left_mark: None, right_mark: Some(Mark::Unique) });
+            found(&Found {
+                key: &join(&frame.key, &k),
+                left: None,
+                right: Some(&right),
+                left_mark: None,
+                right_mark: Some(Mark::Unique),
+            });
         }
     }
     // (walked in the order listed: `walk` takes them from the end)
@@ -368,7 +453,11 @@ mod tests {
 
     impl Mem {
         fn new(left: &[(&str, u64, i64)], right: &[(&str, u64, i64)]) -> Self {
-            Mem { left: tree(left), right: tree(right), ..Default::default() }
+            Mem {
+                left: tree(left),
+                right: tree(right),
+                ..Default::default()
+            }
         }
     }
 
@@ -376,25 +465,55 @@ mod tests {
         fn list(&mut self, side: Side, rel: &str) -> std::io::Result<Vec<TreeItem>> {
             self.listed.push((side, rel.to_string()));
             if self.denied.contains(&(side, rel.to_string())) {
-                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                ));
             }
-            let map = if side == Side::Left { &self.left } else { &self.right };
-            map.get(rel).cloned().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("no folder {rel}")))
+            let map = if side == Side::Left {
+                &self.left
+            } else {
+                &self.right
+            };
+            map.get(rel).cloned().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, format!("no folder {rel}"))
+            })
         }
 
-        fn same_content(&mut self, left: &str, _right: &str, _pair: &ContentPair) -> std::io::Result<Option<bool>> {
+        fn same_content(
+            &mut self,
+            left: &str,
+            _right: &str,
+            _pair: &ContentPair,
+        ) -> std::io::Result<Option<bool>> {
             self.reads.set(self.reads.get() + 1);
             Ok(Some(!self.other_contents.contains(left)))
         }
     }
 
     /// What was found, as (key, left path, right path, left mark, right mark), sorted by key.
-    type Row = (String, Option<String>, Option<String>, Option<Mark>, Option<Mark>);
+    type Row = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<Mark>,
+        Option<Mark>,
+    );
 
-    fn run(src: &mut dyn TreeSource, opts: &Options, cancelled: &dyn Fn() -> bool) -> (Vec<Row>, Outcome) {
+    fn run(
+        src: &mut dyn TreeSource,
+        opts: &Options,
+        cancelled: &dyn Fn() -> bool,
+    ) -> (Vec<Row>, Outcome) {
         let mut rows: Vec<Row> = Vec::new();
         let out = walk(src, opts, cancelled, &mut |f| {
-            rows.push((f.key.to_string(), f.left.map(str::to_string), f.right.map(str::to_string), f.left_mark, f.right_mark))
+            rows.push((
+                f.key.to_string(),
+                f.left.map(str::to_string),
+                f.right.map(str::to_string),
+                f.left_mark,
+                f.right_mark,
+            ))
         });
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         (rows, out)
@@ -412,7 +531,12 @@ mod tests {
 
     #[test]
     fn equal_trees_have_nothing_to_show() {
-        let items = [("a\\b\\c.txt", 5, T), ("a\\d.txt", 7, T), ("e\\", DIR, T), ("f.txt", 1, T)];
+        let items = [
+            ("a\\b\\c.txt", 5, T),
+            ("a\\d.txt", 7, T),
+            ("e\\", DIR, T),
+            ("f.txt", 1, T),
+        ];
         let mut src = Mem::new(&items, &items);
         let (rows, out) = run(&mut src, &Options::default(), NEVER);
         assert!(rows.is_empty(), "{rows:?}");
@@ -424,32 +548,64 @@ mod tests {
 
     #[test]
     fn what_one_side_lacks_deep_down_is_unique_and_its_folders_differ_inside() {
-        let left = [("a\\b\\only.txt", 5, T), ("a\\b\\same.txt", 5, T), ("a\\x.txt", 1, T)];
-        let right = [("a\\b\\same.txt", 5, T), ("a\\c\\deep\\y.txt", 1, T), ("a\\x.txt", 1, T)];
+        let left = [
+            ("a\\b\\only.txt", 5, T),
+            ("a\\b\\same.txt", 5, T),
+            ("a\\x.txt", 1, T),
+        ];
+        let right = [
+            ("a\\b\\same.txt", 5, T),
+            ("a\\c\\deep\\y.txt", 1, T),
+            ("a\\x.txt", 1, T),
+        ];
         let mut src = Mem::new(&left, &right);
         let (rows, out) = run(&mut src, &Options::default(), NEVER);
         assert_eq!(marks(&rows, "a\\b\\only.txt"), (Some(Mark::Unique), None));
-        assert_eq!(find(&rows, "a\\b\\only.txt").unwrap().1.as_deref(), Some("a\\b\\only.txt"));
+        assert_eq!(
+            find(&rows, "a\\b\\only.txt").unwrap().1.as_deref(),
+            Some("a\\b\\only.txt")
+        );
         assert_eq!(marks(&rows, "a\\c"), (None, Some(Mark::Unique)));
-        assert_eq!(marks(&rows, "a\\b"), (Some(Mark::DiffersInside), Some(Mark::DiffersInside)));
-        assert_eq!(marks(&rows, "a"), (Some(Mark::DiffersInside), Some(Mark::DiffersInside)));
+        assert_eq!(
+            marks(&rows, "a\\b"),
+            (Some(Mark::DiffersInside), Some(Mark::DiffersInside))
+        );
+        assert_eq!(
+            marks(&rows, "a"),
+            (Some(Mark::DiffersInside), Some(Mark::DiffersInside))
+        );
         assert_eq!(rows.len(), 4, "{rows:?}");
         assert!(out.differs);
         // a folder only one side has is not walked: it is missing on the other side as a whole
-        assert!(!src.listed.iter().any(|(_, p)| p.starts_with("a\\c")), "{:?}", src.listed);
+        assert!(
+            !src.listed.iter().any(|(_, p)| p.starts_with("a\\c")),
+            "{:?}",
+            src.listed
+        );
     }
 
     #[test]
     fn a_folder_that_differs_only_deep_inside_is_marked_all_the_way_up() {
-        let mut left = vec![("top\\mid\\low\\f.txt", 5, T), ("top\\other\\g.txt", 1, T), ("calm\\h.txt", 1, T)];
+        let mut left = vec![
+            ("top\\mid\\low\\f.txt", 5, T),
+            ("top\\other\\g.txt", 1, T),
+            ("calm\\h.txt", 1, T),
+        ];
         let mut right = left.clone();
         left.push(("top\\mid\\low\\changed.txt", 5, T + 60_000));
         right.push(("top\\mid\\low\\changed.txt", 5, T));
         let mut src = Mem::new(&left, &right);
         let (rows, out) = run(&mut src, &Options::default(), NEVER);
-        assert_eq!(marks(&rows, "top\\mid\\low\\changed.txt"), (Some(Mark::Newer), Some(Mark::Older)));
+        assert_eq!(
+            marks(&rows, "top\\mid\\low\\changed.txt"),
+            (Some(Mark::Newer), Some(Mark::Older))
+        );
         for folder in ["top\\mid\\low", "top\\mid", "top"] {
-            assert_eq!(marks(&rows, folder), (Some(Mark::DiffersInside), Some(Mark::DiffersInside)), "{folder}");
+            assert_eq!(
+                marks(&rows, folder),
+                (Some(Mark::DiffersInside), Some(Mark::DiffersInside)),
+                "{folder}"
+            );
         }
         // the folders where nothing differs are not mentioned
         assert!(find(&rows, "top\\other").is_none());
@@ -464,7 +620,10 @@ mod tests {
         let right = [("x\\inside.txt", 5, T)];
         let mut src = Mem::new(&left, &right);
         let (rows, _) = run(&mut src, &Options::default(), NEVER);
-        assert_eq!(marks(&rows, "x"), (Some(Mark::KindDiffers), Some(Mark::KindDiffers)));
+        assert_eq!(
+            marks(&rows, "x"),
+            (Some(Mark::KindDiffers), Some(Mark::KindDiffers))
+        );
         assert_eq!(rows.len(), 1);
         assert!(!src.listed.iter().any(|(_, p)| p == "x"));
     }
@@ -477,11 +636,20 @@ mod tests {
         let (rows, _) = run(&mut src, &Options::default(), NEVER);
         assert!(find(&rows, "photos").is_none(), "{rows:?}");
         let x = find(&rows, "docs\\x.txt").expect("the file that differs");
-        assert_eq!((x.1.as_deref(), x.2.as_deref()), (Some("Docs\\x.txt"), Some("docs\\X.TXT")));
+        assert_eq!(
+            (x.1.as_deref(), x.2.as_deref()),
+            (Some("Docs\\x.txt"), Some("docs\\X.TXT"))
+        );
         assert_eq!((x.3, x.4), (Some(Mark::Differs), Some(Mark::Differs)));
         let docs = find(&rows, "docs").unwrap();
-        assert_eq!((docs.1.as_deref(), docs.2.as_deref()), (Some("Docs"), Some("docs")));
-        assert!(src.listed.contains(&(Side::Left, "Photos".into())) && src.listed.contains(&(Side::Right, "photos".into())));
+        assert_eq!(
+            (docs.1.as_deref(), docs.2.as_deref()),
+            (Some("Docs"), Some("docs"))
+        );
+        assert!(
+            src.listed.contains(&(Side::Left, "Photos".into()))
+                && src.listed.contains(&(Side::Right, "photos".into()))
+        );
         // the dotless ı stays another letter at depth too, as in one folder (`panecompare::name_key`)
         let mut src = Mem::new(&[("d\\kır.txt", 1, T)], &[("d\\kir.txt", 1, T)]);
         let (rows, _) = run(&mut src, &Options::default(), NEVER);
@@ -494,12 +662,19 @@ mod tests {
         // "loop" stands for a junction back to the root on both sides, "out" for a link to another drive against a real folder:
         // walking either would compare what is not in the trees, or never end
         let left = [("loop\\", LINK, T), ("out\\", LINK, T), ("a.txt", 1, T)];
-        let right = [("loop\\", LINK, T), ("out\\real.txt", 3, T), ("a.txt", 1, T)];
+        let right = [
+            ("loop\\", LINK, T),
+            ("out\\real.txt", 3, T),
+            ("a.txt", 1, T),
+        ];
         let mut src = Mem::new(&left, &right);
         let (rows, out) = run(&mut src, &Options::default(), NEVER);
         assert!(rows.is_empty(), "{rows:?}");
         assert_eq!(out.links_not_entered, 2);
-        assert_eq!(src.listed, vec![(Side::Left, String::new()), (Side::Right, String::new())]);
+        assert_eq!(
+            src.listed,
+            vec![(Side::Left, String::new()), (Side::Right, String::new())]
+        );
     }
 
     #[test]
@@ -515,7 +690,10 @@ mod tests {
         assert!(!out.complete());
         // what could not be read is not said to differ (nor to be the same: the outcome says it was not read)
         assert!(find(&rows, "locked").is_none());
-        assert_eq!(marks(&rows, "open"), (Some(Mark::DiffersInside), Some(Mark::DiffersInside)));
+        assert_eq!(
+            marks(&rows, "open"),
+            (Some(Mark::DiffersInside), Some(Mark::DiffersInside))
+        );
         // an unreadable root is reported too
         let mut src = Mem::new(&left, &right);
         src.denied.push((Side::Left, String::new()));
@@ -545,23 +723,53 @@ mod tests {
         assert!(out.cancelled && !out.complete());
         assert_eq!(src.listed.len(), 6);
         // the two folders walked are marked, with their files, and no others
-        assert_eq!(rows.iter().filter(|r| r.3 == Some(Mark::DiffersInside)).count(), 2, "{rows:?}");
-        assert_eq!(marks(&rows, "d00"), (Some(Mark::DiffersInside), Some(Mark::DiffersInside)));
-        assert_eq!(marks(&rows, "d00\\f.txt"), (Some(Mark::Differs), Some(Mark::Differs)));
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.3 == Some(Mark::DiffersInside))
+                .count(),
+            2,
+            "{rows:?}"
+        );
+        assert_eq!(
+            marks(&rows, "d00"),
+            (Some(Mark::DiffersInside), Some(Mark::DiffersInside))
+        );
+        assert_eq!(
+            marks(&rows, "d00\\f.txt"),
+            (Some(Mark::Differs), Some(Mark::Differs))
+        );
     }
 
     #[test]
     fn contents_are_read_only_when_asked_and_mark_the_folders_above() {
-        let items = [("a\\b\\same.bin", 9, T), ("a\\b\\other.bin", 9, T), ("a\\b\\empty.bin", 0, T), ("c.bin", 3, T)];
+        let items = [
+            ("a\\b\\same.bin", 9, T),
+            ("a\\b\\other.bin", 9, T),
+            ("a\\b\\empty.bin", 0, T),
+            ("c.bin", 3, T),
+        ];
         let mut src = Mem::new(&items, &items);
         src.other_contents.insert("a\\b\\other.bin".into());
         let (rows, out) = run(&mut src, &Options::default(), NEVER);
         assert!(rows.is_empty());
         assert_eq!(src.reads.get(), 0, "nothing is read unless asked");
         assert_eq!(out.files_read, 0);
-        let (rows, out) = run(&mut src, &Options { contents: true, ..Options::default() }, NEVER);
-        assert_eq!(marks(&rows, "a\\b\\other.bin"), (Some(Mark::ContentDiffers), Some(Mark::ContentDiffers)));
-        assert_eq!(marks(&rows, "a"), (Some(Mark::DiffersInside), Some(Mark::DiffersInside)));
+        let (rows, out) = run(
+            &mut src,
+            &Options {
+                contents: true,
+                ..Options::default()
+            },
+            NEVER,
+        );
+        assert_eq!(
+            marks(&rows, "a\\b\\other.bin"),
+            (Some(Mark::ContentDiffers), Some(Mark::ContentDiffers))
+        );
+        assert_eq!(
+            marks(&rows, "a"),
+            (Some(Mark::DiffersInside), Some(Mark::DiffersInside))
+        );
         assert!(find(&rows, "a\\b\\same.bin").is_none());
         // the empty file is equal without reading it
         assert_eq!(out.files_read, 3);
@@ -572,7 +780,14 @@ mod tests {
         let left = [("a\\b\\c\\d\\f.txt", 1, T)];
         let right = [("a\\b\\c\\d\\f.txt", 2, T)];
         let mut src = Mem::new(&left, &right);
-        let (rows, out) = run(&mut src, &Options { max_depth: 2, ..Options::default() }, NEVER);
+        let (rows, out) = run(
+            &mut src,
+            &Options {
+                max_depth: 2,
+                ..Options::default()
+            },
+            NEVER,
+        );
         // root, a and a\b are walked; a\b\c is not entered
         assert_eq!(out.too_deep, 1);
         assert!(rows.is_empty(), "{rows:?}");
@@ -583,7 +798,10 @@ mod tests {
     fn keys_of_folders_under_a_root() {
         let root = std::path::Path::new("base");
         assert_eq!(key_under(root, root).as_deref(), Some(""));
-        assert_eq!(key_under(root, &root.join("Photos").join("İz")).as_deref(), Some("photos\\i\u{307}z"));
+        assert_eq!(
+            key_under(root, &root.join("Photos").join("İz")).as_deref(),
+            Some("photos\\i\u{307}z")
+        );
         assert_eq!(key_under(root, std::path::Path::new("elsewhere")), None);
         assert_eq!(child_key("photos", "A.JPG"), "photos\\a.jpg");
         assert_eq!(child_key("", "A.JPG"), "a.jpg");
@@ -598,15 +816,31 @@ mod tests {
     impl TreeSource for Big {
         fn list(&mut self, side: Side, rel: &str) -> std::io::Result<Vec<TreeItem>> {
             *self.listed.entry((side, rel.to_string())).or_default() += 1;
-            let depth = if rel.is_empty() { 0 } else { rel.matches('\\').count() + 1 };
-            let dir = |name: String| TreeItem { name, dir: true, size: 0, modified_ms: T, link: false };
+            let depth = if rel.is_empty() {
+                0
+            } else {
+                rel.matches('\\').count() + 1
+            };
+            let dir = |name: String| TreeItem {
+                name,
+                dir: true,
+                size: 0,
+                modified_ms: T,
+                link: false,
+            };
             Ok(match depth {
                 0 => (0..100).map(|i| dir(format!("d{i:03}"))).collect(),
                 1 => (0..10).map(|i| dir(format!("s{i}"))).collect(),
                 _ => (0..100)
                     .map(|i| {
                         let odd = side == Side::Right && rel == "d042\\s7" && i == 13;
-                        TreeItem { name: format!("f{i:02}"), dir: false, size: if odd { 11 } else { 10 }, modified_ms: T, link: false }
+                        TreeItem {
+                            name: format!("f{i:02}"),
+                            dir: false,
+                            size: if odd { 11 } else { 10 },
+                            modified_ms: T,
+                            link: false,
+                        }
                     })
                     .collect(),
             })
@@ -615,11 +849,22 @@ mod tests {
 
     #[test]
     fn a_hundred_thousand_files_are_walked_once_with_little_held() {
-        let mut src = Big { listed: HashMap::new() };
+        let mut src = Big {
+            listed: HashMap::new(),
+        };
         let (rows, out) = run(&mut src, &Options::default(), NEVER);
-        assert_eq!(marks(&rows, "d042\\s7\\f13"), (Some(Mark::Differs), Some(Mark::Differs)));
-        assert_eq!(marks(&rows, "d042\\s7"), (Some(Mark::DiffersInside), Some(Mark::DiffersInside)));
-        assert_eq!(marks(&rows, "d042"), (Some(Mark::DiffersInside), Some(Mark::DiffersInside)));
+        assert_eq!(
+            marks(&rows, "d042\\s7\\f13"),
+            (Some(Mark::Differs), Some(Mark::Differs))
+        );
+        assert_eq!(
+            marks(&rows, "d042\\s7"),
+            (Some(Mark::DiffersInside), Some(Mark::DiffersInside))
+        );
+        assert_eq!(
+            marks(&rows, "d042"),
+            (Some(Mark::DiffersInside), Some(Mark::DiffersInside))
+        );
         assert_eq!(rows.len(), 3);
         // the work: each of the 1,101 folders of each side listed exactly once, each of the 101,100 items seen once
         assert_eq!(out.folders_listed, 2 * (1 + 100 + 1_000));

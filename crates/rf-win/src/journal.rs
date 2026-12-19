@@ -28,14 +28,25 @@ fn line(fields: &[&str]) -> String {
 impl Writer {
     /// A new journal file (fails if it exists).
     pub fn create(path: &Path) -> std::io::Result<Self> {
-        let f = OpenOptions::new().write(true).create_new(true).share_mode(FILE_SHARE_READ).open(path)?;
-        Ok(Self { out: BufWriter::with_capacity(64 << 10, f) })
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)?;
+        Ok(Self {
+            out: BufWriter::with_capacity(64 << 10, f),
+        })
     }
 
     /// An existing journal, appended to (resuming a job).
     pub fn append(path: &Path) -> std::io::Result<Self> {
-        let f = OpenOptions::new().append(true).share_mode(FILE_SHARE_READ).open(path)?;
-        Ok(Self { out: BufWriter::with_capacity(64 << 10, f) })
+        let f = OpenOptions::new()
+            .append(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)?;
+        Ok(Self {
+            out: BufWriter::with_capacity(64 << 10, f),
+        })
     }
 
     pub fn record(&mut self, fields: &[&str]) -> std::io::Result<()> {
@@ -49,24 +60,53 @@ impl Writer {
     }
 }
 
-/// The intact records of a journal, in order: reading stops at the first line that is torn or
-/// fails its checksum.
-pub fn read(path: &Path) -> std::io::Result<Vec<Vec<String>>> {
+/// Result of reading a journal file with explicit corruption/truncation detection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadReport {
+    pub records: Vec<Vec<String>>,
+    /// True when the file contained a trailing unterminated line, invalid UTF-8, missing separator,
+    /// malformed CRC32, or a CRC32 checksum mismatch.
+    pub has_corrupt_tail: bool,
+}
+
+/// Reads all intact prefix records of a journal and explicitly reports whether a corrupt or
+/// truncated tail followed them. Never silently treats a torn/corrupt journal as clean.
+pub fn read_checked(path: &Path) -> std::io::Result<ReadReport> {
     let mut bytes = Vec::new();
     File::open(path)?.read_to_end(&mut bytes)?;
-    let mut out = Vec::new();
+    let mut records = Vec::new();
+    let mut has_corrupt_tail = false;
     let mut rest = &bytes[..];
     while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
         let (ln, tail) = rest.split_at(nl);
         rest = &tail[1..];
-        let Ok(s) = std::str::from_utf8(ln) else { break };
-        let Some((crc, payload)) = s.split_once('\t') else { break };
+        let Ok(s) = std::str::from_utf8(ln) else {
+            has_corrupt_tail = true;
+            break;
+        };
+        let Some((crc, payload)) = s.split_once('\t') else {
+            has_corrupt_tail = true;
+            break;
+        };
         if u32::from_str_radix(crc, 16).ok() != Some(crc32fast::hash(payload.as_bytes())) {
+            has_corrupt_tail = true;
             break;
         }
-        out.push(payload.split('\t').map(str::to_string).collect());
+        records.push(payload.split('\t').map(str::to_string).collect());
     }
-    Ok(out)
+    if !has_corrupt_tail && !rest.is_empty() {
+        has_corrupt_tail = true;
+    }
+    Ok(ReadReport {
+        records,
+        has_corrupt_tail,
+    })
+}
+
+/// The intact records of a journal, in order: reading stops at the first line that is torn or
+/// fails its checksum.
+pub fn read(path: &Path) -> std::io::Result<Vec<Vec<String>>> {
+    read_checked(path).map(|r| r.records)
 }
 
 /// Replaces the journal with exactly `records` (dropping a corrupt tail before more is appended)
@@ -88,7 +128,12 @@ pub fn rewrite(path: &Path, records: &[Vec<String>]) -> std::io::Result<Writer> 
 
 /// True while a writer has the journal open (its job is running, maybe in another process).
 pub fn in_use(path: &Path) -> bool {
-    OpenOptions::new().append(true).share_mode(FILE_SHARE_READ).open(path).is_err() && path.exists()
+    OpenOptions::new()
+        .append(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .is_err()
+        && path.exists()
 }
 
 #[cfg(test)]
@@ -120,7 +165,14 @@ mod tests {
         f.write_all(b"0123").unwrap();
         drop(f);
         let r = read(&p).unwrap();
-        assert_eq!(r, vec![vec!["B".to_string(), "c".into(), r"C:\a b\ç.txt".into()], vec!["F".into(), "0".into()], vec!["F".into(), "1".into()]]);
+        assert_eq!(
+            r,
+            vec![
+                vec!["B".to_string(), "c".into(), r"C:\a b\ç.txt".into()],
+                vec!["F".into(), "0".into()],
+                vec!["F".into(), "1".into()]
+            ]
+        );
         // appending after a reopen keeps the earlier records
         let mut w = Writer::append(&p).unwrap();
         w.record(&["F", "9"]).unwrap();

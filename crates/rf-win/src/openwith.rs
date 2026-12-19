@@ -81,7 +81,9 @@ fn handler_id(h: &IAssocHandler, name: &str) -> String {
 }
 
 fn enumerate(ext: &str, filter: windows::Win32::UI::Shell::ASSOC_FILTER) -> Vec<App> {
-    let Ok(en) = (unsafe { windows::Win32::UI::Shell::SHAssocEnumHandlers(&windows::core::HSTRING::from(ext), filter) }) else {
+    let Ok(en) = (unsafe {
+        windows::Win32::UI::Shell::SHAssocEnumHandlers(&windows::core::HSTRING::from(ext), filter)
+    }) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -101,7 +103,13 @@ fn enumerate(ext: &str, filter: windows::Win32::UI::Shell::ASSOC_FILTER) -> Vec<
         } else {
             String::new()
         };
-        out.push(App { name, id, icon_location, icon_index: index, icon: None });
+        out.push(App {
+            name,
+            id,
+            icon_location,
+            icon_index: index,
+            icon: None,
+        });
     }
     out
 }
@@ -133,15 +141,28 @@ fn app_icon(location: &str, _index: i32) -> Option<ShellIcon> {
     } else {
         let (path, idx) = split_location(location)?;
         let path = PathBuf::from(crate::localized::expand_env(path.trim().trim_matches('"')));
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         match ext.as_str() {
-            "svg" => crate::pkgverbs::load_icon(&crate::pkgverbs::IconSpec { path, index: None }, px),
-            "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" | "tif" | "tiff" => crate::pkgverbs::load_icon(&crate::pkgverbs::IconSpec { path, index: None }, px),
+            "svg" => {
+                crate::pkgverbs::load_icon(&crate::pkgverbs::IconSpec { path, index: None }, px)
+            }
+            "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" | "tif" | "tiff" => {
+                crate::pkgverbs::load_icon(&crate::pkgverbs::IconSpec { path, index: None }, px)
+            }
             _ => crate::dock::icons::extract_resource(&path, idx, px),
         }
     }?;
     let fitted = crate::dock::icons::fit_square(&bgra, 16);
-    Some(ShellIcon { width: fitted.width, height: fitted.height, bgra: fitted.data, monochrome: false })
+    Some(ShellIcon {
+        width: fitted.width,
+        height: fitted.height,
+        bgra: fitted.data,
+        monochrome: false,
+    })
 }
 
 /// `C:\…\app.exe,-2` → (`C:\…\app.exe`, -2); `C:\…\app.png` → (path, 0). The icon location's
@@ -152,7 +173,9 @@ fn split_location(location: &str) -> Option<(&str, i32)> {
         return None;
     }
     match s.rfind(',') {
-        Some(i) if s[i + 1..].trim().parse::<i32>().is_ok() => Some((&s[..i], s[i + 1..].trim().parse().unwrap_or(0))),
+        Some(i) if s[i + 1..].trim().parse::<i32>().is_ok() => {
+            Some((&s[..i], s[i + 1..].trim().parse().unwrap_or(0)))
+        }
         _ => Some((s, 0)),
     }
 }
@@ -164,20 +187,29 @@ fn package_icon_file(location: &str) -> Option<(String, String)> {
     let inner = location.strip_prefix("@{")?.strip_suffix('}')?;
     let (full_name, resource) = inner.split_once('?')?;
     let parts: Vec<&str> = full_name.split('_').collect();
-    let [name, _, _, _, publisher] = parts[..] else { return None };
+    let [name, _, _, _, publisher] = parts[..] else {
+        return None;
+    };
     let path = resource.strip_prefix("ms-resource://")?;
     let at = path.to_ascii_lowercase().find("/files/")?;
     let file = &path[at + "/files/".len()..];
-    (!name.is_empty() && !publisher.is_empty() && !file.is_empty()).then(|| (format!("{name}_{publisher}"), file.to_string()))
+    (!name.is_empty() && !publisher.is_empty() && !file.is_empty())
+        .then(|| (format!("{name}_{publisher}"), file.to_string()))
 }
 
 /// The extension (".glb") "Open with" lists apps for: the items' own, when they all have the
 /// same one. `None` for a folder's background or mixed types (the menu then offers only the
 /// chooser).
 pub fn ext_for_items(items: &[PathBuf]) -> Option<String> {
-    let ext = |p: &Path| p.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase()));
+    let ext = |p: &Path| {
+        p.extension()
+            .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+    };
     let first = ext(items.first()?)?;
-    items.iter().all(|p| ext(p).as_ref() == Some(&first)).then_some(first)
+    items
+        .iter()
+        .all(|p| ext(p).as_ref() == Some(&first))
+        .then_some(first)
 }
 
 /// Opens `items` with the handler whose identity is `id` for `ext`: re-enumerates the
@@ -193,7 +225,8 @@ pub fn ext_for_items(items: &[PathBuf]) -> Option<String> {
 /// forward-slash paths, which `SHParseDisplayName` rejects — selections here carry backslashes.)
 pub fn invoke(ext: &str, id: &str, items: &[PathBuf]) -> anyhow::Result<()> {
     crate::shell::ensure_com();
-    let handler = find_handler(ext, id).ok_or_else(|| anyhow::anyhow!("no handler {id:?} for {ext}"))?;
+    let handler =
+        find_handler(ext, id).ok_or_else(|| anyhow::anyhow!("no handler {id:?} for {ext}"))?;
     let data = crate::ctxmenu::data_object_for(items)?;
     unsafe { handler.Invoke(Some(&data)) }?;
     Ok(())
@@ -201,7 +234,12 @@ pub fn invoke(ext: &str, id: &str, items: &[PathBuf]) -> anyhow::Result<()> {
 
 fn find_handler(ext: &str, id: &str) -> Option<IAssocHandler> {
     for filter in [ASSOC_FILTER_RECOMMENDED, ASSOC_FILTER_NONE] {
-        let Ok(en) = (unsafe { windows::Win32::UI::Shell::SHAssocEnumHandlers(&windows::core::HSTRING::from(ext), filter) }) else {
+        let Ok(en) = (unsafe {
+            windows::Win32::UI::Shell::SHAssocEnumHandlers(
+                &windows::core::HSTRING::from(ext),
+                filter,
+            )
+        }) else {
             continue;
         };
         loop {
@@ -222,25 +260,49 @@ fn find_handler(ext: &str, id: &str) -> Option<IAssocHandler> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ext_for_items, package_icon_file, push_handler, split_location, App};
+    use super::{App, ext_for_items, package_icon_file, push_handler, split_location};
     use std::path::PathBuf;
 
     #[test]
     fn an_extension_is_the_items_own_when_they_all_share_it() {
-        assert_eq!(ext_for_items(&[PathBuf::from(r"C:\a\b.GLB")]).as_deref(), Some(".glb"));
-        assert_eq!(ext_for_items(&[PathBuf::from(r"C:\a\b.glb"), PathBuf::from(r"C:\a\c.glb")]).as_deref(), Some(".glb"));
-        assert_eq!(ext_for_items(&[PathBuf::from(r"C:\a\b.glb"), PathBuf::from(r"C:\a\c.mkv")]), None);
+        assert_eq!(
+            ext_for_items(&[PathBuf::from(r"C:\a\b.GLB")]).as_deref(),
+            Some(".glb")
+        );
+        assert_eq!(
+            ext_for_items(&[PathBuf::from(r"C:\a\b.glb"), PathBuf::from(r"C:\a\c.glb")]).as_deref(),
+            Some(".glb")
+        );
+        assert_eq!(
+            ext_for_items(&[PathBuf::from(r"C:\a\b.glb"), PathBuf::from(r"C:\a\c.mkv")]),
+            None
+        );
         assert_eq!(ext_for_items(&[PathBuf::from(r"C:\a\b")]), None);
         assert_eq!(ext_for_items(&[]), None);
     }
 
     #[test]
     fn two_versions_with_one_display_name_both_stand() {
-        let app = |name: &str, id: &str| App { name: name.into(), id: id.into(), icon_location: String::new(), icon_index: 0, icon: None };
+        let app = |name: &str, id: &str| App {
+            name: name.into(),
+            id: id.into(),
+            icon_location: String::new(),
+            icon_index: 0,
+            icon: None,
+        };
         let mut out = Vec::new();
-        push_handler(&mut out, app("TouchDesigner", r"C:\TD2023\TouchDesigner.exe"));
-        push_handler(&mut out, app("TouchDesigner", r"C:\TD2025\TouchDesigner.exe"));
-        push_handler(&mut out, app("TouchDesigner", r"C:\TD2023\TouchDesigner.exe"));
+        push_handler(
+            &mut out,
+            app("TouchDesigner", r"C:\TD2023\TouchDesigner.exe"),
+        );
+        push_handler(
+            &mut out,
+            app("TouchDesigner", r"C:\TD2025\TouchDesigner.exe"),
+        );
+        push_handler(
+            &mut out,
+            app("TouchDesigner", r"C:\TD2023\TouchDesigner.exe"),
+        );
         push_handler(&mut out, app("", r"C:\x.exe"));
         assert_eq!(out.len(), 2);
     }
@@ -256,7 +318,13 @@ mod tests {
     #[test]
     fn a_package_location_gives_its_family_and_logo_file() {
         let loc = "@{Microsoft.Paint_11.2609.441.0_x64__8wekyb3d8bbwe?ms-resource://Microsoft.Paint/Files/Assets/PaintAppList.png}";
-        assert_eq!(package_icon_file(loc), Some(("Microsoft.Paint_8wekyb3d8bbwe".into(), "Assets/PaintAppList.png".into())));
+        assert_eq!(
+            package_icon_file(loc),
+            Some((
+                "Microsoft.Paint_8wekyb3d8bbwe".into(),
+                "Assets/PaintAppList.png".into()
+            ))
+        );
         assert_eq!(package_icon_file(r"C:\Program Files\app.exe"), None);
         assert_eq!(package_icon_file("@{odd}"), None);
     }

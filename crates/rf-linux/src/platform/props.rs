@@ -32,7 +32,9 @@ pub fn set_editable(_path: &Path, _old: &Editable, _new: &Editable) -> anyhow::R
 /// Returns non-empty properties as (label, value), in rf-win's order.
 pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
-    let Some((mut f, len)) = open_file(path) else { return out };
+    let Some((mut f, len)) = open_file(path) else {
+        return out;
+    };
     if let Some(a) = audio(&mut f, len, path) {
         if let Some(secs) = a.secs {
             out.push(("Süre", clock(secs)));
@@ -51,7 +53,11 @@ pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
 /// song's name would block a plain open until something writes to it, and the preview's thread with it. O_NONBLOCK changes
 /// nothing for the reads of a regular file.
 fn open_file(path: &Path) -> Option<(File, u64)> {
-    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
     let md = f.metadata().ok()?;
     md.is_file().then_some((f, md.len()))
 }
@@ -70,13 +76,18 @@ fn khz(rate: u32) -> String {
 // ---------------------------------------------------------------- pictures
 
 fn picture(f: File, out: &mut Vec<(&'static str, String)>) -> Option<()> {
-    let reader = image::ImageReader::new(BufReader::new(f)).with_guessed_format().ok()?;
+    let reader = image::ImageReader::new(BufReader::new(f))
+        .with_guessed_format()
+        .ok()?;
     reader.format()?;
     let mut decoder = reader.into_decoder().ok()?;
     let (w, h) = decoder.dimensions();
     out.push(("Boyutlar", format!("{w} × {h}")));
     // (as stored: an 8-bit palette PNG is 8, not the 24 it opens as)
-    out.push(("Bit derinliği", decoder.original_color_type().bits_per_pixel().to_string()));
+    out.push((
+        "Bit derinliği",
+        decoder.original_color_type().bits_per_pixel().to_string(),
+    ));
     if let Some(raw) = decoder.exif_metadata().ok().flatten() {
         let (camera, taken) = exif_fields(&raw);
         if let Some(c) = camera {
@@ -98,16 +109,26 @@ struct Tiff<'a> {
 impl Tiff<'_> {
     fn u16(&self, at: usize) -> Option<u16> {
         let b: [u8; 2] = self.d.get(at..at.checked_add(2)?)?.try_into().ok()?;
-        Some(if self.little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+        Some(if self.little {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        })
     }
     fn u32(&self, at: usize) -> Option<u32> {
         let b: [u8; 4] = self.d.get(at..at.checked_add(4)?)?.try_into().ok()?;
-        Some(if self.little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+        Some(if self.little {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
     }
     /// The position of the entry for `tag` in the directory at `ifd`.
     fn find(&self, ifd: usize, tag: u16) -> Option<usize> {
         let n = self.u16(ifd)? as usize;
-        (0..n).map(|i| ifd + 2 + i * 12).find(|&e| self.u16(e) == Some(tag))
+        (0..n)
+            .map(|i| ifd + 2 + i * 12)
+            .find(|&e| self.u16(e) == Some(tag))
     }
     /// The text of an ASCII entry, without its closing NULs and spaces.
     fn text(&self, ifd: usize, tag: u16) -> Option<String> {
@@ -116,9 +137,15 @@ impl Tiff<'_> {
             return None;
         }
         let n = self.u32(e + 4)? as usize;
-        let at = if n <= 4 { e + 8 } else { self.u32(e + 8)? as usize };
+        let at = if n <= 4 {
+            e + 8
+        } else {
+            self.u32(e + 8)? as usize
+        };
         let b = self.d.get(at..at.checked_add(n)?)?;
-        let s = String::from_utf8_lossy(b).trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string();
+        let s = String::from_utf8_lossy(b)
+            .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+            .to_string();
         (!s.is_empty()).then_some(s)
     }
 }
@@ -132,7 +159,9 @@ fn exif_fields(raw: &[u8]) -> (Option<String>, Option<String>) {
         _ => return (None, None),
     };
     let t = Tiff { d: raw, little };
-    let Some(ifd0) = t.u32(4).map(|v| v as usize) else { return (None, None) };
+    let Some(ifd0) = t.u32(4).map(|v| v as usize) else {
+        return (None, None);
+    };
     let camera = t.text(ifd0, 0x0110);
     let taken = t
         .find(ifd0, 0x8769)
@@ -166,7 +195,10 @@ fn audio(f: &mut File, len: u64, path: &Path) -> Option<Audio> {
     if &magic == b"fLaC" {
         return flac(f);
     }
-    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
     if matches!(ext.as_str(), "mp3" | "mp2") {
         return mp3(f, start, len);
     }
@@ -218,8 +250,14 @@ fn wav(f: &mut File, len: u64) -> Option<Audio> {
     if rate == 0 || channels == 0 {
         return None;
     }
-    let secs = data.filter(|_| per_sec > 0).map(|d| d as f64 / per_sec as f64);
-    Some(Audio { secs, rate, channels })
+    let secs = data
+        .filter(|_| per_sec > 0)
+        .map(|d| d as f64 / per_sec as f64);
+    Some(Audio {
+        secs,
+        rate,
+        channels,
+    })
 }
 
 /// FLAC: the STREAMINFO block, always the first, holds the rate, the channels and the number of samples.
@@ -232,13 +270,18 @@ fn flac(f: &mut File) -> Option<Audio> {
     let si = &b[4..];
     let rate = (si[10] as u32) << 12 | (si[11] as u32) << 4 | (si[12] as u32) >> 4;
     let channels = ((si[12] >> 1) & 7) as u32 + 1;
-    let total = ((si[13] & 0x0f) as u64) << 32 | u32::from_be_bytes([si[14], si[15], si[16], si[17]]) as u64;
+    let total = ((si[13] & 0x0f) as u64) << 32
+        | u32::from_be_bytes([si[14], si[15], si[16], si[17]]) as u64;
     if rate == 0 {
         return None;
     }
     // (0 samples: the encoder did not know the length)
     let secs = (total > 0).then(|| total as f64 / rate as f64);
-    Some(Audio { secs, rate, channels })
+    Some(Audio {
+        secs,
+        rate,
+        channels,
+    })
 }
 
 /// One MPEG audio frame header.
@@ -273,20 +316,33 @@ fn frame(b: &[u8]) -> Option<Frame> {
     }
     let mpeg1 = version == 3;
     const V1: [[u32; 15]; 3] = [
-        [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
-        [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
-        [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+        [
+            0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
+        ],
+        [
+            0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+        ],
+        [
+            0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+        ],
     ];
     const V2: [[u32; 15]; 2] = [
-        [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+        [
+            0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
+        ],
         [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
     ];
-    let kbps = if mpeg1 { V1[layer as usize - 1][bi] } else { V2[(layer != 1) as usize][bi] };
-    let rate = [44100, 48000, 32000][ri] >> match version {
-        3 => 0,
-        2 => 1,
-        _ => 2,
+    let kbps = if mpeg1 {
+        V1[layer as usize - 1][bi]
+    } else {
+        V2[(layer != 1) as usize][bi]
     };
+    let rate = [44100, 48000, 32000][ri]
+        >> match version {
+            3 => 0,
+            2 => 1,
+            _ => 2,
+        };
     let samples = match layer {
         1 => 384,
         3 if !mpeg1 => 576,
@@ -294,7 +350,15 @@ fn frame(b: &[u8]) -> Option<Frame> {
     };
     let pad = ((h >> 9) & 1) as usize * if layer == 1 { 4 } else { 1 };
     let len = (samples as usize / 8) * kbps as usize * 1000 / rate as usize + pad;
-    Some(Frame { mpeg1, layer, bitrate: kbps * 1000, rate, mono: (h >> 6) & 3 == 3, len, samples })
+    Some(Frame {
+        mpeg1,
+        layer,
+        bitrate: kbps * 1000,
+        rate,
+        mono: (h >> 6) & 3 == 3,
+        len,
+        samples,
+    })
 }
 
 /// MP3: the first frame gives the rate and the channels; the length comes from its Xing/Info or VBRI note (a variable bit rate
@@ -307,7 +371,8 @@ fn mp3(f: &mut File, start: u64, len: u64) -> Option<Audio> {
     let (at, fr) = (0..buf.len().saturating_sub(4)).find_map(|i| {
         let fr = frame(&buf[i..])?;
         let next = buf.get(i + fr.len..).and_then(frame);
-        (next.is_some_and(|n| n.rate == fr.rate && n.layer == fr.layer) || i + fr.len >= buf.len()).then_some((i, fr))
+        (next.is_some_and(|n| n.rate == fr.rate && n.layer == fr.layer) || i + fr.len >= buf.len())
+            .then_some((i, fr))
     })?;
     let side = match (fr.mpeg1, fr.mono) {
         (true, false) => 32,
@@ -319,10 +384,16 @@ fn mp3(f: &mut File, start: u64, len: u64) -> Option<Audio> {
         let x = at + 4 + side;
         let flags = u32::from_be_bytes(buf.get(x + 4..x + 8)?.try_into().ok()?);
         // (bit 0: the note counts the frames)
-        if flags & 1 != 0 { buf.get(x + 8..x + 12).map(|b| u32::from_be_bytes(b.try_into().unwrap_or_default())) } else { None }
+        if flags & 1 != 0 {
+            buf.get(x + 8..x + 12)
+                .map(|b| u32::from_be_bytes(b.try_into().unwrap_or_default()))
+        } else {
+            None
+        }
     } else if note(4 + 32) == Some(b"VBRI") {
         let x = at + 4 + 32;
-        buf.get(x + 14..x + 18).map(|b| u32::from_be_bytes(b.try_into().unwrap_or_default()))
+        buf.get(x + 14..x + 18)
+            .map(|b| u32::from_be_bytes(b.try_into().unwrap_or_default()))
     } else {
         None
     };
@@ -330,7 +401,11 @@ fn mp3(f: &mut File, start: u64, len: u64) -> Option<Audio> {
         Some(n) => n as f64 * fr.samples as f64 / fr.rate as f64,
         None => len.saturating_sub(start + at as u64) as f64 * 8.0 / fr.bitrate as f64,
     };
-    Some(Audio { secs: Some(secs), rate: fr.rate, channels: if fr.mono { 1 } else { 2 } })
+    Some(Audio {
+        secs: Some(secs),
+        rate: fr.rate,
+        channels: if fr.mono { 1 } else { 2 },
+    })
 }
 
 #[cfg(test)]
@@ -364,14 +439,34 @@ mod tests {
     #[test]
     fn a_picture_gives_its_size_and_bit_depth() {
         let mut png = Vec::new();
-        image::RgbaImage::new(3, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
-        assert_eq!(props("a.png", &png), vec![("Boyutlar", "3 × 2".to_string()), ("Bit derinliği", "32".to_string())]);
+        image::RgbaImage::new(3, 2)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(
+            props("a.png", &png),
+            vec![
+                ("Boyutlar", "3 × 2".to_string()),
+                ("Bit derinliği", "32".to_string())
+            ]
+        );
     }
 
     /// A TIFF structure with the camera in the first directory and the time taken in the EXIF one, in either byte order.
     fn exif(little: bool) -> Vec<u8> {
-        let w16 = |v: u16| if little { v.to_le_bytes() } else { v.to_be_bytes() };
-        let w32 = |v: u32| if little { v.to_le_bytes() } else { v.to_be_bytes() };
+        let w16 = |v: u16| {
+            if little {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            }
+        };
+        let w32 = |v: u32| {
+            if little {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            }
+        };
         let model = b"Pixel 8\0";
         let date = b"2024:05:01 14:32:10\0";
         let mut d = Vec::new();
@@ -406,7 +501,11 @@ mod tests {
     #[test]
     fn the_camera_and_the_time_taken_come_from_the_exif_note() {
         for little in [true, false] {
-            assert_eq!(exif_fields(&exif(little)), (Some("Pixel 8".into()), Some("2024-05-01 14:32".into())), "little = {little}");
+            assert_eq!(
+                exif_fields(&exif(little)),
+                (Some("Pixel 8".into()), Some("2024-05-01 14:32".into())),
+                "little = {little}"
+            );
         }
         // cut short anywhere, or not a TIFF at all: nothing, and no panic
         let full = exif(true);
@@ -428,7 +527,14 @@ mod tests {
         w.extend_from_slice(b"data");
         w.extend_from_slice(&64000u32.to_le_bytes());
         w.resize(w.len() + 64000, 0);
-        assert_eq!(props("a.wav", &w), vec![("Süre", "00:00:02".into()), ("Örnekleme", "8 kHz".into()), ("Kanal", "2".into())]);
+        assert_eq!(
+            props("a.wav", &w),
+            vec![
+                ("Süre", "00:00:02".into()),
+                ("Örnekleme", "8 kHz".into()),
+                ("Kanal", "2".into())
+            ]
+        );
     }
 
     #[test]
@@ -446,7 +552,14 @@ mod tests {
         si[13] = 0xf0 | ((total >> 32) & 15) as u8;
         si[14..18].copy_from_slice(&(total as u32).to_be_bytes());
         b.extend_from_slice(&si);
-        assert_eq!(props("a.flac", &b), vec![("Süre", "00:01:05".into()), ("Örnekleme", "44.1 kHz".into()), ("Kanal", "2".into())]);
+        assert_eq!(
+            props("a.flac", &b),
+            vec![
+                ("Süre", "00:01:05".into()),
+                ("Örnekleme", "44.1 kHz".into()),
+                ("Kanal", "2".into())
+            ]
+        );
     }
 
     /// MPEG-1 Layer III, 128 kbit/s, 44.1 kHz, stereo: 417-byte frames.
@@ -470,7 +583,14 @@ mod tests {
         assert_eq!(frame(&[0xff, 0xfb, 0x90, 0x00]).map(|f| f.len), Some(417));
         // 300 frames of 417 bytes at 128 kbit/s: 7.8 s
         let b = mp3_frames(300, None);
-        assert_eq!(props("a.mp3", &b), vec![("Süre", "00:00:08".into()), ("Örnekleme", "44.1 kHz".into()), ("Kanal", "2".into())]);
+        assert_eq!(
+            props("a.mp3", &b),
+            vec![
+                ("Süre", "00:00:08".into()),
+                ("Örnekleme", "44.1 kHz".into()),
+                ("Kanal", "2".into())
+            ]
+        );
     }
 
     #[test]
@@ -495,7 +615,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rf-props-fifo-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("song.mp3");
-        let c = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str())).unwrap();
+        let c =
+            std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str())).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         // (a plain open would wait here for a writer that never comes)
         let out = media_props(&p);

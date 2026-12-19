@@ -86,8 +86,13 @@ pub(super) fn at_screen(at: Option<(i32, i32)>, cx: &App) -> bool {
 /// [`at_screen`] for the islands of one kind: what a launcher dragged out of the left island is let go over is the middle one.
 fn island_at_screen(kind: Kind, at: Option<(i32, i32)>, cx: &App) -> bool {
     super::host::dock_monitors(cx).into_iter().any(|(mon, _)| {
-        let Some((_, hwnd)) = super::host::island_window_on(mon, kind, cx) else { return false };
-        rf_win::dock::startdrag::dropped_on_island(at, super::host::visible_glass_rect_on(mon, kind, cx)) && !rf_win::window::other_window_at_cursor(hwnd)
+        let Some((_, hwnd)) = super::host::island_window_on(mon, kind, cx) else {
+            return false;
+        };
+        rf_win::dock::startdrag::dropped_on_island(
+            at,
+            super::host::visible_glass_rect_on(mon, kind, cx),
+        ) && !rf_win::window::other_window_at_cursor(hwnd)
     })
 }
 
@@ -98,7 +103,11 @@ const PIN_START_GAP: f32 = plan::WEATHER_GAP;
 
 /// What `n` launchers add to the island's width.
 pub(super) fn pins_extra(n: usize) -> f32 {
-    if n == 0 { 0.0 } else { PIN_START_GAP + n as f32 * PIN + (n - 1) as f32 * PIN_GAP }
+    if n == 0 {
+        0.0
+    } else {
+        PIN_START_GAP + n as f32 * PIN + (n - 1) as f32 * PIN_GAP
+    }
 }
 
 /// The island's width with `pins` launchers at its right end, on the home dock and on the others alike (issue 3072).
@@ -111,11 +120,20 @@ fn island_width(base: f32, pins: usize) -> f32 {
 fn pin_boxes_from(base: f32, pins: usize) -> Vec<[f32; 4]> {
     let x0 = base - plan::SIDE_PAD + PIN_START_GAP;
     let y = (rf_win::dock::layout::SIDE_HEIGHT - PIN) / 2.0;
-    (0..pins).map(|i| [x0 + i as f32 * (PIN + PIN_GAP), y, PIN, PIN]).collect()
+    (0..pins)
+        .map(|i| [x0 + i as f32 * (PIN + PIN_GAP), y, PIN, PIN])
+        .collect()
 }
 
 impl LeftIsland {
-    pub fn new(glass: Rc<RefCell<IslandGlass>>, mon: MonId, city: &str, location: bool, content: Content, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        glass: Rc<RefCell<IslandGlass>>,
+        mon: MonId,
+        city: &str,
+        location: bool,
+        content: Content,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut me = LeftIsland {
             glass,
             mon,
@@ -125,7 +143,11 @@ impl LeftIsland {
             weather: None,
             condition_room: true,
             weather_gen: 0,
-            reported: if mon.is_home() { plan::left_width(None) } else { plan::left_width_secondary(content.search) },
+            reported: if mon.is_home() {
+                plan::left_width(None)
+            } else {
+                plan::left_width_secondary(content.search)
+            },
             button: StartButton::new(),
             t0: Instant::now(),
             pins_n: 0,
@@ -166,16 +188,34 @@ impl LeftIsland {
     /// the screen): once the pointer has moved the launcher is in the hand, its picture follows the pointer
     /// (`rf_win::dock::ghost`), the middle island lights up under it, and letting go over that island makes the app a pin there
     /// again. Escape, or letting go anywhere else, puts it back. Not with "Lock the icons" on.
-    fn launcher_pressed(&mut self, app: rf_win::dock::DockApp, picture: Option<std::sync::Arc<RenderImage>>, cx: &mut Context<Self>) {
+    fn launcher_pressed(
+        &mut self,
+        app: rf_win::dock::DockApp,
+        picture: Option<std::sync::Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
         self.swallow_click = false;
-        if cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_lock_icons) {
+        if cx
+            .try_global::<crate::settings::Settings>()
+            .is_some_and(|s| s.dock_lock_icons)
+        {
             return;
         }
-        let Some(from) = rf_win::dock::panel::cursor() else { return };
-        self.carry = Some(Carry { app, picture, from, moving: false, ghost: None });
+        let Some(from) = rf_win::dock::panel::cursor() else {
+            return;
+        };
+        self.carry = Some(Carry {
+            app,
+            picture,
+            from,
+            moving: false,
+            ghost: None,
+        });
         self.carry_watch = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
                 if !matches!(this.update(cx, |me, cx| me.carry_tick(cx)), Ok(true)) {
                     break;
                 }
@@ -185,7 +225,9 @@ impl LeftIsland {
 
     /// One look at the pointer while a launcher is pressed or in the hand. False: it is over.
     fn carry_tick(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(c) = self.carry.as_mut() else { return false };
+        let Some(c) = self.carry.as_mut() else {
+            return false;
+        };
         let at = rf_win::dock::panel::cursor();
         if rf_win::dock::dragkeys::escape_down() {
             self.end_carry(false, cx);
@@ -205,13 +247,24 @@ impl LeftIsland {
             self.swallow_click = true;
             c.ghost = c.picture.as_ref().and_then(|img| {
                 let size = img.size(0);
-                img.as_bytes(0).and_then(|px| rf_win::dock::ghost::Ghost::show(px, size.width.0 as u32, size.height.0 as u32, at))
+                img.as_bytes(0).and_then(|px| {
+                    rf_win::dock::ghost::Ghost::show(
+                        px,
+                        size.width.0 as u32,
+                        size.height.0 as u32,
+                        at,
+                    )
+                })
             });
         } else if let Some(g) = &c.ghost {
             g.move_to(at);
         }
         // the middle island is where it can go: outlined from the first step, lit when the pointer is over it
-        super::drop_hint::show(super::drop_hint::hint(true, island_at_screen(Kind::Middle, Some(at), cx)), super::drop_hint::Hint::Off, cx);
+        super::drop_hint::show(
+            super::drop_hint::hint(true, island_at_screen(Kind::Middle, Some(at), cx)),
+            super::drop_hint::Hint::Off,
+            cx,
+        );
         true
     }
 
@@ -242,16 +295,27 @@ impl LeftIsland {
 
     /// The condition in words, when there is weather and the display has room for the line.
     fn condition_text(&self) -> Option<&'static str> {
-        self.weather.filter(|_| self.condition_room).and_then(|o| weather_text::code_label(o.code))
+        self.weather
+            .filter(|_| self.condition_room)
+            .and_then(|o| weather_text::code_label(o.code))
     }
 
     /// Works out whether the display has room for the condition line (told by the host's last layout). True when that changed, so the
     /// island's width has to be reported again.
     fn sync_room(&mut self, cx: &App) -> bool {
         let Some(o) = self.weather else { return false };
-        let Some(label) = weather_text::code_label(o.code) else { return false };
-        let Some((display, right, middle)) = super::host::weather_room(cx) else { return false };
-        let fits = plan::condition_line_fits(display, right, middle, plan::left_width_lines(Some(&o.text()), Some(label)));
+        let Some(label) = weather_text::code_label(o.code) else {
+            return false;
+        };
+        let Some((display, right, middle)) = super::host::weather_room(cx) else {
+            return false;
+        };
+        let fits = plan::condition_line_fits(
+            display,
+            right,
+            middle,
+            plan::left_width_lines(Some(&o.text()), Some(label)),
+        );
         std::mem::replace(&mut self.condition_room, fits) != fits
     }
 
@@ -260,8 +324,11 @@ impl LeftIsland {
     }
 
     fn sync_hover_grow(&mut self, cx: &App) {
-        let grow = cx.try_global::<crate::settings::Settings>().is_none_or(|s| start_hover_grows(s.dock_magnify));
-        self.button.set_hover_grow(grow, self.now_ms(), crate::settings::animations());
+        let grow = cx
+            .try_global::<crate::settings::Settings>()
+            .is_none_or(|s| start_hover_grows(s.dock_magnify));
+        self.button
+            .set_hover_grow(grow, self.now_ms(), crate::settings::animations());
     }
 
     /// Where the pointer is now relative to the logo (told by the probe in `render` on every mouse move and when the pointer leaves
@@ -307,7 +374,9 @@ impl LeftIsland {
 
     /// Opens the dock's glass context menu anchored at the current cursor X position.
     fn open_glass_menu(&self, cx: &mut App) {
-        let Some((x, _)) = rf_win::dock::panel::cursor() else { return };
+        let Some((x, _)) = rf_win::dock::panel::cursor() else {
+            return;
+        };
         super::island_menu::open(
             super::island_menu::MenuRequest {
                 kind: Kind::Left,
@@ -365,15 +434,32 @@ impl LeftIsland {
         let point = if vertical { (point.1, point.0) } else { point };
         let controls = if vertical {
             let mut c = super::empty::left_controls_secondary(Search::Button);
-            let start = self.wanted_length(cx) - plan::SIDE_PAD - pins_extra(self.pins_n) + PIN_START_GAP;
-            c.extend((0..self.pins_n).map(|i| [start + i as f32 * (PIN + PIN_GAP), (rf_win::dock::layout::SIDE_HEIGHT - PIN) / 2.0, PIN, PIN]));
+            let start =
+                self.wanted_length(cx) - plan::SIDE_PAD - pins_extra(self.pins_n) + PIN_START_GAP;
+            c.extend((0..self.pins_n).map(|i| {
+                [
+                    start + i as f32 * (PIN + PIN_GAP),
+                    (rf_win::dock::layout::SIDE_HEIGHT - PIN) / 2.0,
+                    PIN,
+                    PIN,
+                ]
+            }));
             c
         } else {
-            let mut c = if self.mon.is_home() { super::empty::left_controls() } else { super::empty::left_controls_secondary(self.search) };
+            let mut c = if self.mon.is_home() {
+                super::empty::left_controls()
+            } else {
+                super::empty::left_controls_secondary(self.search)
+            };
             c.extend(self.pin_boxes());
             c
         };
-        super::empty::side_is_empty(self.wanted_length(cx), super::host::side_height_on(self.mon, cx), &controls, point)
+        super::empty::side_is_empty(
+            self.wanted_length(cx),
+            super::host::side_height_on(self.mon, cx),
+            &controls,
+            point,
+        )
     }
 
     /// Tells the host the width the content needs now. Also while the Start panel is grown out of this island: the row stays as it is
@@ -386,11 +472,22 @@ impl LeftIsland {
     }
 
     fn wanted_length(&self, cx: &App) -> f32 {
-        if !super::host::vertical(cx) { return self.width(); }
+        if !super::host::vertical(cx) {
+            return self.width();
+        }
         let search = plan::shown_search(self.search).is_some();
-        2.0 * plan::SIDE_PAD + plan::LOGO
-            + if search { plan::LOGO_GAP + plan::SEARCH_BUTTON } else { 0.0 }
-            + if self.weather.is_some() { plan::WEATHER_GAP + 36.0 } else { 0.0 }
+        2.0 * plan::SIDE_PAD
+            + plan::LOGO
+            + if search {
+                plan::LOGO_GAP + plan::SEARCH_BUTTON
+            } else {
+                0.0
+            }
+            + if self.weather.is_some() {
+                plan::WEATHER_GAP + 36.0
+            } else {
+                0.0
+            }
             + pins_extra(self.pins_n)
     }
 
@@ -439,7 +536,10 @@ impl LeftIsland {
             loop {
                 // Still the city the user wants? Checked before every request, also after the long wait: a city that was cleared or
                 // changed while this task slept must not cost one more request.
-                if !matches!(this.update(cx, |me, _| me.weather_gen == generation), Ok(true)) {
+                if !matches!(
+                    this.update(cx, |me, _| me.weather_gen == generation),
+                    Ok(true)
+                ) {
                     break;
                 }
                 // the requests block (and so does Windows' answer about the position): a worker thread; the feed comes back with what it holds
@@ -451,9 +551,14 @@ impl LeftIsland {
                     })
                     .await;
                 feed = back;
-                failures = if matches!(outcome, Outcome::Failed) { failures + 1 } else { 0 };
+                failures = if matches!(outcome, Outcome::Failed) {
+                    failures + 1
+                } else {
+                    0
+                };
                 let observation = outcome.observation();
-                let keep = plan::keeps_last_reading(location, &outcome, good_at.map(|t| t.elapsed()));
+                let keep =
+                    plan::keeps_last_reading(location, &outcome, good_at.map(|t| t.elapsed()));
                 if observation.is_some() {
                     good_at = Some(Instant::now());
                 }
@@ -472,7 +577,9 @@ impl LeftIsland {
                 if !matches!(alive, Ok(true)) {
                     break;
                 }
-                cx.background_executor().timer(plan::next_weather_refresh(&outcome, failures)).await;
+                cx.background_executor()
+                    .timer(plan::next_weather_refresh(&outcome, failures))
+                    .await;
             }
         })
         .detach();
@@ -500,7 +607,6 @@ fn picture_icon(p: WeatherPicture) -> L {
     }
 }
 
-
 /// Follows the pointer over the logo's `bounds` for the frame being painted: every mouse move says whether it is inside, and the
 /// pointer leaving the window says it is not. Mouse capture while a button is down keeps the moves coming from outside the window.
 fn pointer_probe(me: Entity<LeftIsland>, bounds: Bounds<Pixels>, window: &mut Window) {
@@ -522,7 +628,9 @@ fn pointer_probe(me: Entity<LeftIsland>, bounds: Bounds<Pixels>, window: &mut Wi
 /// delivers non-left mouse clicks too, so controls that also handle a right click must ignore them (issue 3470).
 fn is_left_click(ev: &ClickEvent) -> bool {
     match ev {
-        ClickEvent::Mouse(click) => click.down.button == MouseButton::Left && click.up.button == MouseButton::Left,
+        ClickEvent::Mouse(click) => {
+            click.down.button == MouseButton::Left && click.up.button == MouseButton::Left
+        }
         ClickEvent::Keyboard(_) => true,
         ClickEvent::Touch(click) => !click.long_press,
     }
@@ -540,7 +648,8 @@ pub(super) fn press_start(mon: MonId, cx: &mut App) {
 
 /// Whether the logo and the search field open our own Start panel (the setting "rustyfiles Başlat menüsünü kullan"; on by default).
 fn own_start(cx: &App) -> bool {
-    cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_own_start)
+    cx.try_global::<crate::settings::Settings>()
+        .is_none_or(|s| s.dock_own_start)
 }
 
 /// Whether hovering the Start logo grows it: follows the dock's magnification strength so both `Off` and `Highlight` keep it still (#3368).
@@ -551,13 +660,19 @@ fn start_hover_grows(magnify: crate::settings::DockMagnify) -> bool {
 /// The island's small text: the toolkit's own `text_sm` at the default size (so the default dock is exactly what it was, whatever
 /// that style's value is), and 14 dock units times the size factor at any other size.
 fn text_14<E: Styled>(el: E, k: f32) -> E {
-    if k == 1.0 { el.text_sm() } else { el.text_size(px(14. * k)) }
+    if k == 1.0 {
+        el.text_sm()
+    } else {
+        el.text_size(px(14. * k))
+    }
 }
 
 impl LeftIsland {
     fn sync_custom_icon(&mut self, path: &str, px_size: u32, cx: &mut Context<Self>) {
         let trimmed = path.trim();
-        let is_svg = std::path::Path::new(trimmed).extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+        let is_svg = std::path::Path::new(trimmed)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
         let key_px = if is_svg { px_size.clamp(24, 256) } else { 0 };
         if self.custom_icon_key.0 == trimmed && self.custom_icon_key.1 == key_px {
             return;
@@ -576,7 +691,10 @@ impl LeftIsland {
         let path_owned = trimmed.to_string();
         let decode_px = px_size.clamp(24, 256);
         cx.spawn(async move |this, cx| {
-            let media = cx.background_executor().spawn(async move { start_button::load_custom_icon_media(&path_owned, decode_px) }).await;
+            let media = cx
+                .background_executor()
+                .spawn(async move { start_button::load_custom_icon_media(&path_owned, decode_px) })
+                .await;
             let _ = this.update(cx, |me, cx| {
                 if me.custom_icon_gen == seq {
                     me.custom_icon = media;
@@ -591,7 +709,9 @@ impl LeftIsland {
 impl Render for LeftIsland {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // only the island whose Start panel is open shows what is typed in it (the others keep their word)
-        let typed = (super::host::active(cx) == self.mon).then(|| super::panel::typed_text(cx)).flatten();
+        let typed = (super::host::active(cx) == self.mon)
+            .then(|| super::panel::typed_text(cx))
+            .flatten();
         let (pal, fallback) = super::host::frame_palette(&self.glass, window);
         let pressed = pal.pressed_fill().hsla();
         // (a button held down on the search field: a plate stronger than the hover's, so that the press can be seen)
@@ -608,7 +728,9 @@ impl Render for LeftIsland {
         }
         // a layout that changed the display's room (a monitor, a size) may take the condition line away or give it back: the width is
         // reported again from a task, never from inside this render
-        if self.sync_room(cx) | self.sync_content(cx) || (self.wanted_length(cx) - self.reported).abs() > 0.5 {
+        if self.sync_room(cx) | self.sync_content(cx)
+            || (self.wanted_length(cx) - self.reported).abs() > 0.5
+        {
             cx.spawn(async move |this, cx| {
                 let _ = this.update(cx, |me, cx| me.report_width(cx));
             })
@@ -632,8 +754,12 @@ impl Render for LeftIsland {
         let mon = self.mon;
         let logo_glass = self.glass.clone();
         let vertical = super::host::vertical(cx);
-        let start_icon_path = cx.try_global::<crate::settings::Settings>().map(|s| s.dock_start_icon.clone()).unwrap_or_default();
-        let icon_px = ((plan::LOGO * k * scale_factor * start_button::OVERSHOOT).ceil() as u32).clamp(24, 256);
+        let start_icon_path = cx
+            .try_global::<crate::settings::Settings>()
+            .map(|s| s.dock_start_icon.clone())
+            .unwrap_or_default();
+        let icon_px = ((plan::LOGO * k * scale_factor * start_button::OVERSHOOT).ceil() as u32)
+            .clamp(24, 256);
         self.sync_custom_icon(&start_icon_path, icon_px, cx);
         let logo_el = if let Some(media) = self.custom_icon.as_ref() {
             let (img, next_ms) = if crate::settings::animations() {
@@ -646,7 +772,9 @@ impl Render for LeftIsland {
             {
                 self.icon_timer_armed = true;
                 cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(Duration::from_millis(wait_ms.clamp(16, 2000))).await;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(wait_ms.clamp(16, 2000)))
+                        .await;
                     let _ = this.update(cx, |me, cx| {
                         me.icon_timer_armed = false;
                         cx.notify();
@@ -656,7 +784,14 @@ impl Render for LeftIsland {
             }
             start_button::custom_logo(img.clone(), frames, k, scale_factor).into_any_element()
         } else {
-            start_button::logo(frames, k, scale_factor, pal.mix, crate::seasonal::on_dock(cx)).into_any_element()
+            start_button::logo(
+                frames,
+                k,
+                scale_factor,
+                pal.mix,
+                crate::seasonal::on_dock(cx),
+            )
+            .into_any_element()
         };
         let logo = div()
             .id("dock-logo")
@@ -667,8 +802,18 @@ impl Render for LeftIsland {
             .justify_center()
             .cursor_pointer()
             .child(logo_el)
-            .child(canvas(|_, _, _| (), move |bounds, _, window, _| pointer_probe(me, bounds, window)).absolute().size_full())
-            .on_mouse_down(MouseButton::Left, cx.listener(|me, _, _, cx| me.logo_press(cx)))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| pointer_probe(me, bounds, window),
+                )
+                .absolute()
+                .size_full(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|me, _, _, cx| me.logo_press(cx)),
+            )
             // A right click opens the Start button's own menu of system tools in a standalone pop-up window (issue 156).
             .on_mouse_up(MouseButton::Right, move |ev: &MouseUpEvent, _, cx| {
                 // Shift+Right-click anywhere on the island opens the dock's own menu instead of Start's.
@@ -678,8 +823,14 @@ impl Render for LeftIsland {
                 cx.stop_propagation();
                 super::sys_menu::open(mon, logo_glass.clone(), cx);
             })
-            .on_mouse_up(MouseButton::Left, cx.listener(|me, _, _, cx| me.logo_release(true, cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|me, _, _, cx| me.logo_release(false, cx)))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|me, _, _, cx| me.logo_release(true, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|me, _, _, cx| me.logo_release(false, cx)),
+            )
             // the user's click is the only thing that ever sends the Windows key (and only when our own Start is switched off);
             // right-clicking the logo opens `sys_menu` above, so ignore non-left clicks here (issue 3470)
             .on_click(move |ev, _, cx| {
@@ -694,65 +845,109 @@ impl Render for LeftIsland {
         // (issue 907: "Start only on the main screen" leaves the button off the other screens' docks, the vertical dock aside)
         let show_logo = vertical || self.mon.is_home() || plan::secondary_logo(shown);
         let button = vertical || shown == Some(Search::Button);
-        let search = shown.is_some().then(|| h_flex()
-            .id("dock-search")
-            .when(!vertical && show_logo, |d| d.ml(px(plan::LOGO_GAP * k)))
-            .when(vertical, |d| d.mt(px(plan::LOGO_GAP * k)))
-            .w(px(if button { plan::SEARCH_BUTTON } else { plan::SEARCH_W } * k))
-            .h(px(if button { plan::SEARCH_BUTTON } else { plan::SEARCH_H } * k))
-            .when(!button, |d| d.px(px(plan::FIELD_PAD_X * k)).gap(px(plan::FIELD_GAP * k)))
-            .items_center()
-            .when(button, |d| d.justify_center())
-            .rounded_full()
-            .bg(pal.field_fill().hsla())
-            .relative()
-            // the New Year's frost (seasonal.rs)
-            .when(crate::seasonal::on_dock(cx), |d| d.child(crate::seasonal::frost(if button { plan::SEARCH_BUTTON } else { plan::SEARCH_H } * k / 2.0, pal.mix < 0.5)))
-            // (away: the panel's field stands in its place, same size, same look, with the keyboard; this one keeps its room, so the
-            // weather does not move, and takes the press for the panel's field, which lies under this window: the text cursor over it,
-            // and a press gives the keyboard to the panel's field and does not close the panel)
-            .when(field_hidden, |d| {
-                d.opacity(0.0)
-                    .cursor_text()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| super::panel::focus_start_field(cx))
-                    .on_mouse_down(MouseButton::Right, |ev, window, cx| {
-                        cx.stop_propagation();
-                        let pos = window.bounds().origin + ev.position;
-                        cx.defer(move |cx| super::panel::start_field_context_menu(pos, cx));
+        let search = shown.is_some().then(|| {
+            h_flex()
+                .id("dock-search")
+                .when(!vertical && show_logo, |d| d.ml(px(plan::LOGO_GAP * k)))
+                .when(vertical, |d| d.mt(px(plan::LOGO_GAP * k)))
+                .w(px(if button {
+                    plan::SEARCH_BUTTON
+                } else {
+                    plan::SEARCH_W
+                } * k))
+                .h(px(if button {
+                    plan::SEARCH_BUTTON
+                } else {
+                    plan::SEARCH_H
+                } * k))
+                .when(!button, |d| {
+                    d.px(px(plan::FIELD_PAD_X * k)).gap(px(plan::FIELD_GAP * k))
+                })
+                .items_center()
+                .when(button, |d| d.justify_center())
+                .rounded_full()
+                .bg(pal.field_fill().hsla())
+                .relative()
+                // the New Year's frost (seasonal.rs)
+                .when(crate::seasonal::on_dock(cx), |d| {
+                    d.child(crate::seasonal::frost(
+                        if button {
+                            plan::SEARCH_BUTTON
+                        } else {
+                            plan::SEARCH_H
+                        } * k
+                            / 2.0,
+                        pal.mix < 0.5,
+                    ))
+                })
+                // (away: the panel's field stands in its place, same size, same look, with the keyboard; this one keeps its room, so the
+                // weather does not move, and takes the press for the panel's field, which lies under this window: the text cursor over it,
+                // and a press gives the keyboard to the panel's field and does not close the panel)
+                .when(field_hidden, |d| {
+                    d.opacity(0.0)
+                        .cursor_text()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            super::panel::focus_start_field(cx)
+                        })
+                        .on_mouse_down(MouseButton::Right, |ev, window, cx| {
+                            cx.stop_propagation();
+                            let pos = window.bounds().origin + ev.position;
+                            cx.defer(move |cx| super::panel::start_field_context_menu(pos, cx));
+                        })
+                })
+                .when(!field_hidden, |d| {
+                    d.cursor_pointer()
+                        .hover(move |s| s.bg(pressed))
+                        .active(move |s| s.bg(plate))
+                })
+                .child(
+                    Icon::new(L::Search)
+                        .size(px(plan::FIELD_ICON * k))
+                        .flex_shrink_0()
+                        .text_color(secondary),
+                )
+                // what is being typed in the panel above is shown here too; the panel's own field takes the keys (this window is never
+                // activated, so it cannot)
+                .when(!button, |d| {
+                    d.child(match typed {
+                        Some(text) => text_14(div().flex_1().min_w_0().truncate(), k).child(text),
+                        None => text_14(div(), k).text_color(secondary).child(t!("Ara")),
                     })
-            })
-            .when(!field_hidden, |d| d.cursor_pointer().hover(move |s| s.bg(pressed)).active(move |s| s.bg(plate)))
-            .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).flex_shrink_0().text_color(secondary))
-            // what is being typed in the panel above is shown here too; the panel's own field takes the keys (this window is never
-            // activated, so it cannot)
-            .when(!button, |d| {
-                d.child(match typed {
-                    Some(text) => text_14(div().flex_1().min_w_0().truncate(), k).child(text),
-                    None => text_14(div(), k).text_color(secondary).child(t!("Ara")),
                 })
-            })
-            .when(!field_hidden, |d| {
-                d.on_click(move |ev, _, cx| {
-                    if !is_left_click(ev) {
-                        return;
-                    }
-                    // (HyperSearch when the setting says so: issue 41)
-                    if own_start(cx) && !cx.global::<crate::settings::Settings>().dock_search_hypersearch {
-                        super::panel::toggle_start_on(mon, cx);
-                    } else {
-                        super::actions::open_quick_search();
-                    }
+                .when(!field_hidden, |d| {
+                    d.on_click(move |ev, _, cx| {
+                        if !is_left_click(ev) {
+                            return;
+                        }
+                        // (HyperSearch when the setting says so: issue 41)
+                        if own_start(cx)
+                            && !cx
+                                .global::<crate::settings::Settings>()
+                                .dock_search_hypersearch
+                        {
+                            super::panel::toggle_start_on(mon, cx);
+                        } else {
+                            super::actions::open_quick_search();
+                        }
+                    })
+                    // The search pill is a button (not a text input while Start is closed), so right-clicking it offers an easy
+                    // target for the dock's context menu without needing to aim at the narrow edge padding.
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(|me, _, _, cx| {
+                            cx.stop_propagation();
+                            me.open_glass_menu(cx);
+                        }),
+                    )
                 })
-                // The search pill is a button (not a text input while Start is closed), so right-clicking it offers an easy
-                // target for the dock's context menu without needing to aim at the narrow edge padding.
-                .on_mouse_up(MouseButton::Right, cx.listener(|me, _, _, cx| {
-                    cx.stop_propagation();
-                    me.open_glass_menu(cx);
-                }))
-            }));
+        });
 
         // the picture at the left of the temperature and, when the display has room, the condition in words under it
-        let words = if vertical { None } else { self.condition_text() };
+        let words = if vertical {
+            None
+        } else {
+            self.condition_text()
+        };
         let weather = self.weather.map(|o| {
             // the text column is exactly as wide as the plan says (the island's width is the sum), whatever the real font makes of the
             // words: a longer one is cut with an ellipsis inside the column and never pushes into the search field
@@ -763,26 +958,45 @@ impl Render for LeftIsland {
                     .flex_shrink_0()
                     .overflow_hidden()
                     .child(text_14(div(), k).line_height(px(17. * k)).child(o.text()))
-                    .child(div().text_size(px(11. * k)).line_height(px(14. * k)).text_color(secondary).truncate().child(words))
+                    .child(
+                        div()
+                            .text_size(px(11. * k))
+                            .line_height(px(14. * k))
+                            .text_color(secondary)
+                            .truncate()
+                            .child(words),
+                    )
                     .into_any_element(),
                 None => text_14(div(), k).child(o.text()).into_any_element(),
             };
             h_flex()
-                .when(!vertical, |d| d.ml(px(plan::WEATHER_GAP * k)).gap(px(plan::WEATHER_TEXT_GAP * k)))
-                .when(vertical, |d| d.flex_col().mt(px(plan::WEATHER_GAP * k)).gap(px(2. * k)))
+                .when(!vertical, |d| {
+                    d.ml(px(plan::WEATHER_GAP * k))
+                        .gap(px(plan::WEATHER_TEXT_GAP * k))
+                })
+                .when(vertical, |d| {
+                    d.flex_col().mt(px(plan::WEATHER_GAP * k)).gap(px(2. * k))
+                })
                 .items_center()
                 .opacity(weather_alpha)
                 // (the panel's widened field lies under this part of the island's window: a press here is a press on that field)
                 .when(field_hidden, |d| {
                     d.cursor_text()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| super::panel::focus_start_field(cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            super::panel::focus_start_field(cx)
+                        })
                         .on_mouse_down(MouseButton::Right, |ev, window, cx| {
                             cx.stop_propagation();
                             let pos = window.bounds().origin + ev.position;
                             cx.defer(move |cx| super::panel::start_field_context_menu(pos, cx));
                         })
                 })
-                .child(Icon::new(picture_icon(plan::weather_picture(o.code, o.is_day))).size(px(plan::WEATHER_ICON * k)).flex_shrink_0().text_color(pal.text().hsla()))
+                .child(
+                    Icon::new(picture_icon(plan::weather_picture(o.code, o.is_day)))
+                        .size(px(plan::WEATHER_ICON * k))
+                        .flex_shrink_0()
+                        .text_color(pal.text().hsla()),
+                )
                 .child(text)
         });
 
@@ -790,17 +1004,25 @@ impl Render for LeftIsland {
         // and, with the setting, the middle island's pinned apps that are not running (issue 137). A click starts the app or brings
         // its window, a right click opens its menu, as on the middle island; a running one has the middle island's mark under it.
         let launchers = (self.pins_n > 0)
-            .then(|| super::host::middle_island_on(self.mon, cx).map(|m| m.read(cx).left_pins(24.0 * k * scale_factor)))
+            .then(|| {
+                super::host::middle_island_on(self.mon, cx)
+                    .map(|m| m.read(cx).left_pins(24.0 * k * scale_factor))
+            })
             .flatten()
             .filter(|p| !p.is_empty())
             .map(|pins| {
                 let hover = pal.hover_fill().hsla();
                 // (the Start panel's field stops before the launchers, so they keep their place and take clicks while it is open:
                 // only the weather fades into the room the field takes)
-                let mut row = h_flex().when(!vertical, |d| d.ml(px(PIN_START_GAP * k))).when(vertical, |d| d.flex_col().mt(px(PIN_START_GAP * k))).gap(px(PIN_GAP * k)).items_center();
+                let mut row = h_flex()
+                    .when(!vertical, |d| d.ml(px(PIN_START_GAP * k)))
+                    .when(vertical, |d| d.flex_col().mt(px(PIN_START_GAP * k)))
+                    .gap(px(PIN_GAP * k))
+                    .items_center();
                 for (i, (app, picture)) in pins.into_iter().enumerate() {
                     let glass = self.glass.clone();
-                    let (for_click, for_menu, menu_pic) = (app.clone(), app.clone(), picture.clone());
+                    let (for_click, for_menu, menu_pic) =
+                        (app.clone(), app.clone(), picture.clone());
                     let (for_carry, carry_pic) = (app.clone(), picture.clone());
                     let mon = self.mon;
                     let (running, in_front) = (app.running(), app.active);
@@ -808,7 +1030,9 @@ impl Render for LeftIsland {
                     let dot = pal.running_dot(in_front).hsla();
                     let face: AnyElement = match picture {
                         Some(im) => gpui_kit::img(im).size(px(24. * k)).into_any_element(),
-                        None => text_14(div(), k).child(plan::initial(&app.name)).into_any_element(),
+                        None => text_14(div(), k)
+                            .child(plan::initial(&app.name))
+                            .into_any_element(),
                     };
                     row = row.child(
                         div()
@@ -827,69 +1051,152 @@ impl Render for LeftIsland {
                                 d.child(
                                     div()
                                         .absolute()
-                                        .when(!vertical, |d| d.bottom(px(1. * k)).left(px((PIN - dw) / 2. * k)).w(px(dw * k)).h(px(dh * k)))
-                                        .when(vertical, |d| d.right(px(1. * k)).top(px((PIN - dw) / 2. * k)).w(px(dh * k)).h(px(dw * k)))
+                                        .when(!vertical, |d| {
+                                            d.bottom(px(1. * k))
+                                                .left(px((PIN - dw) / 2. * k))
+                                                .w(px(dw * k))
+                                                .h(px(dh * k))
+                                        })
+                                        .when(vertical, |d| {
+                                            d.right(px(1. * k))
+                                                .top(px((PIN - dw) / 2. * k))
+                                                .w(px(dh * k))
+                                                .h(px(dw * k))
+                                        })
                                         .rounded_full()
                                         .bg(dot),
                                 )
                             })
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |me, _: &MouseDownEvent, _, cx| me.launcher_pressed(for_carry.clone(), carry_pic.clone(), cx)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |me, _: &MouseDownEvent, _, cx| {
+                                    me.launcher_pressed(for_carry.clone(), carry_pic.clone(), cx)
+                                }),
+                            )
                             .on_click(cx.listener(move |me, _, _, _| {
                                 // (the release that ended a drag is not a click on the launcher)
                                 if std::mem::take(&mut me.swallow_click) {
                                     return;
                                 }
-                                super::actions::click_app_reporting(&for_click, rf_win::dock::foreground_root(), |_| {})
+                                super::actions::click_app_reporting(
+                                    &for_click,
+                                    rf_win::dock::foreground_root(),
+                                    |_| {},
+                                )
                             }))
-                            .on_mouse_up(MouseButton::Right, move |ev: &MouseUpEvent, window, cx| {
-                                if ev.modifiers.shift {
-                                    return;
-                                }
-                                cx.stop_propagation();
-                                // (the menu is placed from the active dock's numbers: this dock is made the active one first, as the
-                                // middle island does, or a launcher on one monitor opened its menu on the other)
-                                if !super::host::claim_active(mon, cx) {
-                                    super::panel::close(rf_win::dock::panel::CloseCause::ClickOutside, cx);
-                                    super::host::force_active(mon, cx);
-                                }
-                                let anchor_x = if super::host::vertical(cx) { (f32::from(window.bounds().origin.y) + f32::from(ev.position.y)) * window.scale_factor() } else { (f32::from(window.bounds().origin.x) + f32::from(ev.position.x)) * window.scale_factor() };
-                                super::app_menu::open(super::app_menu::MenuRequest { app: for_menu.clone(), icon: menu_pic.clone(), anchor_x, glass: glass.clone() }, cx);
-                            }),
+                            .on_mouse_up(
+                                MouseButton::Right,
+                                move |ev: &MouseUpEvent, window, cx| {
+                                    if ev.modifiers.shift {
+                                        return;
+                                    }
+                                    cx.stop_propagation();
+                                    // (the menu is placed from the active dock's numbers: this dock is made the active one first, as the
+                                    // middle island does, or a launcher on one monitor opened its menu on the other)
+                                    if !super::host::claim_active(mon, cx) {
+                                        super::panel::close(
+                                            rf_win::dock::panel::CloseCause::ClickOutside,
+                                            cx,
+                                        );
+                                        super::host::force_active(mon, cx);
+                                    }
+                                    let anchor_x = if super::host::vertical(cx) {
+                                        (f32::from(window.bounds().origin.y)
+                                            + f32::from(ev.position.y))
+                                            * window.scale_factor()
+                                    } else {
+                                        (f32::from(window.bounds().origin.x)
+                                            + f32::from(ev.position.x))
+                                            * window.scale_factor()
+                                    };
+                                    super::app_menu::open(
+                                        super::app_menu::MenuRequest {
+                                            app: for_menu.clone(),
+                                            icon: menu_pic.clone(),
+                                            anchor_x,
+                                            glass: glass.clone(),
+                                        },
+                                        cx,
+                                    );
+                                },
+                            ),
                     );
                 }
                 row
             });
 
         // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
-        let snow = (grown.is_none() && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
-            .then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
+        let snow = (grown.is_none()
+            && crate::seasonal::on_dock(cx)
+            && !self.glass.borrow().merged()
+            && !super::snow_strip::covers(self.mon, cx))
+        .then(|| {
+            crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5)
+        });
         // where an icon in the hand can go (`drop_hint.rs`: nothing at rest). The box is exactly the glass.
-        let hint = super::drop_hint::overlay(super::drop_hint::left(cx), pal, None, px(rf_win::dock::layout::radius() * k), true);
+        let hint = super::drop_hint::overlay(
+            super::drop_hint::left(cx),
+            pal,
+            None,
+            px(rf_win::dock::layout::radius() * k),
+            true,
+        );
         super::host::island_box(pal, fallback, k)
             .children(snow)
             .children(hint)
             // a right click on the glass between and around the controls (or Shift+Right-click anywhere on the island): dock menu
             // (the controls are told from the glass by their boxes, `empty.rs::left_controls`, which mirror the row below: padding,
             // logo, gap, field; change one, change both)
-            .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.right_click(ev.position, ev.modifiers.shift, cx)))
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|me, ev: &MouseUpEvent, _, cx| {
+                    me.right_click(ev.position, ev.modifiers.shift, cx)
+                }),
+            )
             // a double click on the same glass shows the desktop (again: brings the windows back), as the island's menu says
-            .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.left_down(ev.position, ev.click_count, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|me, ev: &MouseDownEvent, _, cx| {
+                    me.left_down(ev.position, ev.click_count, cx)
+                }),
+            )
             // A shortcut, a program or a folder dropped anywhere on the island becomes one of its own launchers (from a file list,
             // the desktop, or the Start panel, whose classic apps are dragged as their shortcut files). The island lights up under it.
-            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill).rounded(px(rf_win::dock::layout::radius() * k)))
-            .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| super::own_pins::pin_left_paths(paths.paths().to_vec(), cx)))
-            .child(h_flex().size_full().when(!vertical, |d| d.px(px(plan::SIDE_PAD * k))).when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k))).items_center().when(show_logo, |d| d.child(logo)).children(search).children(weather).children(launchers))
+            .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                s.bg(drop_fill)
+                    .rounded(px(rf_win::dock::layout::radius() * k))
+            })
+            .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| {
+                super::own_pins::pin_left_paths(paths.paths().to_vec(), cx)
+            }))
+            .child(
+                h_flex()
+                    .size_full()
+                    .when(!vertical, |d| d.px(px(plan::SIDE_PAD * k)))
+                    .when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k)))
+                    .items_center()
+                    .when(show_logo, |d| d.child(logo))
+                    .children(search)
+                    .children(weather)
+                    .children(launchers),
+            )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{WeatherPicture, carry_begins, is_left_click, island_width, pin_boxes_from, picture_icon, start_hover_grows, width_to_report};
+    use super::{
+        WeatherPicture, carry_begins, is_left_click, island_width, picture_icon, pin_boxes_from,
+        start_hover_grows, width_to_report,
+    };
 
     #[test]
     fn a_pressed_launcher_is_in_the_hand_only_after_the_pointer_has_moved_away() {
         assert!(!carry_begins((100, 100), (100, 100)));
-        assert!(!carry_begins((100, 100), (106, 94)), "a hand that trembles on a click is still a click");
+        assert!(
+            !carry_begins((100, 100), (106, 94)),
+            "a hand that trembles on a click is still a click"
+        );
         assert!(carry_begins((100, 100), (107, 100)));
         assert!(carry_begins((100, 100), (100, 90)));
     }
@@ -905,21 +1212,50 @@ mod tests {
 
     #[test]
     fn only_primary_clicks_activate_start_and_search() {
-        use gpui_kit::{ClickEvent, KeyboardClickEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseUpEvent, TouchClickEvent};
+        use gpui_kit::{
+            ClickEvent, KeyboardClickEvent, MouseButton, MouseClickEvent, MouseDownEvent,
+            MouseUpEvent, TouchClickEvent,
+        };
         let mouse = |down, up| {
             ClickEvent::Mouse(MouseClickEvent {
-                down: MouseDownEvent { button: down, ..Default::default() },
-                up: MouseUpEvent { button: up, ..Default::default() },
+                down: MouseDownEvent {
+                    button: down,
+                    ..Default::default()
+                },
+                up: MouseUpEvent {
+                    button: up,
+                    ..Default::default()
+                },
             })
         };
         assert!(is_left_click(&mouse(MouseButton::Left, MouseButton::Left)));
-        assert!(!is_left_click(&mouse(MouseButton::Right, MouseButton::Right)));
-        assert!(!is_left_click(&mouse(MouseButton::Left, MouseButton::Right)));
-        assert!(!is_left_click(&mouse(MouseButton::Right, MouseButton::Left)));
-        assert!(!is_left_click(&mouse(MouseButton::Middle, MouseButton::Middle)));
-        assert!(is_left_click(&ClickEvent::Keyboard(KeyboardClickEvent::default())));
-        assert!(is_left_click(&ClickEvent::Touch(TouchClickEvent { long_press: false, ..Default::default() })));
-        assert!(!is_left_click(&ClickEvent::Touch(TouchClickEvent { long_press: true, ..Default::default() })));
+        assert!(!is_left_click(&mouse(
+            MouseButton::Right,
+            MouseButton::Right
+        )));
+        assert!(!is_left_click(&mouse(
+            MouseButton::Left,
+            MouseButton::Right
+        )));
+        assert!(!is_left_click(&mouse(
+            MouseButton::Right,
+            MouseButton::Left
+        )));
+        assert!(!is_left_click(&mouse(
+            MouseButton::Middle,
+            MouseButton::Middle
+        )));
+        assert!(is_left_click(&ClickEvent::Keyboard(
+            KeyboardClickEvent::default()
+        )));
+        assert!(is_left_click(&ClickEvent::Touch(TouchClickEvent {
+            long_press: false,
+            ..Default::default()
+        })));
+        assert!(!is_left_click(&ClickEvent::Touch(TouchClickEvent {
+            long_press: true,
+            ..Default::default()
+        })));
     }
 
     /// The width is told whenever the content needs a different one, also while the Start panel is grown out of the island: the row stays
@@ -927,7 +1263,11 @@ mod tests {
     #[test]
     fn the_islands_width_is_told_when_it_changes_by_half_a_pixel_or_more() {
         assert_eq!(width_to_report(330.0, 372.0), Some(372.0));
-        assert_eq!(width_to_report(330.0, 330.2), None, "a change below half a pixel is no change");
+        assert_eq!(
+            width_to_report(330.0, 330.2),
+            None,
+            "a change below half a pixel is no change"
+        );
         assert_eq!(width_to_report(372.0, 330.0), Some(330.0));
     }
 
@@ -939,18 +1279,34 @@ mod tests {
             let base = super::plan::left_width_secondary(search);
             let boxes = pin_boxes_from(base, 2);
             assert_eq!(boxes.len(), 2);
-            assert!(boxes[0][0] > base - super::plan::SIDE_PAD, "{search:?}: the first launcher stands after the search");
+            assert!(
+                boxes[0][0] > base - super::plan::SIDE_PAD,
+                "{search:?}: the first launcher stands after the search"
+            );
             let last = boxes.last().unwrap();
-            assert_eq!(last[0] + last[2] + super::plan::SIDE_PAD, island_width(base, 2), "{search:?}: the last launcher ends one padding before the edge");
-            assert_eq!(island_width(base, 0), base, "{search:?}: no launchers, no extra width");
+            assert_eq!(
+                last[0] + last[2] + super::plan::SIDE_PAD,
+                island_width(base, 2),
+                "{search:?}: the last launcher ends one padding before the edge"
+            );
+            assert_eq!(
+                island_width(base, 0),
+                base,
+                "{search:?}: no launchers, no extra width"
+            );
         }
     }
 
     #[test]
     fn different_conditions_get_different_pictures() {
         use WeatherPicture::*;
-        let all = [Sun, Moon, CloudSun, CloudMoon, Cloud, Fog, Drizzle, Rain, Snow, Thunder, Hail];
-        let icons: std::collections::HashSet<_> = all.iter().map(|p| format!("{:?}", picture_icon(*p))).collect();
+        let all = [
+            Sun, Moon, CloudSun, CloudMoon, Cloud, Fog, Drizzle, Rain, Snow, Thunder, Hail,
+        ];
+        let icons: std::collections::HashSet<_> = all
+            .iter()
+            .map(|p| format!("{:?}", picture_icon(*p)))
+            .collect();
         assert_eq!(icons.len(), all.len(), "two conditions share a picture");
     }
 }

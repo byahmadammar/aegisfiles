@@ -11,13 +11,15 @@ pub(crate) fn start_gpu_log() {
     if std::env::var_os("RUSTYFILES_GPU_LOG").is_none() {
         return;
     }
-    let _ = std::thread::Builder::new().name("gpu-log".into()).spawn(|| {
-        let started = std::time::Instant::now();
-        loop {
-            log_gpu(&format!("gpu: +{}s", started.elapsed().as_secs()));
-            std::thread::sleep(std::time::Duration::from_secs(5));
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("gpu-log".into())
+        .spawn(|| {
+            let started = std::time::Instant::now();
+            loop {
+                log_gpu(&format!("gpu: +{}s", started.elapsed().as_secs()));
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+        });
 }
 
 fn log_gpu(when: &str) {
@@ -25,7 +27,11 @@ fn log_gpu(when: &str) {
         return;
     }
     match rf_win::memory::gpu_memory() {
-        Some(g) => log::info!("{when}: dedicated {} MB, shared {} MB", mb(g.dedicated), mb(g.shared)),
+        Some(g) => log::info!(
+            "{when}: dedicated {} MB, shared {} MB",
+            mb(g.dedicated),
+            mb(g.shared)
+        ),
         None => log::info!("{when}: DXGI would not say"),
     }
 }
@@ -46,7 +52,13 @@ pub(crate) enum Next {
 }
 
 /// The decision, from the facts only. The switcher preview is one window shown once: it never stays in the notification area.
-pub(crate) fn next(main_window_open: bool, desktop_preview_open: bool, run_in_background: bool, quitting: bool, switcher_preview: bool) -> Next {
+pub(crate) fn next(
+    main_window_open: bool,
+    desktop_preview_open: bool,
+    run_in_background: bool,
+    quitting: bool,
+    switcher_preview: bool,
+) -> Next {
     if main_window_open || desktop_preview_open {
         Next::Nothing
     } else if run_in_background && !quitting && !switcher_preview {
@@ -62,13 +74,22 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
     let main = crate::workspace::any_main_window(cx);
     let desktop = crate::shell::desktop::window_open(cx);
     let background = cx.global::<crate::settings::Settings>().run_in_background;
-    let what = next(main, desktop, background, crate::background::quitting(), switcher_preview || crate::background::one_shot());
+    let what = next(
+        main,
+        desktop,
+        background,
+        crate::background::quitting(),
+        switcher_preview || crate::background::one_shot(),
+    );
     if what == Next::Nothing {
         return;
     }
     // (issue 3699: a window that was slow to go leaves a line that says how slow, with the steps' own lines before it)
     if let Some(took) = crate::workspace::close_took().filter(|t| t.as_millis() >= 300) {
-        log::warn!("close: the last window was gone {} ms after it was asked to close", took.as_millis());
+        log::warn!(
+            "close: the last window was gone {} ms after it was asked to close",
+            took.as_millis()
+        );
     }
     crate::hover_tip::shutdown(cx);
     // menus / flyouts left behind go too
@@ -85,11 +106,18 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
             // memory, so the tray process idled at that window's peak instead of the small figure it promises (the same cause as
             // DirectLook's issue 440). With no window opened again for a while they go back; the 20 s is DirectLook's.
             cx.spawn(async move |cx| {
-                cx.background_executor().timer(std::time::Duration::from_secs(20)).await;
-                let still_idle = cx.update(|cx| !crate::workspace::any_main_window(cx) && !crate::shell::desktop::window_open(cx));
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(20))
+                    .await;
+                let still_idle = cx.update(|cx| {
+                    !crate::workspace::any_main_window(cx)
+                        && !crate::shell::desktop::window_open(cx)
+                });
                 if still_idle {
                     log_gpu("gpu: 20 s in the tray, before the working set trim");
-                    cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
+                    cx.background_executor()
+                        .spawn(async { rf_win::memory::trim_working_set() })
+                        .await;
                     log_gpu("gpu: 20 s in the tray, after the working set trim");
                 }
             })
@@ -113,8 +141,14 @@ mod tests {
     fn an_open_window_keeps_the_app_whatever_else_is_set() {
         for background in [false, true] {
             for quitting in [false, true] {
-                assert_eq!(next(true, false, background, quitting, false), Next::Nothing);
-                assert_eq!(next(false, true, background, quitting, false), Next::Nothing);
+                assert_eq!(
+                    next(true, false, background, quitting, false),
+                    Next::Nothing
+                );
+                assert_eq!(
+                    next(false, true, background, quitting, false),
+                    Next::Nothing
+                );
             }
         }
     }
@@ -122,7 +156,10 @@ mod tests {
     #[test]
     fn no_window_ends_the_app_unless_it_is_to_stay_in_the_notification_area() {
         assert_eq!(next(false, false, false, false, false), Next::Quit);
-        assert_eq!(next(false, false, true, false, false), Next::StayInBackground);
+        assert_eq!(
+            next(false, false, true, false, false),
+            Next::StayInBackground
+        );
         // the tray's own "quit" is on its way: the app ends
         assert_eq!(next(false, false, true, true, false), Next::Quit);
         // the switcher preview is shown once and ends

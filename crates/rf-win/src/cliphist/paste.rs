@@ -62,7 +62,11 @@ pub fn paste_steps(env: &dyn Env, kept: &Kept, target: isize) -> PasteResult {
     if env.foreground() != target {
         return PasteResult::NotForeground;
     }
-    if env.send_ctrl_v() { PasteResult::Sent } else { PasteResult::Failed }
+    if env.send_ctrl_v() {
+        PasteResult::Sent
+    } else {
+        PasteResult::Failed
+    }
 }
 
 /// The real thing, with the listener's window as the clipboard owner.
@@ -98,8 +102,12 @@ impl Env for SystemEnv<'_> {
     }
 
     fn modifiers_down(&self) -> bool {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RMENU, VK_RSHIFT, VK_RWIN};
-        [VK_LWIN, VK_RWIN, VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT].into_iter().any(|k| unsafe { GetAsyncKeyState(i32::from(k.0)) } as u16 & 0x8000 != 0)
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RMENU, VK_RSHIFT, VK_RWIN,
+        };
+        [VK_LWIN, VK_RWIN, VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT]
+            .into_iter()
+            .any(|k| unsafe { GetAsyncKeyState(i32::from(k.0)) } as u16 & 0x8000 != 0)
     }
 
     fn sleep_ms(&self, ms: u64) {
@@ -108,16 +116,32 @@ impl Env for SystemEnv<'_> {
 
     fn send_ctrl_v(&self) -> bool {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL,
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+            SendInput, VIRTUAL_KEY, VK_CONTROL,
         };
         let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
-                ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, time: 0, dwExtraInfo: 0 },
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        KEYBD_EVENT_FLAGS(0)
+                    },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
             },
         };
         let v = VIRTUAL_KEY(0x56);
-        let inputs = [key(VK_CONTROL, false), key(v, false), key(v, true), key(VK_CONTROL, true)];
+        let inputs = [
+            key(VK_CONTROL, false),
+            key(v, false),
+            key(v, true),
+            key(VK_CONTROL, true),
+        ];
         unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
     }
 }
@@ -127,10 +151,16 @@ const MAX_PIXELS: u64 = 1 << 28;
 
 /// The width and height a PNG claims in its header; `None` for anything that does not start like a PNG.
 pub fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 24 || bytes[..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] || &bytes[12..16] != b"IHDR" {
+    if bytes.len() < 24
+        || bytes[..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+        || &bytes[12..16] != b"IHDR"
+    {
         return None;
     }
-    Some((u32::from_be_bytes(bytes[16..20].try_into().ok()?), u32::from_be_bytes(bytes[20..24].try_into().ok()?)))
+    Some((
+        u32::from_be_bytes(bytes[16..20].try_into().ok()?),
+        u32::from_be_bytes(bytes[20..24].try_into().ok()?),
+    ))
 }
 
 /// Adds the format that keeps Windows' own history, and our listener, from recording what we wrote.
@@ -140,7 +170,10 @@ fn add_exclude_format() -> anyhow::Result<()> {
     let name = crate::wide::wide(rf_core::cliphist::privacy::FORMAT_EXCLUDE);
     unsafe {
         let fmt = RegisterClipboardFormatW(windows::core::PCWSTR(name.as_ptr()));
-        SetClipboardData(fmt, Some(HANDLE(crate::clipboard::alloc(&0u32.to_le_bytes())?.0)))?;
+        SetClipboardData(
+            fmt,
+            Some(HANDLE(crate::clipboard::alloc(&0u32.to_le_bytes())?.0)),
+        )?;
     }
     Ok(())
 }
@@ -153,29 +186,53 @@ fn write_clipboard(owner: windows::Win32::Foundation::HWND, kept: &Kept) -> anyh
 
     match kept {
         Kept::Text(s) => {
-            let units: Vec<u8> = s.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect();
+            let units: Vec<u8> = s
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect();
             let _g = crate::clipboard::open(owner)?;
             unsafe {
                 EmptyClipboard()?;
-                SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(crate::clipboard::alloc(&units)?.0)))?;
+                SetClipboardData(
+                    CF_UNICODETEXT.0 as u32,
+                    Some(HANDLE(crate::clipboard::alloc(&units)?.0)),
+                )?;
             }
             add_exclude_format()
         }
         Kept::Files { paths, move_ } => {
-            crate::clipboard::set_files(owner, paths, if *move_ { crate::fileops::Transfer::Move } else { crate::fileops::Transfer::Copy })?;
+            crate::clipboard::set_files(
+                owner,
+                paths,
+                if *move_ {
+                    crate::fileops::Transfer::Move
+                } else {
+                    crate::fileops::Transfer::Copy
+                },
+            )?;
             let _g = crate::clipboard::open(owner)?;
             add_exclude_format()
         }
         Kept::Image { png_or_dib, is_png } => {
             let (w, h, rgba, png) = if *is_png {
                 // (the size the file claims is read before anything is decoded: a small file may claim a huge picture)
-                if !png_size(png_or_dib).is_some_and(|(w, h)| w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_PIXELS) {
+                if !png_size(png_or_dib).is_some_and(|(w, h)| {
+                    w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_PIXELS
+                }) {
                     anyhow::bail!("a picture too large to paste");
                 }
-                let img = image::load_from_memory_with_format(png_or_dib, image::ImageFormat::Png)?.to_rgba8();
-                (img.width(), img.height(), img.into_raw(), png_or_dib.clone())
+                let img = image::load_from_memory_with_format(png_or_dib, image::ImageFormat::Png)?
+                    .to_rgba8();
+                (
+                    img.width(),
+                    img.height(),
+                    img.into_raw(),
+                    png_or_dib.clone(),
+                )
             } else {
-                let (w, h, rgba) = crate::clipboard::dib_to_rgba(png_or_dib).ok_or_else(|| anyhow::anyhow!("a bitmap this program cannot read"))?;
+                let (w, h, rgba) = crate::clipboard::dib_to_rgba(png_or_dib)
+                    .ok_or_else(|| anyhow::anyhow!("a bitmap this program cannot read"))?;
                 let mut png = Vec::new();
                 image::RgbaImage::from_raw(w, h, rgba.clone())
                     .ok_or_else(|| anyhow::anyhow!("picture size"))?
@@ -194,8 +251,13 @@ fn write_clipboard(owner: windows::Win32::Foundation::HWND, kept: &Kept) -> anyh
 /// stays on the clipboard and the panel says so, which is the harmless way to be wrong.
 pub fn target_is_higher_integrity(hwnd: isize) -> bool {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel};
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY, TokenIntegrityLevel,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
     unsafe fn level_of_token(token: HANDLE) -> Option<u32> {
@@ -206,7 +268,14 @@ pub fn target_is_higher_integrity(hwnd: isize) -> bool {
                 return None;
             }
             let mut buf = vec![0u8; need as usize];
-            GetTokenInformation(token, TokenIntegrityLevel, Some(buf.as_mut_ptr() as *mut _), need, &mut need).ok()?;
+            GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                Some(buf.as_mut_ptr() as *mut _),
+                need,
+                &mut need,
+            )
+            .ok()?;
             let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
             let sid = label.Label.Sid;
             let count = *GetSidSubAuthorityCount(sid);
@@ -219,7 +288,10 @@ pub fn target_is_higher_integrity(hwnd: isize) -> bool {
 
     unsafe {
         let mut pid = 0u32;
-        GetWindowThreadProcessId(windows::Win32::Foundation::HWND(hwnd as *mut _), Some(&mut pid));
+        GetWindowThreadProcessId(
+            windows::Win32::Foundation::HWND(hwnd as *mut _),
+            Some(&mut pid),
+        );
         if pid == 0 {
             return true;
         }
@@ -229,7 +301,9 @@ pub fn target_is_higher_integrity(hwnd: isize) -> bool {
         }
         let my_level = level_of_token(mine);
         let _ = CloseHandle(mine);
-        let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return true };
+        let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return true;
+        };
         let mut theirs = HANDLE::default();
         let their_level = if OpenProcessToken(proc, TOKEN_QUERY, &mut theirs).is_ok() {
             let l = level_of_token(theirs);
@@ -253,7 +327,9 @@ mod tests {
 
     #[test]
     fn a_pngs_claimed_size_is_read_from_its_header_without_decoding() {
-        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
         png.extend_from_slice(&60_000u32.to_be_bytes());
         png.extend_from_slice(&60_000u32.to_be_bytes());
         assert_eq!(png_size(&png), Some((60_000, 60_000)));
@@ -278,7 +354,15 @@ mod tests {
 
     impl Fake {
         fn new(fg: isize) -> Fake {
-            Fake { fg: Cell::new(fg), higher: false, mods_down_for: Cell::new(0), slept: Cell::new(0), written: Cell::new(0), sent: Cell::new(0), fail_write: false }
+            Fake {
+                fg: Cell::new(fg),
+                higher: false,
+                mods_down_for: Cell::new(0),
+                slept: Cell::new(0),
+                written: Cell::new(0),
+                sent: Cell::new(0),
+                fail_write: false,
+            }
         }
     }
 

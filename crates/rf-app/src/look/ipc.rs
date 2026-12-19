@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use super::ShowOpts;
 
-/// DirectLook'un tek örnek adı (boru ve kilit).
-pub const APP: &str = "directlook";
+/// DirectLook's single-instance name (pipe and mutex), isolated for CE coexistence.
+pub const APP: &str = "directlook-ce";
 
 /// The single-instance name. `RUSTYFILES_LOOK_INSTANCE=<x>` gives a test copy its own
 /// ("directlook-<x>"), so it never talks to the user's running DirectLook.
@@ -47,7 +47,14 @@ pub enum Msg {
 
 impl Msg {
     pub fn encode(&self) -> String {
-        let opts = |o: &ShowOpts| [(o.topmost, "top"), (o.pin, "pin")].iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect::<Vec<_>>().join(",");
+        let opts = |o: &ShowOpts| {
+            [(o.topmost, "top"), (o.pin, "pin")]
+                .iter()
+                .filter(|(on, _)| *on)
+                .map(|(_, n)| *n)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         match self {
             Msg::Show(p, o) => format!("{PREFIX}show|{}|{}", opts(o), p.display()),
             Msg::Toggle(p) => format!("{PREFIX}toggle|{}", p.display()),
@@ -178,7 +185,13 @@ mod tests {
     fn messages_round_trip() {
         let p = PathBuf::from(r"C:\a b\ş|x.mp4");
         for m in [
-            Msg::Show(p.clone(), ShowOpts { topmost: true, pin: false }),
+            Msg::Show(
+                p.clone(),
+                ShowOpts {
+                    topmost: true,
+                    pin: false,
+                },
+            ),
             Msg::Toggle(p.clone()),
             Msg::Follow(p.clone()),
             Msg::Compare(p.clone(), PathBuf::from(r"D:\yedek\ş|x.mp4")),
@@ -199,7 +212,12 @@ mod tests {
 
     #[test]
     fn messages_to_rustyfiles() {
-        for m in [ToApp::LookClosed, ToApp::OpenSettings, ToApp::Step(true), ToApp::Step(false)] {
+        for m in [
+            ToApp::LookClosed,
+            ToApp::OpenSettings,
+            ToApp::Step(true),
+            ToApp::Step(false),
+        ] {
             assert_eq!(ToApp::decode(&m.encode()), Some(m));
         }
         assert_eq!(ToApp::decode(r"C:\Windows"), None);

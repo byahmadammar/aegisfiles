@@ -3,11 +3,12 @@
 
 use std::path::PathBuf;
 
-use rf_core::cliphist::privacy::{self, FORMAT_CAN_INCLUDE, Present, SkipReason, Verdict};
 use rf_core::cliphist::Kept;
+use rf_core::cliphist::privacy::{self, FORMAT_CAN_INCLUDE, Present, SkipReason, Verdict};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW, IsClipboardFormatAvailable, RegisterClipboardFormatW,
+    EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW, IsClipboardFormatAvailable,
+    RegisterClipboardFormatW,
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
@@ -72,14 +73,31 @@ pub fn snapshot(owner: HWND, own_write: bool) -> anyhow::Result<Outcome> {
     let _g = open(owner)?;
     unsafe {
         let names = registered_names();
-        let can_include = if names.iter().any(|n| n.eq_ignore_ascii_case(FORMAT_CAN_INCLUDE)) {
-            let fmt = RegisterClipboardFormatW(windows::core::PCWSTR(crate::wide::wide(FORMAT_CAN_INCLUDE).as_ptr()));
-            GetClipboardData(fmt).ok().and_then(|h| block(h)).and_then(|b| b.get(..4).map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]])))
+        let can_include = if names
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(FORMAT_CAN_INCLUDE))
+        {
+            let fmt = RegisterClipboardFormatW(windows::core::PCWSTR(
+                crate::wide::wide(FORMAT_CAN_INCLUDE).as_ptr(),
+            ));
+            GetClipboardData(fmt)
+                .ok()
+                .and_then(|h| block(h))
+                .and_then(|b| {
+                    b.get(..4)
+                        .map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]]))
+                })
         } else {
             None
         };
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        if let Verdict::Skip(why) = privacy::decide(&Present { names: &refs, can_include_dword: can_include }, own_write) {
+        if let Verdict::Skip(why) = privacy::decide(
+            &Present {
+                names: &refs,
+                can_include_dword: can_include,
+            },
+            own_write,
+        ) {
             return Ok(Outcome::Skipped(why));
         }
 
@@ -97,7 +115,12 @@ pub fn snapshot(owner: HWND, own_write: bool) -> anyhow::Result<Outcome> {
                 paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
             }
             let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
-            let move_ = GetClipboardData(fmt).ok().and_then(|h| block(h)).is_some_and(|b| b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 2 != 0);
+            let move_ = GetClipboardData(fmt)
+                .ok()
+                .and_then(|h| block(h))
+                .is_some_and(|b| {
+                    b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 2 != 0
+                });
             if !paths.is_empty() {
                 return Ok(Outcome::Item(Kept::Files { paths, move_ }));
             }
@@ -107,7 +130,11 @@ pub fn snapshot(owner: HWND, own_write: bool) -> anyhow::Result<Outcome> {
             && let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32)
             && let Some(b) = block(h)
         {
-            let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+            let units: Vec<u16> = b
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
             let text = String::from_utf16_lossy(&units);
             if !text.trim().is_empty() {
                 return Ok(Outcome::Item(Kept::Text(text)));
@@ -118,13 +145,19 @@ pub fn snapshot(owner: HWND, own_write: bool) -> anyhow::Result<Outcome> {
             && let Ok(h) = GetClipboardData(png_format())
             && let Some(png) = block(h)
         {
-            return Ok(Outcome::Item(Kept::Image { png_or_dib: png, is_png: true }));
+            return Ok(Outcome::Item(Kept::Image {
+                png_or_dib: png,
+                is_png: true,
+            }));
         }
         if IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok()
             && let Ok(h) = GetClipboardData(CF_DIB.0 as u32)
             && let Some(dib) = block(h)
         {
-            return Ok(Outcome::Item(Kept::Image { png_or_dib: dib, is_png: false }));
+            return Ok(Outcome::Item(Kept::Image {
+                png_or_dib: dib,
+                is_png: false,
+            }));
         }
     }
     Ok(Outcome::Nothing)

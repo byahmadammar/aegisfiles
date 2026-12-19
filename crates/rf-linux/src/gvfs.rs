@@ -14,12 +14,16 @@ const SCHEMES: [&str; 5] = ["smb://", "dav://", "davs://", "nfs://", "afp://"];
 /// Whether `text` is a network address to connect with GVfs (`smb://server/share`).
 pub fn is_uri(text: &str) -> bool {
     let t = text.trim();
-    SCHEMES.iter().any(|s| t.len() > s.len() && t[..s.len()].eq_ignore_ascii_case(s))
+    SCHEMES
+        .iter()
+        .any(|s| t.len() > s.len() && t[..s.len()].eq_ignore_ascii_case(s))
 }
 
 /// Where GVfs shows its mounts (`/run/user/1000/gvfs`).
 fn root() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()).map(|d| PathBuf::from(d).join("gvfs"))
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|d| PathBuf::from(d).join("gvfs"))
 }
 
 /// Connects `uri` (asking for nothing: a guest or a saved login) and returns the folder it is seen at. Waits at most
@@ -65,7 +69,11 @@ fn why_not(guest: &str, resolves: Option<bool>) -> String {
         return ASKS_LOGIN.to_string();
     }
     let reason = guest.rsplit(": ").next().unwrap_or("").trim();
-    if reason.is_empty() { "could not connect".to_string() } else { reason.to_string() }
+    if reason.is_empty() {
+        "could not connect".to_string()
+    } else {
+        reason.to_string()
+    }
 }
 
 /// Whether the server name of `uri` resolves (`smb://nas/docs`: "nas"). `None` when the address names no server.
@@ -81,7 +89,12 @@ fn host_resolves(uri: &str) -> Option<bool> {
     if host.is_empty() {
         return None;
     }
-    Some((host, 0).to_socket_addrs().map(|mut a| a.next().is_some()).unwrap_or(false))
+    Some(
+        (host, 0)
+            .to_socket_addrs()
+            .map(|mut a| a.next().is_some())
+            .unwrap_or(false),
+    )
 }
 
 /// What a failed mount says when GVfs's `gio` is not installed (a desktop without GVfs, such as KDE without it).
@@ -107,13 +120,25 @@ pub fn login_refused(e: &anyhow::Error) -> bool {
 
 /// Who the password is asked for: `me@nas`, the address's user or the login's name, which is the one GVfs signs in as.
 pub fn login_target(uri: &str) -> String {
-    let authority = uri.split_once("://").map_or("", |(_, r)| r).split('/').next().unwrap_or("");
+    let authority = uri
+        .split_once("://")
+        .map_or("", |(_, r)| r)
+        .split('/')
+        .next()
+        .unwrap_or("");
     let (user, host_port) = match authority.rsplit_once('@') {
         Some((u, h)) => (u.to_string(), h),
         None => (std::env::var("USER").unwrap_or_default(), authority),
     };
-    let host = host_port.strip_prefix('[').and_then(|v6| v6.split_once(']')).map_or_else(|| host_port.split(':').next().unwrap_or(""), |(h, _)| h);
-    if user.is_empty() { host.to_string() } else { format!("{user}@{host}") }
+    let host = host_port
+        .strip_prefix('[')
+        .and_then(|v6| v6.split_once(']'))
+        .map_or_else(|| host_port.split(':').next().unwrap_or(""), |(h, _)| h);
+    if user.is_empty() {
+        host.to_string()
+    } else {
+        format!("{user}@{host}")
+    }
 }
 
 /// Connects `uri` signed in with `password`, as the address's user (`smb://me@nas/docs`; `DOMAIN;me@` for a domain) or the
@@ -134,8 +159,16 @@ pub fn mount_with_password(uri: &str, password: &str, limit: Duration) -> anyhow
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { anyhow::anyhow!("{uri}: {NO_GIO}") } else { anyhow::anyhow!("gio: {e}") })?;
-    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else { anyhow::bail!("gio: no pipes") };
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!("{uri}: {NO_GIO}")
+            } else {
+                anyhow::anyhow!("gio: {e}")
+            }
+        })?;
+    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        anyhow::bail!("gio: no pipes")
+    };
     // (gio's output on a thread of its own: a read waits, and the limit must not)
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -164,12 +197,19 @@ pub fn mount_with_password(uri: &str, password: &str, limit: Duration) -> anyhow
             // (gio closed its output: it has ended)
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        let Some(q) = question(&printed) else { continue };
+        let Some(q) = question(&printed) else {
+            continue;
+        };
         let answer = match &q {
             Question::User | Question::Domain => String::new(),
             Question::Password if passwords == 0 => password.to_string(),
             Question::Password => return Err(stop(&mut child, WRONG_LOGIN)),
-            Question::Other(line) => return Err(stop(&mut child, &format!("gio asked what rustyfiles cannot answer yet: {line}"))),
+            Question::Other(line) => {
+                return Err(stop(
+                    &mut child,
+                    &format!("gio asked what rustyfiles cannot answer yet: {line}"),
+                ));
+            }
         };
         passwords += usize::from(q == Question::Password);
         printed.clear();
@@ -196,7 +236,14 @@ pub fn mount_with_password(uri: &str, password: &str, limit: Duration) -> anyhow
         return Ok(p);
     }
     let reason = err.trim().rsplit(": ").next().unwrap_or("").trim();
-    anyhow::bail!("{uri}: {}", if reason.is_empty() { "could not connect" } else { reason })
+    anyhow::bail!(
+        "{uri}: {}",
+        if reason.is_empty() {
+            "could not connect"
+        } else {
+            reason
+        }
+    )
 }
 
 /// One of gio's questions on its terminal.
@@ -233,11 +280,18 @@ pub fn unmount(dir: &Path, limit: Duration) -> anyhow::Result<()> {
     let list = run_gio(&["mount", "-l"], limit).map_err(|e| anyhow::anyhow!("gio: {e}"))?;
     let uri = list
         .lines()
-        .filter_map(|l| l.trim().strip_prefix("Mount(").and_then(|r| r.split_once(" -> ")).map(|(_, u)| u.trim()))
+        .filter_map(|l| {
+            l.trim()
+                .strip_prefix("Mount(")
+                .and_then(|r| r.split_once(" -> "))
+                .map(|(_, u)| u.trim())
+        })
         .find(|u| local_path(u, limit).as_deref() == Some(dir))
         .ok_or_else(|| anyhow::anyhow!("{}: not a connected network place", dir.display()))?
         .to_string();
-    run_gio(&["mount", "-u", &uri], limit).map(|_| ()).map_err(|e| anyhow::anyhow!("{uri}: {e}"))
+    run_gio(&["mount", "-u", &uri], limit)
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("{uri}: {e}"))
 }
 
 /// The readable name of a GVfs mount folder ("docs on nas"), for the breadcrumb and the tab title; `None` for any other path.
@@ -251,7 +305,10 @@ pub fn mount_label(p: &Path) -> Option<String> {
 /// The local folder of a mounted address (`gio info`'s "local path"), or `None` when it is not mounted.
 fn local_path(uri: &str, limit: Duration) -> Option<PathBuf> {
     let out = run_gio(&["info", "-a", "standard::name", uri], limit).ok()?;
-    out.lines().find_map(|l| l.trim().strip_prefix("local path: ")).map(PathBuf::from).filter(|p| p.is_absolute())
+    out.lines()
+        .find_map(|l| l.trim().strip_prefix("local path: "))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
 }
 
 /// Runs `gio` with `args`, stdin closed, and returns its output; its error text when it fails or takes over `limit`.
@@ -263,7 +320,13 @@ fn run_gio(args: &[&str], limit: Duration) -> Result<String, String> {
         .stderr(Stdio::piped())
         .spawn()
         // (said whole by why_not: its "No such file or directory" would read as a missing share)
-        .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { NO_GIO.to_string() } else { format!("gio: {e}") })?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                NO_GIO.to_string()
+            } else {
+                format!("gio: {e}")
+            }
+        })?;
     let began = Instant::now();
     loop {
         match child.try_wait() {
@@ -275,7 +338,11 @@ fn run_gio(args: &[&str], limit: Duration) -> Result<String, String> {
                 }
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 // (asked for a login, gio prints the question on stdout and says nothing on stderr)
-                return Err(if text.contains("Authentication Required") { ASKS_LOGIN.to_string() } else { err });
+                return Err(if text.contains("Authentication Required") {
+                    ASKS_LOGIN.to_string()
+                } else {
+                    err
+                });
             }
             Ok(None) if began.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
             Ok(None) => {
@@ -290,9 +357,16 @@ fn run_gio(args: &[&str], limit: Duration) -> Result<String, String> {
 
 /// The network places GVfs has mounted, by name ("docs on server"), each with its folder.
 pub fn mounts() -> Vec<(String, PathBuf)> {
-    let Some(root) = root() else { return Vec::new() };
-    let Ok(rd) = std::fs::read_dir(&root) else { return Vec::new() };
-    let mut out: Vec<(String, PathBuf)> = rd.flatten().map(|e| (mount_name(&e.file_name().to_string_lossy()), e.path())).collect();
+    let Some(root) = root() else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .map(|e| (mount_name(&e.file_name().to_string_lossy()), e.path()))
+        .collect();
     out.sort_by(|a, b| rf_core::sort::natural_cmp(&a.0, &b.0));
     out
 }
@@ -300,10 +374,22 @@ pub fn mounts() -> Vec<(String, PathBuf)> {
 /// A readable name for a GVfs mount folder: `smb-share:server=nas,share=docs` is "docs on nas", `sftp:host=box,user=me`
 /// "me on box". Pure.
 pub(crate) fn mount_name(folder: &str) -> String {
-    let Some((kind, rest)) = folder.split_once(':') else { return folder.to_string() };
-    let field = |k: &str| rest.split(',').find_map(|kv| kv.split_once('=').filter(|(key, _)| *key == k).map(|(_, v)| unescape(v)));
+    let Some((kind, rest)) = folder.split_once(':') else {
+        return folder.to_string();
+    };
+    let field = |k: &str| {
+        rest.split(',').find_map(|kv| {
+            kv.split_once('=')
+                .filter(|(key, _)| *key == k)
+                .map(|(_, v)| unescape(v))
+        })
+    };
     let host = field("server").or_else(|| field("host"));
-    let what = field("share").or_else(|| field("user")).or_else(|| field("prefix").map(|p| p.trim_matches('/').to_string()).filter(|p| !p.is_empty()));
+    let what = field("share").or_else(|| field("user")).or_else(|| {
+        field("prefix")
+            .map(|p| p.trim_matches('/').to_string())
+            .filter(|p| !p.is_empty())
+    });
     match (what, host) {
         (Some(w), Some(h)) => format!("{w} on {h}"),
         (None, Some(h)) => h,
@@ -319,7 +405,9 @@ fn unescape(s: &str) -> String {
     while i < b.len() {
         if b[i] == b'%'
             && i + 2 < b.len()
-            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
+            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
         {
             out.push(v);
             i += 3;
@@ -353,23 +441,57 @@ mod tests {
 
     #[test]
     fn mount_folders_get_readable_names() {
-        assert_eq!(mount_name("smb-share:server=127.0.0.1,share=rftest"), "rftest on 127.0.0.1");
+        assert_eq!(
+            mount_name("smb-share:server=127.0.0.1,share=rftest"),
+            "rftest on 127.0.0.1"
+        );
         assert_eq!(mount_name("sftp:host=box.local,user=me"), "me on box.local");
-        assert_eq!(mount_name("dav:host=cloud,ssl=true,prefix=%2Fremote.php%2Fwebdav"), "remote.php/webdav on cloud");
-        assert_eq!(mount_name("smb-share:server=nas,share=my%20files"), "my files on nas");
+        assert_eq!(
+            mount_name("dav:host=cloud,ssl=true,prefix=%2Fremote.php%2Fwebdav"),
+            "remote.php/webdav on cloud"
+        );
+        assert_eq!(
+            mount_name("smb-share:server=nas,share=my%20files"),
+            "my files on nas"
+        );
         assert_eq!(mount_name("odd"), "odd");
     }
 
     #[test]
     fn a_failed_mount_says_why_from_the_guest_try() {
         // (what gio said for each, tried against Samba: SMB asks for a login without -a even when there is no server)
-        assert_eq!(why_not("gio: smb://h/priv/: Anonymous access denied", Some(true)), ASKS_LOGIN);
+        assert_eq!(
+            why_not("gio: smb://h/priv/: Anonymous access denied", Some(true)),
+            ASKS_LOGIN
+        );
         assert_eq!(why_not(ASKS_LOGIN, Some(true)), ASKS_LOGIN);
-        assert_eq!(why_not("gio: smb://h/nosuch/: Failed to mount Windows share: No such file or directory", Some(true)), "No such file or directory");
-        assert_eq!(why_not("gio: smb://h:1446/pub/: Failed to mount Windows share: Connection refused", Some(true)), "Connection refused");
-        assert_eq!(why_not("gio: smb://nohost.invalid/x/: Failed to mount Windows share: Invalid argument", Some(false)), "server name not resolved");
+        assert_eq!(
+            why_not(
+                "gio: smb://h/nosuch/: Failed to mount Windows share: No such file or directory",
+                Some(true)
+            ),
+            "No such file or directory"
+        );
+        assert_eq!(
+            why_not(
+                "gio: smb://h:1446/pub/: Failed to mount Windows share: Connection refused",
+                Some(true)
+            ),
+            "Connection refused"
+        );
+        assert_eq!(
+            why_not(
+                "gio: smb://nohost.invalid/x/: Failed to mount Windows share: Invalid argument",
+                Some(false)
+            ),
+            "server name not resolved"
+        );
         assert_eq!(why_not("", None), "could not connect");
-        assert_eq!(why_not(NO_GIO, Some(true)), NO_GIO, "not the 'No such file or directory' of a missing share");
+        assert_eq!(
+            why_not(NO_GIO, Some(true)),
+            NO_GIO,
+            "not the 'No such file or directory' of a missing share"
+        );
     }
 
     #[test]
@@ -382,12 +504,24 @@ mod tests {
 
     #[test]
     fn gio_questions_are_read_once_whole() {
-        assert_eq!(question("Authentication Required\nEnter user and password for share \u{201c}docs\u{201d} on \u{201c}nas\u{201d}:\nUser [me]: "), Some(Question::User));
+        assert_eq!(
+            question(
+                "Authentication Required\nEnter user and password for share \u{201c}docs\u{201d} on \u{201c}nas\u{201d}:\nUser [me]: "
+            ),
+            Some(Question::User)
+        );
         assert_eq!(question("Domain [WORKGROUP]: "), Some(Question::Domain));
         assert_eq!(question("Password: "), Some(Question::Password));
-        assert_eq!(question("Authentication Required\nUser [m"), None, "not whole yet");
+        assert_eq!(
+            question("Authentication Required\nUser [m"),
+            None,
+            "not whole yet"
+        );
         assert_eq!(question("Pass"), None);
-        assert_eq!(question("Choice [0]: "), Some(Question::Other("Choice [0]:".into())));
+        assert_eq!(
+            question("Choice [0]: "),
+            Some(Question::Other("Choice [0]:".into()))
+        );
     }
 
     #[test]
@@ -396,14 +530,27 @@ mod tests {
         assert_eq!(login_target("smb://me@nas:1445/docs"), "me@nas");
         assert_eq!(login_target("smb://DOM;me@[::1]:445/x"), "DOM;me@::1");
         let user = std::env::var("USER").unwrap_or_default();
-        assert_eq!(login_target("smb://nas/docs"), if user.is_empty() { "nas".to_string() } else { format!("{user}@nas") });
+        assert_eq!(
+            login_target("smb://nas/docs"),
+            if user.is_empty() {
+                "nas".to_string()
+            } else {
+                format!("{user}@nas")
+            }
+        );
     }
 
     #[test]
     fn only_a_mount_folder_has_a_place_name() {
         let Some(root) = root() else { return };
-        assert_eq!(mount_label(&root.join("smb-share:server=nas,share=docs")).as_deref(), Some("docs on nas"));
-        assert_eq!(mount_label(&root.join("smb-share:server=nas,share=docs").join("sub")), None);
+        assert_eq!(
+            mount_label(&root.join("smb-share:server=nas,share=docs")).as_deref(),
+            Some("docs on nas")
+        );
+        assert_eq!(
+            mount_label(&root.join("smb-share:server=nas,share=docs").join("sub")),
+            None
+        );
         assert_eq!(mount_label(&root), None);
         assert_eq!(mount_label(Path::new("/home")), None);
     }

@@ -1,15 +1,23 @@
 //! Single-instance plumbing: the first process owns a named mutex and serves a named pipe;
 //! later launches forward their arguments (paths) through the pipe and exit.
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_BUSY, GENERIC_WRITE, GetLastError, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_BUSY, GENERIC_WRITE, GetLastError, HANDLE,
+    WAIT_ABANDONED, WAIT_OBJECT_0,
+};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE,
+    OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-    PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    WaitNamedPipeW,
 };
-use windows::Win32::System::Threading::{CreateMutexW, INFINITE, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateMutexW, INFINITE, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE,
+    WaitForSingleObject,
+};
 use windows::core::PCWSTR;
 
 use crate::wide::wide;
@@ -24,7 +32,7 @@ use crate::wide::wide;
 /// the same reason: after an update the old main app that is still running sends `stop`, `reload` and `ping` to the name it knows, and
 /// a dock that listens under a new one would be deaf to it (and a second dock would be started beside it). Two sessions can still not
 /// meet, because every other session carries its number.
-const SESSION_SCOPED: &[&str] = &["rustyfiles-dock"];
+const SESSION_SCOPED: &[&str] = &["rustyfiles-ce-dock"];
 
 /// The sessions that keep the old, session-less names of the scoped groups.
 const LEGACY_SESSIONS: u32 = 1;
@@ -34,7 +42,11 @@ pub fn session_id() -> u32 {
     use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows::Win32::System::Threading::GetCurrentProcessId;
     let mut id = 0u32;
-    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut id) }.is_ok() { id } else { 0 }
+    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut id) }.is_ok() {
+        id
+    } else {
+        0
+    }
 }
 
 /// (kilit adı, boru adı) bir uygulama için: rustyfiles ve DirectLook ayrı örnek gruplarıdır.
@@ -48,7 +60,8 @@ fn names_in_session(app: &str, session: u32) -> (String, String) {
     // A separate settings folder (tests, portable copies) is a separate instance group:
     // its second launch must not land in the user's everyday window. A portable copy has its own folder without the variable
     // (discussion 1208: started while the installed rustyfiles ran, it opened in the installed one's window).
-    let dir = std::env::var_os("RUSTYFILES_CONFIG_DIR").or_else(|| crate::portable::data_dir().map(|d| d.into_os_string()));
+    let dir = std::env::var_os("RUSTYFILES_CONFIG_DIR")
+        .or_else(|| crate::portable::data_dir().map(|d| d.into_os_string()));
     let suffix = match dir {
         Some(dir) => {
             use std::hash::{Hash, Hasher};
@@ -58,8 +71,15 @@ fn names_in_session(app: &str, session: u32) -> (String, String) {
         }
         None => String::new(),
     };
-    let session = if SESSION_SCOPED.contains(&app) && session > LEGACY_SESSIONS { format!("-s{session}") } else { String::new() };
-    (format!("Local\\{app}-{user}{suffix}{session}"), format!(r"\\.\pipe\{app}-{user}{suffix}{session}"))
+    let session = if SESSION_SCOPED.contains(&app) && session > LEGACY_SESSIONS {
+        format!("-s{session}")
+    } else {
+        String::new()
+    };
+    (
+        format!("Local\\{app}-{user}{suffix}{session}"),
+        format!(r"\\.\pipe\{app}-{user}{suffix}{session}"),
+    )
 }
 
 pub enum Role {
@@ -177,8 +197,12 @@ pub fn front_out_of_reach() -> bool {
 
 /// Whether the process `pid` (this one for `None`) runs elevated: `None` when its token cannot be read.
 fn elevation_of(pid: Option<u32>) -> Option<bool> {
-    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     // SAFETY: plain queries; every handle opened here is closed here.
     unsafe {
         let process = match pid {
@@ -195,26 +219,118 @@ fn elevation_of(pid: Option<u32>) -> Option<bool> {
         }
         let mut e = TOKEN_ELEVATION::default();
         let mut len = 0u32;
-        let ok = GetTokenInformation(token, TokenElevation, Some(&mut e as *mut _ as *mut _), std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut len);
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut e as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
         let _ = CloseHandle(token);
         ok.ok().map(|_| e.TokenIsElevated != 0)
     }
 }
 
+/// Whether the process serving the pipe `h` runs as this account. Pipe names are one namespace for the whole PC, so another account
+/// signed in at the same time could take one of these names first and receive what is sent to it: the folders and arguments of a
+/// start, the Dock's search answers (a private security report, 2026-12-15). The server's token names its account. An elevated
+/// rustyfiles' token may not be readable from a normal process (see [`same_program_runs_elevated`]); then the server must run a
+/// program file from this program's own folder, in this session. What cannot be told is no.
+pub(crate) fn server_is_this_user(h: HANDLE) -> bool {
+    use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    // SAFETY: plain queries; every handle opened here is closed here
+    unsafe {
+        let mut pid = 0u32;
+        if GetNamedPipeServerProcessId(h, &mut pid).is_err() || pid == 0 {
+            return false;
+        }
+        if pid == GetCurrentProcessId() {
+            return true;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut token = HANDLE::default();
+        let theirs = if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_ok() {
+            let sid = crate::dock::startuser::sid_of_token(token);
+            let _ = CloseHandle(token);
+            sid
+        } else {
+            None
+        };
+        let answer = match (theirs, crate::dock::startuser::current_sid()) {
+            (Some(theirs), Some(mine)) => theirs.eq_ignore_ascii_case(&mine),
+            (None, Some(_)) => {
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                let image = QueryFullProcessImageNameW(
+                    process,
+                    PROCESS_NAME_WIN32,
+                    windows::core::PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok()
+                .then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])));
+                let mut s = u32::MAX;
+                let same_session = ProcessIdToSessionId(pid, &mut s).is_ok() && s == session_id();
+                let folder =
+                    |p: &std::path::Path| p.parent().map(|d| d.to_string_lossy().to_lowercase());
+                let same_folder = match (image, std::env::current_exe().ok()) {
+                    (Some(theirs), Some(mine)) => {
+                        folder(&theirs).is_some() && folder(&theirs) == folder(&mine)
+                    }
+                    _ => false,
+                };
+                same_session && same_folder
+            }
+            _ => false,
+        };
+        let _ = CloseHandle(process);
+        if !answer {
+            log::warn!(
+                "pipe: the process {pid} serving a rustyfiles pipe is not this account's; nothing was sent to it"
+            );
+        }
+        answer
+    }
+}
+
 /// Another process of this very program file, in this session, that runs elevated (or whose token this process may not read).
 fn same_program_runs_elevated() -> bool {
-    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
     use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-    use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-    let Ok(me) = std::env::current_exe() else { return false };
-    let Some(my_name) = me.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return false };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    let Ok(me) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(my_name) = me.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
+        return false;
+    };
     let image_of = |pid: u32| -> Option<std::path::PathBuf> {
         // SAFETY: the handle is closed before returning
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
             let mut buf = [0u16; 1024];
             let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+            let ok = QueryFullProcessImageNameW(
+                h,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
             let _ = CloseHandle(h);
             ok.then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
         }
@@ -224,17 +340,30 @@ fn same_program_runs_elevated() -> bool {
         let mine = GetCurrentProcessId();
         let mut session = 0u32;
         let _ = ProcessIdToSessionId(mine, &mut session);
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
-        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return false;
+        };
+        let mut e = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
         let mut found = false;
         let mut more = Process32FirstW(snap, &mut e).is_ok();
         while more && !found {
-            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            let n = e
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(e.szExeFile.len());
             let pid = e.th32ProcessID;
-            if pid != mine && String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase() == my_name {
+            if pid != mine && String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase() == my_name
+            {
                 let mut s = u32::MAX;
                 let same_session = ProcessIdToSessionId(pid, &mut s).is_ok() && s == session;
-                let same_file = image_of(pid).is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&me.to_string_lossy()));
+                let same_file = image_of(pid).is_some_and(|p| {
+                    p.to_string_lossy()
+                        .eq_ignore_ascii_case(&me.to_string_lossy())
+                });
                 found = same_session && same_file && elevation_of(Some(pid)).unwrap_or(true);
             }
             more = Process32NextW(snap, &mut e).is_ok();
@@ -249,7 +378,12 @@ pub fn notice(title: &str, text: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
     let (t, x) = (wide(title), wide(text));
     unsafe {
-        let _ = MessageBoxW(None, PCWSTR(x.as_ptr()), PCWSTR(t.as_ptr()), MB_OK | MB_ICONINFORMATION);
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(x.as_ptr()),
+            PCWSTR(t.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
     }
 }
 
@@ -257,7 +391,9 @@ pub fn notice(title: &str, text: &str) {
 pub fn wait_until_gone(what: &str) -> bool {
     let w = presence_name(what);
     unsafe {
-        let Ok(h) = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(w.as_ptr())) else { return false };
+        let Ok(h) = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(w.as_ptr())) else {
+            return false;
+        };
         let got = WaitForSingleObject(h, INFINITE);
         if got == WAIT_OBJECT_0 || got == WAIT_ABANDONED {
             let _ = ReleaseMutex(h);
@@ -271,7 +407,9 @@ pub fn wait_until_gone(what: &str) -> bool {
 pub fn wait_for_process(pid: u32) -> bool {
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return false };
+        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            return false;
+        };
         let _ = WaitForSingleObject(h, INFINITE);
         let _ = CloseHandle(h);
         true
@@ -288,8 +426,8 @@ pub fn acquire(message: &str) -> Role {
 /// receives from, the user's.
 pub fn instance_name() -> String {
     match std::env::var("RUSTYFILES_INSTANCE") {
-        Ok(n) if !n.is_empty() => format!("rustyfiles-{n}"),
-        _ => "rustyfiles".to_string(),
+        Ok(n) if !n.is_empty() => format!("rustyfiles-ce-{n}"),
+        _ => "rustyfiles-ce".to_string(),
     }
 }
 
@@ -340,7 +478,15 @@ fn send(pipe: &str, message: &str) -> bool {
         // the test below, 199 of 200 such pairs lost a message). The pipe's own wait is for exactly this.
         let mut tries = 0;
         let h = loop {
-            match CreateFileW(PCWSTR(w.as_ptr()), GENERIC_WRITE.0, FILE_SHARE_NONE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) {
+            match CreateFileW(
+                PCWSTR(w.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            ) {
                 Ok(h) => break h,
                 Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() && tries < BUSY_TRIES => {
                     tries += 1;
@@ -350,6 +496,10 @@ fn send(pipe: &str, message: &str) -> bool {
                 Err(_) => return false,
             }
         };
+        if !server_is_this_user(h) {
+            let _ = CloseHandle(h);
+            return false;
+        }
         let mut bytes = message.as_bytes().to_vec();
         bytes.push(b'\n');
         let ok = WriteFile(h, Some(&bytes), None, None).is_ok();
@@ -365,16 +515,99 @@ pub fn serve(on_message: impl Fn(String) + Send + Sync + 'static) {
     serve_app(&instance_name(), on_message)
 }
 
+/// Returns `true` iff the single-instance mutex for `app` currently exists (another process is running).
+pub fn is_instance_running(app: &str) -> bool {
+    let w = wide(&names_for(app).0);
+    unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(w.as_ptr())) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// Owned Win32 security descriptor restricted to `sid`, `SYSTEM`, and `Administrators`.
+/// Fails closed (`Err`) if SID is missing or SDDL conversion fails (Codex A12: never fall back to `None` default DACL).
+pub struct OwnedPipeSd(windows::Win32::Security::PSECURITY_DESCRIPTOR);
+
+impl OwnedPipeSd {
+    pub fn for_sid(sid: Option<&str>) -> Result<Self, String> {
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::PSECURITY_DESCRIPTOR;
+        let sid = sid
+            .map(str::trim)
+            .filter(|s| s.starts_with("S-1-"))
+            .ok_or_else(|| "missing or invalid current-user SID for named pipe DACL".to_string())?;
+        let sddl = wide(&format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)"));
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        }
+        .map_err(|e| format!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {e}"))?;
+        if sd.0.is_null() {
+            return Err("security descriptor conversion produced a null pointer".to_string());
+        }
+        Ok(Self(sd))
+    }
+
+    pub fn raw(&self) -> *mut core::ffi::c_void {
+        self.0.0
+    }
+}
+
+unsafe impl Send for OwnedPipeSd {}
+unsafe impl Sync for OwnedPipeSd {}
+
+impl Drop for OwnedPipeSd {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.0.0)));
+            }
+            self.0.0 = std::ptr::null_mut();
+        }
+    }
+}
+
 /// [`serve`] for another application of the bundle.
 pub fn serve_app(app: &str, on_message: impl Fn(String) + Send + Sync + 'static) {
     let on_message = std::sync::Arc::new(on_message);
     let (_, pipe_name) = names_for(app);
+    let sid = crate::dock::startuser::current_sid();
+    let owned_sd = match OwnedPipeSd::for_sid(sid.as_deref()) {
+        Ok(sd) => sd,
+        Err(e) => {
+            log::error!("single instance pipe aborted (fail-closed DACL, Codex A12): {e}");
+            return;
+        }
+    };
     std::thread::Builder::new()
         .name("rf-instance-pipe".into())
         .spawn(move || {
+            use windows::Win32::Security::SECURITY_ATTRIBUTES;
             let w = wide(&pipe_name);
             let make = |first: bool| unsafe {
-                let access = if first { PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE } else { PIPE_ACCESS_INBOUND };
+                let access = if first {
+                    PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE
+                } else {
+                    PIPE_ACCESS_INBOUND
+                };
+                let attrs = SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: owned_sd.raw(),
+                    bInheritHandle: false.into(),
+                };
                 CreateNamedPipeW(
                     PCWSTR(w.as_ptr()),
                     access,
@@ -383,13 +616,10 @@ pub fn serve_app(app: &str, on_message: impl Fn(String) + Send + Sync + 'static)
                     0,
                     64 * 1024,
                     0,
-                    None,
+                    Some(&attrs),
                 )
             };
             let mut listening = make(true);
-            // (the first instance is refused while a pipe of this name still exists: a copy that just ended, on a restart or an
-            // update, can hold its pipe for a moment after its mutex is free. Waiting it out keeps this copy reachable; giving up
-            // at once would leave it with no pipe for the rest of its life, so every later start would open a new copy.)
             for _ in 0..30 {
                 if !listening.is_invalid() {
                     break;
@@ -443,31 +673,44 @@ mod app_tests {
 
     #[test]
     fn apps_have_separate_names() {
-        let (m1, p1) = names_for("rustyfiles");
-        let (m2, p2) = names_for("directlook");
+        let (m1, p1) = names_for("rustyfiles-ce");
+        let (m2, p2) = names_for("directlook-ce");
         assert_ne!(m1, m2);
         assert_ne!(p1, p2);
-        assert!(p2.contains("directlook"));
+        assert!(p1.contains("rustyfiles-ce"));
+        assert!(p2.contains("directlook-ce"));
     }
 
     #[test]
     fn the_shell_host_group_is_told_apart_by_session_and_the_others_are_not() {
-        let (m1, p1) = names_in_session("rustyfiles-dock", 1);
-        let (m2, p2) = names_in_session("rustyfiles-dock", 2);
-        let (m3, p3) = names_in_session("rustyfiles-dock", 3);
+        let (m1, p1) = names_in_session("rustyfiles-ce-dock", 1);
+        let (m2, p2) = names_in_session("rustyfiles-ce-dock", 2);
+        let (m3, p3) = names_in_session("rustyfiles-ce-dock", 3);
         assert_ne!(p1, p2, "a pipe is machine-wide: it must carry the session");
         assert_ne!(p2, p3);
         assert_ne!(m1, m2);
         assert_ne!(m2, m3);
-        assert!(m1.starts_with("Local\\"), "the mutex stays in the per-session namespace");
-        // the console session keeps the name an older copy computes, so that an old main app still reaches a newer dock
-        assert_eq!(names_in_session("rustyfiles-dock", 0), (m1.clone(), p1.clone()));
+        assert!(
+            m1.starts_with("Local\\"),
+            "the mutex stays in the per-session namespace"
+        );
+        // the console session keeps the name without session suffix
+        assert_eq!(
+            names_in_session("rustyfiles-ce-dock", 0),
+            (m1.clone(), p1.clone())
+        );
         assert!(!p1.contains("-s1"), "{p1}");
         // the same session, the same name: a second --dock or --shell finds the first
-        assert_eq!(names_in_session("rustyfiles-dock", 1), (m1, p1));
-        // the main app and DirectLook keep the names older copies know
-        assert_eq!(names_in_session("rustyfiles", 1), names_in_session("rustyfiles", 2));
-        assert_eq!(names_in_session("directlook", 1), names_in_session("directlook", 5));
+        assert_eq!(names_in_session("rustyfiles-ce-dock", 1), (m1, p1));
+        // the main app and DirectLook keep session-independent names
+        assert_eq!(
+            names_in_session("rustyfiles-ce", 1),
+            names_in_session("rustyfiles-ce", 2)
+        );
+        assert_eq!(
+            names_in_session("directlook-ce", 1),
+            names_in_session("directlook-ce", 5)
+        );
         assert!(session_id() < 1_000_000);
     }
 
@@ -485,7 +728,10 @@ mod app_tests {
             assert!(t.elapsed().as_secs() < 3, "pipe never came up");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap(), "merhaba");
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap(),
+            "merhaba"
+        );
     }
 
     /// Issue 18: the main app asks the dock "are you there?" and, when it is, tells it "stop" right after. The server takes one
@@ -512,7 +758,10 @@ mod app_tests {
                 refused += 1;
             }
         }
-        assert_eq!(refused, 0, "a message that follows another at once must not be lost");
+        assert_eq!(
+            refused, 0,
+            "a message that follows another at once must not be lost"
+        );
         let mut got = 0;
         while let Ok(m) = rx.recv_timeout(std::time::Duration::from_secs(2)) {
             got += usize::from(m.starts_with("stop "));
@@ -551,7 +800,10 @@ mod app_tests {
             })
         };
         std::thread::sleep(std::time::Duration::from_millis(150));
-        assert!(!waiter.is_finished(), "it waits while the owner keeps the sign");
+        assert!(
+            !waiter.is_finished(),
+            "it waits while the owner keeps the sign"
+        );
         go.send(()).unwrap();
         owner.join().unwrap();
         assert!(waiter.join().unwrap() >= std::time::Duration::from_millis(100));
@@ -563,5 +815,16 @@ mod app_tests {
         };
         dies.join().unwrap();
         assert!(wait_until_gone(&what));
+    }
+
+    #[test]
+    fn a12_pipe_dacl_fails_closed_without_valid_sid_and_accepts_current_user() {
+        assert!(OwnedPipeSd::for_sid(None).is_err());
+        assert!(OwnedPipeSd::for_sid(Some("")).is_err());
+        assert!(OwnedPipeSd::for_sid(Some("not-a-sid")).is_err());
+        assert!(OwnedPipeSd::for_sid(Some("S-1-BAD-SID")).is_err());
+        let sid = crate::dock::startuser::current_sid().expect("current user SID must exist");
+        let sd = OwnedPipeSd::for_sid(Some(&sid)).expect("valid user SID must produce DACL");
+        assert!(!sd.raw().is_null());
     }
 }

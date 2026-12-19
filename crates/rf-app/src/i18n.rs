@@ -45,7 +45,10 @@ impl Lang {
             "system" => Lang::System,
             "tr" | "tr-TR" => Lang::Tr,
             "en" | "en-US" => Lang::En,
-            c => LOCALES.iter().position(|l| l.0.eq_ignore_ascii_case(c)).map_or(Lang::System, |i| Lang::Other(i as u16)),
+            c => LOCALES
+                .iter()
+                .position(|l| l.0.eq_ignore_ascii_case(c))
+                .map_or(Lang::System, |i| Lang::Other(i as u16)),
         }
     }
 
@@ -70,11 +73,15 @@ impl Lang {
         }
     }
 
-    /// Every language offered: Turkish, English, then the locale files, by name. Right-to-left
-    /// languages are left out until GPUI lays text out right to left (they draw reversed now).
+    /// Every language offered: Turkish, English, then the locale files, by name. Arabic (`ar`)
+    /// is unlocked with Community Enhanced RTL shaping; other RTL locales remain gated until
+    /// their full locale pass.
     pub fn all() -> Vec<Lang> {
         let mut v = vec![Lang::Tr, Lang::En];
-        let mut others: Vec<Lang> = (0..LOCALES.len() as u16).map(Lang::Other).filter(|l| !l.is_rtl()).collect();
+        let mut others: Vec<Lang> = (0..LOCALES.len() as u16)
+            .map(Lang::Other)
+            .filter(|l| !l.is_rtl() || l.code() == "ar")
+            .collect();
         others.sort_by_key(|l| l.native_name().to_lowercase());
         v.extend(others);
         v
@@ -82,7 +89,7 @@ impl Lang {
 }
 
 impl Lang {
-    fn is_rtl(self) -> bool {
+    pub fn is_rtl(self) -> bool {
         RTL.contains(&self.code())
     }
 }
@@ -161,17 +168,31 @@ fn match_tag(tag: &str) -> Lang {
     match lang {
         "tr" => return Lang::Tr,
         "en" if lower != "en-gb" => return Lang::En,
-        // right to left: English until GPUI can draw it
-        "ar" | "he" | "iw" | "fa" => return Lang::En,
+        // non-Arabic RTL locales remain English until verified
+        "he" | "iw" | "fa" => return Lang::En,
         _ => {}
     }
-    let pick = |code: &str| LOCALES.iter().position(|l| l.0.eq_ignore_ascii_case(code)).map(|i| Lang::Other(i as u16));
+    let pick = |code: &str| {
+        LOCALES
+            .iter()
+            .position(|l| l.0.eq_ignore_ascii_case(code))
+            .map(|i| Lang::Other(i as u16))
+    };
     // exact tag first ("pt-BR", "en-GB", "es-ES")
     if let Some(l) = pick(tag) {
         return l;
     }
     let special = match lang {
-        "zh" => Some(if ["-tw", "-hk", "-mo", "-hant"].iter().any(|s| lower.contains(s)) { "zh-Hant" } else { "zh-Hans" }),
+        "zh" => Some(
+            if ["-tw", "-hk", "-mo", "-hant"]
+                .iter()
+                .any(|s| lower.contains(s))
+            {
+                "zh-Hant"
+            } else {
+                "zh-Hans"
+            },
+        ),
         "sr" => Some("sr-Cyrl"),
         "no" | "nb" | "nn" => Some("nb-NO"),
         "es" => Some(if lower == "es-es" { "es-ES" } else { "es-419" }),
@@ -185,7 +206,11 @@ fn match_tag(tag: &str) -> Lang {
     // same language, any region ("de-AT" → "de-DE")
     LOCALES
         .iter()
-        .position(|l| l.0.split('-').next().is_some_and(|x| x.eq_ignore_ascii_case(lang)))
+        .position(|l| {
+            l.0.split('-')
+                .next()
+                .is_some_and(|x| x.eq_ignore_ascii_case(lang))
+        })
         .map_or(Lang::En, |i| Lang::Other(i as u16))
 }
 
@@ -205,8 +230,18 @@ fn system_lang() -> Lang {
 fn system_lang() -> Lang {
     for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(val) = std::env::var(var) {
-            let tag = val.split('.').next().unwrap_or("").split('@').next().unwrap_or("").replace('_', "-");
-            if !tag.is_empty() && !tag.eq_ignore_ascii_case("C") && !tag.eq_ignore_ascii_case("POSIX") {
+            let tag = val
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .split('@')
+                .next()
+                .unwrap_or("")
+                .replace('_', "-");
+            if !tag.is_empty()
+                && !tag.eq_ignore_ascii_case("C")
+                && !tag.eq_ignore_ascii_case("POSIX")
+            {
                 return match_tag(&tag);
             }
         }
@@ -278,7 +313,9 @@ fn ago_template(key: &str, tr: &'static str, en: &'static str) -> &'static str {
 /// The active (resolved) language.
 pub fn active() -> Lang {
     #[cfg(test)]
-    let code = TEST_ACTIVE.get().unwrap_or_else(|| ACTIVE.load(Ordering::Relaxed));
+    let code = TEST_ACTIVE
+        .get()
+        .unwrap_or_else(|| ACTIVE.load(Ordering::Relaxed));
     #[cfg(not(test))]
     let code = ACTIVE.load(Ordering::Relaxed);
     match code {
@@ -292,21 +329,32 @@ pub fn is_tr() -> bool {
     active() == Lang::Tr
 }
 
+pub fn is_rtl_active() -> bool {
+    active().is_rtl()
+}
+
 static EN: LazyLock<HashMap<&'static str, &'static str>> =
     LazyLock::new(|| crate::i18n_en::EN.iter().copied().collect());
 
 /// Parsed locale files, each on first use. Texts are leaked once (a few hundred per language).
-static TABLES: LazyLock<Vec<OnceLock<HashMap<u32, &'static str>>>> = LazyLock::new(|| LOCALES.iter().map(|_| OnceLock::new()).collect());
+static TABLES: LazyLock<Vec<OnceLock<HashMap<u32, &'static str>>>> =
+    LazyLock::new(|| LOCALES.iter().map(|_| OnceLock::new()).collect());
 
 fn table(i: u16) -> Option<&'static HashMap<u32, &'static str>> {
     let cell = TABLES.get(i as usize)?;
     Some(cell.get_or_init(|| {
-        let raw: HashMap<String, String> = serde_json::from_str(LOCALES[i as usize].1).unwrap_or_else(|e| {
-            log::warn!("i18n: {} unreadable: {e}", LOCALES[i as usize].0);
-            HashMap::new()
-        });
+        let raw: HashMap<String, String> = serde_json::from_str(LOCALES[i as usize].1)
+            .unwrap_or_else(|e| {
+                log::warn!("i18n: {} unreadable: {e}", LOCALES[i as usize].0);
+                HashMap::new()
+            });
         raw.into_iter()
-            .filter_map(|(k, v)| Some((u32::from_str_radix(&k, 16).ok()?, &*Box::leak(v.into_boxed_str()))))
+            .filter_map(|(k, v)| {
+                Some((
+                    u32::from_str_radix(&k, 16).ok()?,
+                    &*Box::leak(v.into_boxed_str()),
+                ))
+            })
             .collect()
     }))
 }
@@ -315,8 +363,9 @@ fn table(i: u16) -> Option<&'static HashMap<u32, &'static str>> {
 /// finds things by the names people read in English issues, notes and changelogs (issue 381). `None` for English itself and for a
 /// text no table has. A table per language from shown text to English, made once.
 pub fn english_of(shown: &str) -> Option<&'static str> {
-    static MAPS: LazyLock<parking_lot::Mutex<HashMap<u16, &'static HashMap<&'static str, &'static str>>>> =
-        LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+    static MAPS: LazyLock<
+        parking_lot::Mutex<HashMap<u16, &'static HashMap<&'static str, &'static str>>>,
+    > = LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
     let (lang, i) = match active() {
         Lang::En => return None,
         Lang::Tr | Lang::System => (u16::MAX, None),
@@ -327,7 +376,9 @@ pub fn english_of(shown: &str) -> Option<&'static str> {
         for (&tr, &en) in EN.iter() {
             let local = match i {
                 None => tr,
-                Some(i) => table(i).and_then(|t| t.get(&key_id(tr)).copied()).unwrap_or(en),
+                Some(i) => table(i)
+                    .and_then(|t| t.get(&key_id(tr)).copied())
+                    .unwrap_or(en),
             };
             m.entry(local).or_insert(en);
         }
@@ -338,7 +389,9 @@ pub fn english_of(shown: &str) -> Option<&'static str> {
 
 /// The id of a key: FNV-1a 32 over its UTF-8 bytes (same as the tools in scripts/).
 pub fn key_id(key: &str) -> u32 {
-    key.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+    key.bytes().fold(0x811C_9DC5u32, |h, b| {
+        (h ^ b as u32).wrapping_mul(0x0100_0193)
+    })
 }
 
 /// Looks `key` up in the active non-Turkish language (None when missing).
@@ -346,7 +399,9 @@ fn lookup(key: &str) -> Option<&'static str> {
     match active() {
         Lang::Tr | Lang::System => None,
         Lang::En => EN.get(key).copied(),
-        Lang::Other(i) => table(i).and_then(|t| t.get(&key_id(key)).copied()).or_else(|| EN.get(key).copied()),
+        Lang::Other(i) => table(i)
+            .and_then(|t| t.get(&key_id(key)).copied())
+            .or_else(|| EN.get(key).copied()),
     }
 }
 
@@ -386,7 +441,9 @@ pub fn tx(tr: &'static str, en: &'static str) -> &'static str {
     match active() {
         Lang::Tr | Lang::System => tr,
         Lang::En => en,
-        Lang::Other(i) => table(i).and_then(|t| t.get(&key_id(&format!("en:{en}"))).copied()).unwrap_or(en),
+        Lang::Other(i) => table(i)
+            .and_then(|t| t.get(&key_id(&format!("en:{en}"))).copied())
+            .unwrap_or(en),
     }
 }
 
@@ -396,7 +453,8 @@ pub fn tx(tr: &'static str, en: &'static str) -> &'static str {
 /// A text that ends with a code in brackets, "<text> (kod <number>)": the text and the number.
 fn coded(s: &str) -> Option<(&str, &str)> {
     let (head, code) = s.strip_suffix(')')?.rsplit_once(" (kod ")?;
-    (!head.is_empty() && !code.is_empty() && code.chars().all(|c| c.is_ascii_digit() || c == '-')).then_some((head, code))
+    (!head.is_empty() && !code.is_empty() && code.chars().all(|c| c.is_ascii_digit() || c == '-'))
+        .then_some((head, code))
 }
 
 pub fn td(s: &str) -> String {
@@ -409,14 +467,22 @@ pub fn td(s: &str) -> String {
     // "<text> (kod 87)": a text with a system code after it. The number makes the whole text one nobody listed, so it was shown in
     // Turkish in every language (issue 23, a user of the English interface, with a picture: "Listeleme hatası (kod 87)").
     if let Some((head, code)) = coded(s) {
-        return format!("{} ({} {code})", lookup(head).unwrap_or(head), lookup("kod").unwrap_or("code"));
+        return format!(
+            "{} ({} {code})",
+            lookup(head).unwrap_or(head),
+            lookup("kod").unwrap_or("code")
+        );
     }
     // "<what>: <why>", each part on its own: an FTP error is "InternetConnect: zaman aşımı", whose first part is a name and whose
     // second is listed (issue 376: the reason stayed Turkish in the English interface)
     if s.contains(": ") {
         let parts: Vec<&str> = s.split(": ").collect();
         if parts.iter().any(|p| lookup(p).is_some()) {
-            return parts.iter().map(|p| lookup(p).unwrap_or(p)).collect::<Vec<_>>().join(": ");
+            return parts
+                .iter()
+                .map(|p| lookup(p).unwrap_or(p))
+                .collect::<Vec<_>>()
+                .join(": ");
         }
     }
     s.to_string()
@@ -444,19 +510,40 @@ fn counted(n: usize, tr: &str, one: &str, other: &str, en_one: &str, en_other: &
         Lang::Tr | Lang::System => tr.replace("{n}", &n.to_string()),
         _ => {
             let fallback = if n == 1 { en_one } else { en_other };
-            template(if n == 1 { one } else { other }).unwrap_or(fallback).replace("{n}", &n.to_string())
+            let out = template(if n == 1 { one } else { other })
+                .unwrap_or(fallback)
+                .replace("{n}", &n.to_string());
+            if crate::rtl::has_rtl(&out) {
+                format!("\u{200F}\u{2067}{out}\u{2069}")
+            } else {
+                out
+            }
         }
     }
 }
 
 /// "1 öğe" / "5 öğe" (Tr), "1 item" / "5 items" (En).
 pub fn items(n: usize) -> String {
-    counted(n, "{n} öğe", "@items_one", "@items_other", "{n} item", "{n} items")
+    counted(
+        n,
+        "{n} öğe",
+        "@items_one",
+        "@items_other",
+        "{n} item",
+        "{n} items",
+    )
 }
 
 /// "3 öğe seçildi" / "3 items selected".
 pub fn items_selected(n: usize) -> String {
-    counted(n, "{n} öğe seçildi", "@selected_one", "@selected_other", "{n} item selected", "{n} items selected")
+    counted(
+        n,
+        "{n} öğe seçildi",
+        "@selected_one",
+        "@selected_other",
+        "{n} item selected",
+        "{n} items selected",
+    )
 }
 
 #[macro_export]
@@ -497,9 +584,11 @@ mod tests {
         for l in Lang::all() {
             assert_eq!(Lang::from_code(l.code()), l);
             assert!(!l.native_name().is_empty());
-            assert!(!l.is_rtl());
+            assert!(!l.is_rtl() || l.code() == "ar");
         }
-        assert_eq!(match_tag("ar-SA"), Lang::En);
+        assert_eq!(match_tag("ar-SA").code(), "ar");
+        assert_eq!(match_tag("ar-EG").code(), "ar");
+        assert_eq!(match_tag("he-IL"), Lang::En);
         if let Some(i) = LOCALES.iter().position(|l| l.0 == "de-DE") {
             assert_eq!(match_tag("de-AT"), Lang::Other(i as u16));
         }
@@ -530,13 +619,33 @@ mod tests {
         // a text with a system code after it is translated around its number
         assert_eq!(td("Listeleme hatası (kod 87)"), "Listing error (code 87)");
         // issue 376: every part of "<step>: <reason>" (FTP's errors), a name that is not listed kept as it is
-        assert_eq!(td("FTP bağlantısı: zaman aşımı"), "FTP connection: timed out");
-        assert_eq!(td("InternetConnect: zaman aşımı"), "InternetConnect: timed out");
-        assert_eq!(td("FTP listeleme: bağlantı kesildi"), "FTP listing: the connection was lost");
+        assert_eq!(
+            td("FTP bağlantısı: zaman aşımı"),
+            "FTP connection: timed out"
+        );
+        assert_eq!(
+            td("InternetConnect: zaman aşımı"),
+            "InternetConnect: timed out"
+        );
+        assert_eq!(
+            td("FTP listeleme: bağlantı kesildi"),
+            "FTP listing: the connection was lost"
+        );
         assert_eq!(td("Listeleme hatası (kod -5)"), "Listing error (code -5)");
-        assert_eq!(td("bilinmeyen bir metin (kod 3)"), "bilinmeyen bir metin (code 3)", "a text nobody listed keeps its words");
-        assert_eq!(td("rapor (kod yok).txt"), "rapor (kod yok).txt", "a file's name that only looks like it is left alone");
-        assert_eq!(coded("Listeleme hatası (kod 87)"), Some(("Listeleme hatası", "87")));
+        assert_eq!(
+            td("bilinmeyen bir metin (kod 3)"),
+            "bilinmeyen bir metin (code 3)",
+            "a text nobody listed keeps its words"
+        );
+        assert_eq!(
+            td("rapor (kod yok).txt"),
+            "rapor (kod yok).txt",
+            "a file's name that only looks like it is left alone"
+        );
+        assert_eq!(
+            coded("Listeleme hatası (kod 87)"),
+            Some(("Listeleme hatası", "87"))
+        );
         assert_eq!(coded("(kod 87)"), None);
         assert_eq!(coded("Listeleme hatası (kod )"), None);
         assert_eq!(td("kullanıcı dosyası.txt"), "kullanıcı dosyası.txt");
@@ -551,12 +660,20 @@ mod tests {
         // every locale file: readable, and a missing text falls back to English
         for i in 0..LOCALES.len() as u16 {
             set(Lang::Other(i));
-            assert!(!table(i).unwrap().is_empty(), "{} is empty or unreadable", LOCALES[i as usize].0);
+            assert!(
+                !table(i).unwrap().is_empty(),
+                "{} is empty or unreadable",
+                LOCALES[i as usize].0
+            );
             assert!(!t("Yeni klasör").is_empty());
             assert!(items(5).contains('5'));
             // issue 381: a shown name leads to its English one (the settings search)
             let shown = t("Yeni klasör");
-            assert!(shown == "New folder" || english_of(shown) == Some("New folder"), "{}: {shown}", LOCALES[i as usize].0);
+            assert!(
+                shown == "New folder" || english_of(shown) == Some("New folder"),
+                "{}: {shown}",
+                LOCALES[i as usize].0
+            );
             // every locale has the three counted relative times, and the number is in them
             for kind in [
                 rf_core::format::Relative::Minute,
@@ -584,7 +701,11 @@ mod tests {
             assert_eq!(relative_words(rf_core::format::Relative::Day), "{n} 天前");
         }
         set(Lang::Tr);
-        assert_eq!(td("Listeleme hatası (kod 87)"), "Listeleme hatası (kod 87)", "Turkish is the text itself");
+        assert_eq!(
+            td("Listeleme hatası (kod 87)"),
+            "Listeleme hatası (kod 87)",
+            "Turkish is the text itself"
+        );
         assert_eq!(english_of("Yeni klasör"), Some("New folder"));
         assert_eq!(english_of("bambaşka bir metin"), None);
         assert_eq!(rf_core::format::size(1536), "1,50 KB");
@@ -593,5 +714,34 @@ mod tests {
             relative_words(rf_core::format::Relative::Minute),
             "{n} dakika önce"
         );
+    }
+
+    #[test]
+    fn ce_stable_phase_strings_resolve_in_en_and_ar() {
+        let keys = [
+            "Yerel anlık yedek oluştur",
+            "Yedek al",
+            "Yerel yedek oluşturuldu",
+            "Tek tıkla gizlilik sıfırlama",
+            "Geçmişi temizle…",
+            "Çözümlenmemiş kurtarma kayıtları bulunduğu için Recovery klasörü korunacaktır.",
+            "Recovery klasörü çözümlenmemiş kurtarma kayıtları nedeniyle korundu.",
+            "Gizlilik sıfırlama tamamlandı",
+        ];
+        set(Lang::En);
+        for k in keys {
+            let v = td(k);
+            assert_ne!(v, k, "missing EN translation for {k:?}");
+            assert!(!v.trim().is_empty());
+        }
+        let ar = Lang::from_code("ar");
+        assert!(matches!(ar, Lang::Other(_)), "ar locale must be embedded");
+        set(ar);
+        for k in keys {
+            let v = td(k);
+            assert_ne!(v, k, "missing AR translation for {k:?}");
+            assert!(!v.trim().is_empty());
+        }
+        set(Lang::Tr);
     }
 }

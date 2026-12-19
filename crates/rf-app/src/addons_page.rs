@@ -19,10 +19,10 @@ use gpui_kit::*;
 use gpui_kit::component::input::InputState;
 
 use crate::addons::{self, AddonInfo, Manifest};
-use crate::themes_market::{self, ThemeInfo, ThemeList};
 use crate::settings_view::{button, card};
 use crate::t;
 use crate::theme::Palette;
+use crate::themes_market::{self, ThemeInfo, ThemeList};
 
 /// An install or update under way: the bytes so far and in all, and its cancel switch.
 struct Busy {
@@ -48,12 +48,20 @@ struct State {
     addon_search: Option<Entity<InputState>>,
     /// The search box over the themes (made by [`ensure_search`]: an input needs a window) and what it was last read as.
     theme_search: Option<Entity<InputState>>,
+    theme_search_lang: Option<crate::i18n::Lang>,
     theme_query: String,
     theme_filter: ThemeFilter,
     /// How many of the matches are on the page (a store of hundreds of themes shows [`THEMES_AT_FIRST`], then more on a click).
     theme_shown: usize,
     /// Each theme's name and author, folded, in the list's order: what the search looks in (made once when the list arrives).
     theme_hay: Vec<String>,
+    /// The store's themes that are in the themes folder, by id: read with the list (off the interface thread), then kept up to date
+    /// by Install and Remove.
+    theme_installed: std::collections::HashSet<String>,
+    /// [`Self::theme_installed`] and the applied theme as they were when the list last started over (read, searched, filtered):
+    /// those come first ([`installed_first`]). A copy, not the live set, so a card does not jump to the top from under the pointer
+    /// as soon as its Install is clicked, while its Apply is the next click.
+    theme_first: (std::collections::HashSet<String>, String),
     /// Each add-on's logo once read (`None`: there is none, it could not be read: the card keeps its symbol).
     logos: HashMap<String, Option<Arc<RenderImage>>>,
     logo_loading: std::collections::HashSet<String>,
@@ -67,6 +75,9 @@ struct State {
     /// Add-ons whose "Check for updates" is reading the list now, and those it found up to date.
     checking: std::collections::HashSet<String>,
     up_to_date: std::collections::HashSet<String>,
+    /// Community Enhanced privacy gate: external add-on/theme catalogs (`raw.githubusercontent.com`)
+    /// are NEVER fetched automatically when opening Settings; requires an explicit user click.
+    catalog_requested_by_user: bool,
     /// Each add-on's stars and downloads, by id: the numbers kept on disk at once, GitHub's when they have come.
     stats: HashMap<String, addons::Stats>,
     /// The numbers were asked for (once for a list; the page's Refresh asks again), and whether the next asking is the Refresh's.
@@ -88,8 +99,15 @@ enum AddonSort {
 
 /// `shown` (indexes into the list) in the chosen order. By a number: the largest first, and an add-on whose numbers have not come
 /// (or that is not on GitHub) after those that have them, in the list's order.
-fn sorted_addons(list: &[AddonInfo], mut shown: Vec<usize>, sort: AddonSort, stats: &HashMap<String, addons::Stats>) -> Vec<usize> {
-    let number = |i: &usize, pick: fn(&addons::Stats) -> u64| std::cmp::Reverse(stats.get(&list[*i].id).map(pick));
+fn sorted_addons(
+    list: &[AddonInfo],
+    mut shown: Vec<usize>,
+    sort: AddonSort,
+    stats: &HashMap<String, addons::Stats>,
+) -> Vec<usize> {
+    let number = |i: &usize, pick: fn(&addons::Stats) -> u64| {
+        std::cmp::Reverse(stats.get(&list[*i].id).map(pick))
+    };
     match sort {
         AddonSort::List => {}
         AddonSort::Downloads => shown.sort_by_key(|i| number(i, |s| s.downloads)),
@@ -101,7 +119,13 @@ fn sorted_addons(list: &[AddonInfo], mut shown: Vec<usize>, sort: AddonSort, sta
 
 /// A count in a few characters for the closed row: 830, 9.6K, 32K, 1.2M.
 fn short_count(n: u64) -> String {
-    let scaled = |v: f64, unit: &str| if v < 10. { format!("{v:.1}{unit}").replace(".0", "") } else { format!("{v:.0}{unit}") };
+    let scaled = |v: f64, unit: &str| {
+        if v < 10. {
+            format!("{v:.1}{unit}").replace(".0", "")
+        } else {
+            format!("{v:.0}{unit}")
+        }
+    };
     match n {
         0..=999 => n.to_string(),
         1_000..=999_499 => scaled(n as f64 / 1e3, "K"),
@@ -135,14 +159,23 @@ fn load_stats(list: &[AddonInfo], cx: &mut App) {
         return;
     }
     st.stats_asked = true;
-    let keep = if std::mem::take(&mut st.fresh_stats) { STATS_KEEP_ON_REFRESH } else { STATS_KEEP };
-    let wanted: Vec<(String, String)> = list.iter().filter(|a| addons::github_repo(&a.source).is_some()).map(|a| (a.id.clone(), a.source.clone())).collect();
+    let keep = if std::mem::take(&mut st.fresh_stats) {
+        STATS_KEEP_ON_REFRESH
+    } else {
+        STATS_KEEP
+    };
+    let wanted: Vec<(String, String)> = list
+        .iter()
+        .filter(|a| addons::github_repo(&a.source).is_some())
+        .map(|a| (a.id.clone(), a.source.clone()))
+        .collect();
     if wanted.is_empty() {
         return;
     }
     cx.spawn(async move |cx| {
         let (kept, age) = cx.background_spawn(async { addons::kept_stats() }).await;
-        let enough = kept_is_enough(age, Some(keep)) && wanted.iter().all(|(id, _)| kept.contains_key(id));
+        let enough =
+            kept_is_enough(age, Some(keep)) && wanted.iter().all(|(id, _)| kept.contains_key(id));
         let shown = kept.clone();
         cx.update(|cx| {
             state(cx).stats = shown;
@@ -178,7 +211,13 @@ fn load_stats(list: &[AddonInfo], cx: &mut App) {
 /// An add-on's stars and downloads as two small marks (a symbol and the number): short on the closed row, in full in the opened one.
 fn stats_marks(p: &Palette, s: addons::Stats, full: bool) -> AnyElement {
     let text = |n: u64| if full { full_count(n) } else { short_count(n) };
-    let mark = |icon: L, n: u64| h_flex().gap_0p5().items_center().child(Icon::new(icon).size(px(11.)).text_color(p.text_tertiary)).child(text(n));
+    let mark = |icon: L, n: u64| {
+        h_flex()
+            .gap_0p5()
+            .items_center()
+            .child(Icon::new(icon).size(px(11.)).text_color(p.text_tertiary))
+            .child(text(n))
+    };
     h_flex()
         .flex_shrink_0()
         .gap_2()
@@ -205,7 +244,11 @@ fn chip(p: &Palette, id: &'static str, label: &str, on: bool) -> Stateful<Div> {
         .bg(if on { p.accent.opacity(0.14) } else { p.hover })
         .text_xs()
         .text_color(if on { p.accent } else { p.text_secondary })
-        .font_weight(if on { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+        .font_weight(if on {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
         .cursor_pointer()
         .tab_index(0)
         .hover(move |s| s.bg(over))
@@ -235,18 +278,69 @@ impl ThemeFilter {
 }
 
 /// The indexes (into the list) of the themes that match the typed words (every word in the name or the author) and the filter.
-fn matching_themes(list: &[ThemeInfo], hay: &[String], query: &str, filter: ThemeFilter) -> Vec<usize> {
-    let words: Vec<String> = query.split_whitespace().map(rf_core::entry::fold_case).collect();
+fn matching_themes(
+    list: &[ThemeInfo],
+    hay: &[String],
+    query: &str,
+    filter: ThemeFilter,
+) -> Vec<usize> {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(rf_core::entry::fold_case)
+        .collect();
     (0..list.len())
-        .filter(|&i| filter.admits(list[i].appearance.as_deref()) && hay.get(i).is_some_and(|h| words.iter().all(|w| h.contains(w.as_str()))))
+        .filter(|&i| {
+            filter.admits(list[i].appearance.as_deref())
+                && hay
+                    .get(i)
+                    .is_some_and(|h| words.iter().all(|w| h.contains(w.as_str())))
+        })
         .collect()
+}
+
+/// `hits` (indexes into the list) with the applied theme first, then the other installed ones, then the rest, each part in the list's
+/// order. The store lists about 2000 themes, twelve at a time: a theme installed from far down the list had to be looked for again
+/// (pressing Show more page after page) to apply it again after trying another one.
+fn installed_first(
+    list: &[ThemeInfo],
+    mut hits: Vec<usize>,
+    installed: &std::collections::HashSet<String>,
+    applied: &str,
+) -> Vec<usize> {
+    // (sort_by_key is stable: within each part the list's order stays)
+    hits.sort_by_key(|&i| {
+        let id = list[i].id.as_str();
+        match (installed.contains(id), id == applied) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, _) => 2,
+        }
+    });
+    hits
+}
+
+/// The order's copy of the installed themes and the applied one is taken again from the live set (see `State::theme_first`).
+fn start_theme_order(cx: &mut App) {
+    let applied = cx
+        .global::<crate::settings::Settings>()
+        .theme_folder
+        .clone();
+    let st = state(cx);
+    st.theme_first = (st.theme_installed.clone(), applied);
 }
 
 /// The indexes (into the list) of the add-ons that match the typed words: every word has to be somewhere in what the page says
 /// about the add-on (`words_of`: its name, its maker, what it is and what it does, in the user's language and in the list's own).
 /// Nothing typed: all of them.
-fn matching_addons(list: &[AddonInfo], query: &str, words_of: impl Fn(&AddonInfo) -> String) -> Vec<usize> {
-    let words: Vec<String> = query.split_whitespace().map(rf_core::entry::fold_case).collect();
+fn matching_addons(
+    list: &[AddonInfo],
+    query: &str,
+    words_of: impl Fn(&AddonInfo) -> String,
+) -> Vec<usize> {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(rf_core::entry::fold_case)
+        .collect();
     if words.is_empty() {
         return (0..list.len()).collect();
     }
@@ -260,8 +354,21 @@ fn matching_addons(list: &[AddonInfo], query: &str, words_of: impl Fn(&AddonInfo
 
 /// Everything the page says about an add-on, as one text for the search.
 fn addon_words(info: &AddonInfo) -> String {
-    let mut text = format!("{} {} {}", info.name, info.id, info.author.as_deref().unwrap_or(""));
-    for part in [Some(summary(info)), details(info), info.summary.clone(), info.description.clone()].into_iter().flatten() {
+    let mut text = format!(
+        "{} {} {}",
+        info.name,
+        info.id,
+        info.author.as_deref().unwrap_or("")
+    );
+    for part in [
+        Some(summary(info)),
+        details(info),
+        info.summary.clone(),
+        info.description.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         text.push(' ');
         text.push_str(&part);
     }
@@ -276,13 +383,20 @@ pub fn ensure_search(window: &mut Window, cx: &mut App) {
         cx.observe(&e, |_, cx| cx.refresh_windows()).detach();
         state(cx).addon_search = Some(e);
     }
-    if state(cx).theme_search.is_some() {
+    let active_lang = crate::i18n::active();
+    if let Some(existing) = state(cx).theme_search.clone() {
+        if state(cx).theme_search_lang != Some(active_lang) {
+            state(cx).theme_search_lang = Some(active_lang);
+            existing.update(cx, |s, cx| s.set_placeholder(t!("Tema ara"), window, cx));
+        }
         return;
     }
     let e = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Tema ara")));
     // typing redraws the page (the box is not part of a view of its own)
     cx.observe(&e, |_, cx| cx.refresh_windows()).detach();
-    state(cx).theme_search = Some(e);
+    let st = state(cx);
+    st.theme_search = Some(e);
+    st.theme_search_lang = Some(active_lang);
 }
 
 impl Global for State {}
@@ -301,7 +415,9 @@ fn load(cx: &mut App) {
     }
     st.loading = true;
     cx.spawn(async move |cx| {
-        let got = cx.background_spawn(async { addons::fetch_manifest() }).await;
+        let got = cx
+            .background_spawn(async { addons::fetch_manifest() })
+            .await;
         cx.update(|cx| {
             let st = cx.global_mut::<State>();
             st.loading = false;
@@ -325,7 +441,9 @@ fn refresh_list(cx: &mut App) {
     st.up_to_date.clear();
     cx.refresh_windows();
     cx.spawn(async move |cx| {
-        let got = cx.background_spawn(async { addons::fetch_manifest().map(|m| (updates_in(&m), m)) }).await;
+        let got = cx
+            .background_spawn(async { addons::fetch_manifest().map(|m| (updates_in(&m), m)) })
+            .await;
         cx.update(|cx| {
             let st = state(cx);
             st.refreshing = false;
@@ -353,9 +471,15 @@ fn refresh_list(cx: &mut App) {
 /// What the add-on is for, in the user's language (the list's own words are English).
 fn description(id: &str) -> Option<&'static str> {
     match id {
-        "hyperdownload" => Some(t!("İndirme yöneticisi: bir dosyayı birçok bağlantıyla birden indirir, duraklatılıp kaldığı yerden sürdürülür; torrent ve magnet bağlantılarını da indirir")),
-        "hypertask" => Some(t!("Görev yöneticisi: çalışan işlemler, hizmetler ve işlemci, bellek, disk, ağ ve ekran kartı kullanımı")),
-        "inalterm" => Some(t!("Terminal: bölünmüş paneller, dosya ağacı, HyperGlass ve Zed temaları")),
+        "hyperdownload" => Some(t!(
+            "İndirme yöneticisi: bir dosyayı birçok bağlantıyla birden indirir, duraklatılıp kaldığı yerden sürdürülür; torrent ve magnet bağlantılarını da indirir"
+        )),
+        "hypertask" => Some(t!(
+            "Görev yöneticisi: çalışan işlemler, hizmetler ve işlemci, bellek, disk, ağ ve ekran kartı kullanımı"
+        )),
+        "inalterm" => Some(t!(
+            "Terminal: bölünmüş paneller, dosya ağacı, HyperGlass ve Zed temaları"
+        )),
         _ => None,
     }
 }
@@ -363,28 +487,48 @@ fn description(id: &str) -> Option<&'static str> {
 /// What the add-on does, at length: our own words for our own add-ons (in the user's language), else the list's.
 fn details(info: &AddonInfo) -> Option<String> {
     let own = match info.id.as_str() {
-        "hyperdownload" => Some(t!("Tarayıcının indirmelerini devralan indirme yöneticisi. Bir dosyayı birçok bağlantıya bölerek indirir; duraklatılan ya da kesilen indirme kaldığı yerden sürer. Torrent dosyalarını ve magnet bağlantılarını da indirir. İndirilenler rustyfiles'ın içinde, kendi sayfasında listelenir.")),
-        "hypertask" => Some(t!("Windows Görev Yöneticisi'nin yerine geçebilen görev yöneticisi: çalışan işlemleri ve hizmetleri listeler; işlemci, bellek, disk, ağ ve ekran kartı kullanımını gösterir.")),
-        "inalterm" => Some(t!("Bir terminal: panelleri bölünebilir, yanında bir dosya ağacı vardır; HyperGlass zeminini ve Zed temalarını kullanır.")),
+        "hyperdownload" => Some(t!(
+            "Tarayıcının indirmelerini devralan indirme yöneticisi. Bir dosyayı birçok bağlantıya bölerek indirir; duraklatılan ya da kesilen indirme kaldığı yerden sürer. Torrent dosyalarını ve magnet bağlantılarını da indirir. İndirilenler rustyfiles'ın içinde, kendi sayfasında listelenir."
+        )),
+        "hypertask" => Some(t!(
+            "Windows Görev Yöneticisi'nin yerine geçebilen görev yöneticisi: çalışan işlemleri ve hizmetleri listeler; işlemci, bellek, disk, ağ ve ekran kartı kullanımını gösterir."
+        )),
+        "inalterm" => Some(t!(
+            "Bir terminal: panelleri bölünebilir, yanında bir dosya ağacı vardır; HyperGlass zeminini ve Zed temalarını kullanır."
+        )),
         _ => None,
     };
-    own.map(str::to_string).or_else(|| info.description.clone()).or_else(|| info.summary.clone()).filter(|t| !t.trim().is_empty())
+    own.map(str::to_string)
+        .or_else(|| info.description.clone())
+        .or_else(|| info.summary.clone())
+        .filter(|t| !t.trim().is_empty())
 }
 
 /// How the add-on is used once it is installed: our own words for our own add-ons, else the list's.
 fn usage(info: &AddonInfo) -> Option<String> {
     let own = match info.id.as_str() {
-        "hyperdownload" => Some(t!("Kurulunca kenar çubuğuna HyperDownload satırı gelir; indirmeler orada görünür. Tarayıcıdan indirme alması için aşağıdaki tarayıcı uzantısını tarayıcınıza yükleyin. İndirme klasörünü ve sayfanın sekmede mi ayrı pencerede mi açılacağını aşağıdaki ayarlardan seçersiniz.")),
-        "hypertask" => Some(t!("Aç düğmesiyle ya da Başlat menüsünden başlatılır; isterseniz masaüstüne kısayolu konur. Aşağıdaki ayar açıkken Dock'un sağ tık menüsündeki ve Başlat'taki Görev Yöneticisi de HyperTask'ı açar.")),
-        "inalterm" => Some(t!("Aç düğmesiyle ya da Başlat menüsünden başlatılır. Kuruluyken rustyfiles'ın terminal seçiminde de yer alır: \"Terminalde aç\" komutu klasörü inalterm'de açabilir.")),
+        "hyperdownload" => Some(t!(
+            "Kurulunca kenar çubuğuna HyperDownload satırı gelir; indirmeler orada görünür. Tarayıcıdan indirme alması için aşağıdaki tarayıcı uzantısını tarayıcınıza yükleyin. İndirme klasörünü ve sayfanın sekmede mi ayrı pencerede mi açılacağını aşağıdaki ayarlardan seçersiniz."
+        )),
+        "hypertask" => Some(t!(
+            "Aç düğmesiyle ya da Başlat menüsünden başlatılır; isterseniz masaüstüne kısayolu konur. Aşağıdaki ayar açıkken Dock'un sağ tık menüsündeki ve Başlat'taki Görev Yöneticisi de HyperTask'ı açar."
+        )),
+        "inalterm" => Some(t!(
+            "Aç düğmesiyle ya da Başlat menüsünden başlatılır. Kuruluyken rustyfiles'ın terminal seçiminde de yer alır: \"Terminalde aç\" komutu klasörü inalterm'de açabilir."
+        )),
         _ => None,
     };
-    own.map(str::to_string).or_else(|| info.usage.clone()).filter(|t| !t.trim().is_empty())
+    own.map(str::to_string)
+        .or_else(|| info.usage.clone())
+        .filter(|t| !t.trim().is_empty())
 }
 
 /// The row's one line: our own words for our own add-ons, else the list's.
 fn summary(info: &AddonInfo) -> String {
-    description(&info.id).map(str::to_string).or_else(|| info.summary.clone()).unwrap_or_default()
+    description(&info.id)
+        .map(str::to_string)
+        .or_else(|| info.summary.clone())
+        .unwrap_or_default()
 }
 
 /// A screenshot of an add-on, read in the background the first time its row is opened: the web first, then the copy kept on disk.
@@ -418,7 +562,11 @@ const SHOT_H: f32 = 180.;
 /// Where a screenshot is kept: beside the add-ons, by the SHA-256 of its address (an address is no file name).
 fn shot_path(url: &str) -> Option<std::path::PathBuf> {
     use sha2::{Digest, Sha256};
-    let name: String = Sha256::digest(url.as_bytes()).iter().take(12).map(|b| format!("{b:02x}")).collect();
+    let name: String = Sha256::digest(url.as_bytes())
+        .iter()
+        .take(12)
+        .map(|b| format!("{b:02x}"))
+        .collect();
     Some(addons::root()?.join("shots").join(name))
 }
 
@@ -430,7 +578,14 @@ fn kept_is_enough(age: Option<std::time::Duration>, max_age: Option<std::time::D
 
 /// How old a file is (a time in the future counts as just written).
 fn file_age(path: &std::path::Path) -> Option<std::time::Duration> {
-    Some(std::fs::metadata(path).ok()?.modified().ok()?.elapsed().unwrap_or_default())
+    Some(
+        std::fs::metadata(path)
+            .ok()?
+            .modified()
+            .ok()?
+            .elapsed()
+            .unwrap_or_default(),
+    )
 }
 
 /// A logo kept on disk is used for this long before the web is asked for it again (the user, 2026-12-18: the pictures of the list
@@ -441,10 +596,16 @@ const LOGO_KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3
 /// address and an old copy is never stale), else from the web, and kept. Runs off the interface thread.
 fn read_shot(url: &str) -> Option<(Arc<RenderImage>, f32)> {
     let path = shot_path(url);
-    if let Some(kept) = path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| decode_shot(&b)) {
+    if let Some(kept) = path
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| decode_shot(&b))
+    {
         return Some(kept);
     }
-    let fresh = addons::read_source_max(url, 8 << 20).ok().filter(|b| decode_shot(b).is_some());
+    let fresh = addons::read_source_max(url, 8 << 20)
+        .ok()
+        .filter(|b| decode_shot(b).is_some());
     if let (Some(bytes), Some(path)) = (&fresh, &path) {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -458,7 +619,9 @@ fn read_shot(url: &str) -> Option<(Arc<RenderImage>, f32)> {
 /// A screenshot's picture at twice its drawn height (for a 2x screen), with its width over its height. A picture from the web is
 /// decoded with the decoder's limits on and refused beyond 8192 px a side. Pure.
 fn decode_shot(bytes: &[u8]) -> Option<(Arc<RenderImage>, f32)> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
@@ -470,15 +633,24 @@ fn decode_shot(bytes: &[u8]) -> Option<(Arc<RenderImage>, f32)> {
     let ratio = img.width() as f32 / img.height() as f32;
     let h = (SHOT_H as u32 * 2).min(img.height());
     let w = ((h as f32 * ratio).round() as u32).max(1);
-    let mut buf = img.resize_exact(w, h, image::imageops::FilterType::Lanczos3).to_rgba8();
+    let mut buf = img
+        .resize_exact(w, h, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
     crate::icon_theme::to_bgra(buf.as_mut());
-    Some((Arc::new(RenderImage::new(vec![image::Frame::new(buf)])), ratio))
+    Some((
+        Arc::new(RenderImage::new(vec![image::Frame::new(buf)])),
+        ratio,
+    ))
 }
 
 /// Installs or updates `info` with the add-on stopped for it. HyperDownload, when it runs, is asked to end (it saves its list of
 /// downloads and takes them up again when it starts), the new version goes in beside the old one, and it is started again when it was
 /// running. Before this an update left the old version running until the next start of the PC or of the add-on. Blocking.
-pub(crate) fn install_blocking(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+pub(crate) fn install_blocking(
+    info: &AddonInfo,
+    progress: &dyn Fn(u64, u64),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
     let hd = info.id == crate::hyperdownload::ID;
     let was_running = hd
         && addons::installed(&info.id).is_some()
@@ -507,7 +679,12 @@ pub(crate) fn install_blocking(info: &AddonInfo, progress: &dyn Fn(u64, u64), ca
 /// Whether a list of downloads (HyperDownload's `aria2.tellActive`) has one still downloading. A torrent that is complete and only
 /// seeds does not count. Pure.
 fn downloading(active: &[serde_json::Value]) -> bool {
-    let num = |v: &serde_json::Value| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()).unwrap_or(0);
+    let num = |v: &serde_json::Value| {
+        v.as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| v.as_u64())
+            .unwrap_or(0)
+    };
     active.iter().any(|d| {
         let total = num(&d["totalLength"]);
         total == 0 || num(&d["completedLength"]) < total
@@ -526,7 +703,10 @@ fn hd_busy() -> bool {
 fn updates_in(m: &Manifest) -> Vec<AddonInfo> {
     m.addons
         .iter()
-        .filter(|i| i.file().is_some() && addons::installed(&i.id).is_some_and(|h| addons::newer(&i.version, &h.version)))
+        .filter(|i| {
+            i.file().is_some()
+                && addons::installed(&i.id).is_some_and(|h| addons::newer(&i.version, &h.version))
+        })
         .cloned()
         .collect()
 }
@@ -536,42 +716,17 @@ static WAITING: std::sync::Mutex<Vec<AddonInfo>> = std::sync::Mutex::new(Vec::ne
 
 /// The first add-on update waiting, as "HyperDownload 0.3.0", for the status bar.
 pub fn update_waiting() -> Option<String> {
-    WAITING.lock().ok()?.first().map(|i| format!("{} {}", i.name, i.version))
+    WAITING
+        .lock()
+        .ok()?
+        .first()
+        .map(|i| format!("{} {}", i.name, i.version))
 }
 
-/// Starts the background checks for add-on updates. (A test copy with its own `RUSTYFILES_CONFIG_DIR` has its own add-ons there,
-/// so it checks and updates only those; `RUSTYFILES_ADDONS_MANIFEST` gives it a list of its own.)
-pub fn start_checks(cx: &mut App) {
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
-        loop {
-            // (with ANY add-on installed: this asked only when HyperDownload was, from the time it was the one add-on, so a PC with
-            // HyperTask or inalterm alone never heard of their updates in the background)
-            if cx.background_spawn(async { addons::any_installed() }).await {
-                if let Ok(m) = cx.background_spawn(async { addons::fetch_manifest() }).await {
-                    let ups = updates_in(&m);
-                    let auto = cx.update(|cx| {
-                        // the page shows what was read now (and its Update button)
-                        state(cx).manifest = Some(Ok(m));
-                        cx.global::<crate::settings::Settings>().addons_auto_update
-                    });
-                    *WAITING.lock().unwrap() = ups.clone();
-                    cx.update(|cx| cx.refresh_windows());
-                    if auto {
-                        for info in ups {
-                            // only while nothing is downloading; otherwise at the next check
-                            if !cx.background_spawn(async { hd_busy() }).await {
-                                let _ = cx.update(|cx| update_now(info, cx));
-                            }
-                        }
-                    }
-                }
-            }
-            cx.background_executor().timer(std::time::Duration::from_secs(6 * 60 * 60)).await;
-        }
-    })
-    .detach();
-}
+/// Community Enhanced Edition disables unsolicited background network polling (`raw.githubusercontent.com`)
+/// for add-on manifests at startup (30 s / every 6 h). Add-on and theme catalogs are fetched only
+/// when the user explicitly clicks "Load catalog" or "Check for updates" in Settings.
+pub fn start_checks(_cx: &mut App) {}
 
 /// The status bar's click: every waiting update is installed.
 pub fn update_waiting_now(cx: &mut App) {
@@ -586,7 +741,12 @@ fn update_now(info: AddonInfo, cx: &mut App) {
     if state(cx).busy.contains_key(&info.id) {
         return;
     }
-    let title = format!("{} {} {}", t!("Eklenti güncelleniyor:"), info.name, info.version);
+    let title = format!(
+        "{} {} {}",
+        t!("Eklenti güncelleniyor:"),
+        info.name,
+        info.version
+    );
     let id = info.id.clone();
     let on_done: crate::status_center::OnDone = Box::new(move |ok, cx: &mut App| {
         if ok {
@@ -600,8 +760,12 @@ fn update_now(info: AddonInfo, cx: &mut App) {
         cx,
         title,
         move |t| {
-            let progress = |done: u64, total: u64| (t.on_progress)((total / 1024) as u32, (done / 1024) as u32, None);
-            install_blocking(&info, &progress, &|| t.cancel.load(Ordering::Relaxed)).map(|_| true).map_err(|e| anyhow::anyhow!(e))
+            let progress = |done: u64, total: u64| {
+                (t.on_progress)((total / 1024) as u32, (done / 1024) as u32, None)
+            };
+            install_blocking(&info, &progress, &|| t.cancel.load(Ordering::Relaxed))
+                .map(|_| true)
+                .map_err(|e| anyhow::anyhow!(e))
         },
         Some(on_done),
     );
@@ -614,16 +778,26 @@ fn install(info: AddonInfo, cx: &mut App) {
     let total = info.file().map_or(0, |f| f.size);
     let st = state(cx);
     st.errors.remove(&id);
-    st.busy.insert(id.clone(), Busy { done: done.clone(), total, cancel: cancel.clone() });
+    st.busy.insert(
+        id.clone(),
+        Busy {
+            done: done.clone(),
+            total,
+            cancel: cancel.clone(),
+        },
+    );
     // the page shows the progress: it is drawn again now and then while the install runs
     cx.spawn({
         let id = id.clone();
         async move |cx| {
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
                 let going = cx.update(|cx| {
                     cx.refresh_windows();
-                    cx.try_global::<State>().is_some_and(|s| s.busy.contains_key(&id))
+                    cx.try_global::<State>()
+                        .is_some_and(|s| s.busy.contains_key(&id))
                 });
                 if !going {
                     break;
@@ -636,7 +810,11 @@ fn install(info: AddonInfo, cx: &mut App) {
         let (d, c) = (done.clone(), cancel.clone());
         let installed_id = info.id.clone();
         let got = cx
-            .background_spawn(async move { install_blocking(&info, &|n, _| d.store(n, Ordering::Relaxed), &|| c.load(Ordering::Relaxed)) })
+            .background_spawn(async move {
+                install_blocking(&info, &|n, _| d.store(n, Ordering::Relaxed), &|| {
+                    c.load(Ordering::Relaxed)
+                })
+            })
             .await;
         cx.update(|cx| {
             if got.is_ok() {
@@ -644,7 +822,10 @@ fn install(info: AddonInfo, cx: &mut App) {
                     w.retain(|i| i.id != installed_id);
                 }
                 // inalterm, once installed, is the terminal the menus and the toolbar open, unless one was chosen by hand
-                let current = cx.global::<crate::settings::Settings>().terminal_path.clone();
+                let current = cx
+                    .global::<crate::settings::Settings>()
+                    .terminal_path
+                    .clone();
                 if let Some(to) = terminal_after_install(&installed_id, &current) {
                     crate::settings::update(cx, |s| s.choose_terminal(to));
                 }
@@ -679,7 +860,9 @@ fn remove(id: String, cx: &mut App) {
             }
             if let Some(dir) = addons::dir_of(&id) {
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
-                while std::time::Instant::now() < until && !rf_win::folder_procs::running_in(&dir).is_empty() {
+                while std::time::Instant::now() < until
+                    && !rf_win::folder_procs::running_in(&dir).is_empty()
+                {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 rf_win::folder_procs::end_in(&dir, std::time::Duration::from_secs(3));
@@ -697,11 +880,18 @@ fn remove(id: String, cx: &mut App) {
                     st.errors.remove(&id);
                 }
                 Err(e) => {
-                    st.errors.insert(id, format!("{}: {e}", t!("Kaldırılamadı (program açık olabilir)")));
+                    st.errors.insert(
+                        id,
+                        format!("{}: {e}", t!("Kaldırılamadı (program açık olabilir)")),
+                    );
                 }
             }
             // (a terminal that is gone is not left as the one chosen: back to the automatic choice)
-            if gone && rf_win::shell::is_inalterm(&cx.global::<crate::settings::Settings>().terminal_path) {
+            if gone
+                && rf_win::shell::is_inalterm(
+                    &cx.global::<crate::settings::Settings>().terminal_path,
+                )
+            {
                 crate::settings::update(cx, |s| s.choose_terminal(String::new()));
             }
             cx.refresh_windows();
@@ -721,7 +911,9 @@ fn open_url(url: String) {
 fn download_folder_card(p: &Palette, cx: &mut App) -> AnyElement {
     let s = cx.global::<crate::settings::Settings>();
     let custom = !s.hd_downloads.trim().is_empty();
-    let shown = crate::hyperdownload::download_folder(s).map(|d| d.display().to_string()).unwrap_or_default();
+    let shown = crate::hyperdownload::download_folder(s)
+        .map(|d| d.display().to_string())
+        .unwrap_or_default();
     card(
         p,
         L::FolderDown,
@@ -734,21 +926,33 @@ fn download_folder_card(p: &Palette, cx: &mut App) -> AnyElement {
                     crate::settings::update(cx, |s| s.hd_downloads.clear());
                     // (off this thread: the registration waits a moment for the add-on's own)
                     let now = cx.global::<crate::settings::Settings>().clone();
-                    cx.background_spawn(async move { crate::hyperdownload::register_host_with(&now) }).detach();
+                    cx.background_spawn(
+                        async move { crate::hyperdownload::register_host_with(&now) },
+                    )
+                    .detach();
                 })
             }))
             .child(button("hd-downloads", p, t!("Değiştir…"), |_, cx| {
                 let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
                 let title = t!("İndirmelerin klasörünü seçin");
                 rf_win::sta::run(move |owner| {
-                    let _ = tx.send(rf_win::dialogs::pick(owner, title, rf_win::dialogs::Pick::Folder));
+                    let _ = tx.send(rf_win::dialogs::pick(
+                        owner,
+                        title,
+                        rf_win::dialogs::Pick::Folder,
+                    ));
                 });
                 cx.spawn(async move |cx| {
                     if let Ok(Some(path)) = rx.await {
                         let _ = cx.update(|cx| {
-                            crate::settings::update(cx, |s| s.hd_downloads = path.to_string_lossy().into_owned());
+                            crate::settings::update(cx, |s| {
+                                s.hd_downloads = path.to_string_lossy().into_owned()
+                            });
                             let now = cx.global::<crate::settings::Settings>().clone();
-                            cx.background_spawn(async move { crate::hyperdownload::register_host_with(&now) }).detach();
+                            cx.background_spawn(async move {
+                                crate::hyperdownload::register_host_with(&now)
+                            })
+                            .detach();
                         });
                     }
                 })
@@ -777,9 +981,16 @@ fn extension_card(info: &AddonInfo, p: &Palette, cx: &mut App) -> Option<AnyElem
     let busy = state(cx).busy.contains_key(&key);
     let error = state(cx).errors.get(&key).cloned();
     let mut desc = t!("Tarayıcının indirmelerini HyperDownload'a verir. Henüz mağazalarda değil, elle yüklenir: tarayıcınızın düğmesine basın (klasör hazırlanır, yolu panoya kopyalanır, tarayıcı açılır). Tarayıcıda adres çubuğuna chrome://extensions yazın (Edge: edge://extensions, Brave: brave://extensions), Geliştirici modunu açın, \"Paketlenmemiş öğe yükle\"ye basın ve klasör kutusuna yolu yapıştırın.").to_string();
-    if let (Some(v), Some(dir)) = (addons::extension_version(&info.id), addons::extension_dir(&info.id)) {
+    if let (Some(v), Some(dir)) = (
+        addons::extension_version(&info.id),
+        addons::extension_dir(&info.id),
+    ) {
         desc.push('\n');
-        desc.push_str(&format!("{} {v} · {}", t!("Hazır olan sürüm:"), dir.display()));
+        desc.push_str(&format!(
+            "{} {v} · {}",
+            t!("Hazır olan sürüm:"),
+            dir.display()
+        ));
     }
     if let Some(e) = &error {
         desc.push('\n');
@@ -788,19 +999,36 @@ fn extension_card(info: &AddonInfo, p: &Palette, cx: &mut App) -> Option<AnyElem
     let browsers = crate::hyperdownload::browsers();
     if browsers.is_empty() {
         desc.push('\n');
-        desc.push_str(t!("Chrome, Edge, Brave, Yandex Browser, Vivaldi ya da Opera bulunamadı."));
+        desc.push_str(t!(
+            "Chrome, Edge, Brave, Yandex Browser, Vivaldi ya da Opera bulunamadı."
+        ));
     }
     let control: AnyElement = if busy {
-        div().text_sm().text_color(p.text_secondary).child(t!("Hazırlanıyor…")).into_any_element()
+        div()
+            .text_sm()
+            .text_color(p.text_secondary)
+            .child(t!("Hazırlanıyor…"))
+            .into_any_element()
     } else {
         let mut row = h_flex().gap_2();
         for b in browsers {
             let (info, exe) = (info.clone(), b.exe);
-            row = row.child(button(SharedString::from(format!("hd-extension-{}", b.name)), p, b.name, move |_, cx| load_extension(info.clone(), exe.clone(), cx)));
+            row = row.child(button(
+                SharedString::from(format!("hd-extension-{}", b.name)),
+                p,
+                b.name,
+                move |_, cx| load_extension(info.clone(), exe.clone(), cx),
+            ));
         }
         row.into_any_element()
     };
-    Some(card(p, L::Puzzle, t!("Tarayıcı uzantısı"), Some(&desc), control))
+    Some(card(
+        p,
+        L::Puzzle,
+        t!("Tarayıcı uzantısı"),
+        Some(&desc),
+        control,
+    ))
 }
 
 /// A browser's button of [`extension_card`]: the folder ready (as it is when it already is this version's), its path on the
@@ -809,12 +1037,22 @@ fn load_extension(info: AddonInfo, exe: std::path::PathBuf, cx: &mut App) {
     let key = extension_key(&info.id);
     let st = state(cx);
     st.errors.remove(&key);
-    st.busy.insert(key.clone(), Busy { done: Arc::new(AtomicU64::new(0)), total: 0, cancel: Arc::new(AtomicBool::new(false)) });
+    st.busy.insert(
+        key.clone(),
+        Busy {
+            done: Arc::new(AtomicU64::new(0)),
+            total: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+    );
     cx.refresh_windows();
     cx.spawn(async move |cx| {
         let got = cx
             .background_spawn(async move {
-                match (addons::extension_version(&info.id), addons::extension_dir(&info.id)) {
+                match (
+                    addons::extension_version(&info.id),
+                    addons::extension_dir(&info.id),
+                ) {
                     (Some(v), Some(dir)) if v == info.version => Ok(dir),
                     _ => addons::install_extension(&info, &|| false),
                 }
@@ -823,8 +1061,13 @@ fn load_extension(info: AddonInfo, exe: std::path::PathBuf, cx: &mut App) {
         cx.update(|cx| {
             let failed = match got {
                 Ok(dir) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(dir.to_string_lossy().into_owned()));
-                    std::process::Command::new(&exe).spawn().err().map(|e| format!("{}: {e}", exe.display()))
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        dir.to_string_lossy().into_owned(),
+                    ));
+                    std::process::Command::new(&exe)
+                        .spawn()
+                        .err()
+                        .map(|e| format!("{}: {e}", exe.display()))
                 }
                 Err(e) => Some(e),
             };
@@ -856,7 +1099,9 @@ fn logo(info: &AddonInfo, cx: &mut App) -> Option<Arc<RenderImage>> {
     let fresh = st.fresh_logos.remove(&info.id);
     cx.spawn(async move |cx| {
         let key = id.clone();
-        let got = cx.background_spawn(async move { read_logo(&key, &url, fresh) }).await;
+        let got = cx
+            .background_spawn(async move { read_logo(&key, &url, fresh) })
+            .await;
         cx.update(|cx| {
             let st = state(cx);
             st.logo_loading.remove(&id);
@@ -870,8 +1115,16 @@ fn logo(info: &AddonInfo, cx: &mut App) -> Option<Arc<RenderImage>> {
 
 /// Where an add-on's logo is kept: beside the add-ons, by its id and the address's kind of file.
 fn logo_path(id: &str, url: &str) -> Option<std::path::PathBuf> {
-    let ext = url.rsplit('.').next().filter(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "ico" | "svg")).unwrap_or("png");
-    Some(addons::root()?.join("logos").join(format!("{id}.{}", ext.to_ascii_lowercase())))
+    let ext = url
+        .rsplit('.')
+        .next()
+        .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "ico" | "svg"))
+        .unwrap_or("png");
+    Some(
+        addons::root()?
+            .join("logos")
+            .join(format!("{id}.{}", ext.to_ascii_lowercase())),
+    )
 }
 
 /// The logo: the copy kept on disk while it is younger than [`LOGO_KEEP`], else from the web (and kept), and the kept copy again
@@ -881,11 +1134,16 @@ fn read_logo(id: &str, url: &str, fresh_wanted: bool) -> Option<Arc<RenderImage>
     let path = logo_path(id, url);
     if !fresh_wanted
         && kept_is_enough(path.as_deref().and_then(file_age), Some(LOGO_KEEP))
-        && let Some(kept) = path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| decode_logo(&b, url))
+        && let Some(kept) = path
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| decode_logo(&b, url))
     {
         return Some(kept);
     }
-    let fresh = addons::read_source_max(url, 2 << 20).ok().filter(|b| decode_logo(b, url).is_some());
+    let fresh = addons::read_source_max(url, 2 << 20)
+        .ok()
+        .filter(|b| decode_logo(b, url).is_some());
     if let (Some(bytes), Some(path)) = (&fresh, &path) {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -902,7 +1160,9 @@ fn decode_logo(bytes: &[u8], url: &str) -> Option<Arc<RenderImage>> {
         return crate::icon_theme::raster_svg_bytes(bytes, 88);
     }
     let img = image::load_from_memory(bytes).ok()?;
-    let mut buf = img.resize(88, 88, image::imageops::FilterType::Lanczos3).to_rgba8();
+    let mut buf = img
+        .resize(88, 88, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
     crate::icon_theme::to_bgra(buf.as_mut());
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
@@ -915,7 +1175,8 @@ fn has_settings(id: &str) -> bool {
 /// The terminal rustyfiles should use once the add-on `id` is installed, when that changes it: inalterm becomes the terminal
 /// (the user, 2026-12-18: "let it be the default") unless another terminal was chosen by hand (`current` is not empty).
 fn terminal_after_install(id: &str, current: &str) -> Option<String> {
-    (id == crate::ctx_menu::INALTERM && current.trim().is_empty()).then(|| crate::ctx_menu::INALTERM.to_string())
+    (id == crate::ctx_menu::INALTERM && current.trim().is_empty())
+        .then(|| crate::ctx_menu::INALTERM.to_string())
 }
 
 /// "Check for updates" on one add-on's card: the list is read again now, and the card says whether there is something newer.
@@ -927,14 +1188,18 @@ fn check_one(id: String, cx: &mut App) {
     st.up_to_date.remove(&id);
     cx.refresh_windows();
     cx.spawn(async move |cx| {
-        let got = cx.background_spawn(async { addons::fetch_manifest() }).await;
+        let got = cx
+            .background_spawn(async { addons::fetch_manifest() })
+            .await;
         cx.update(|cx| {
             let st = state(cx);
             st.checking.remove(&id);
             match got {
                 Ok(m) => {
                     let newer = m.addons.iter().find(|i| i.id == id).is_some_and(|i| {
-                        i.file().is_some() && addons::installed(&id).is_some_and(|h| addons::newer(&i.version, &h.version))
+                        i.file().is_some()
+                            && addons::installed(&id)
+                                .is_some_and(|h| addons::newer(&i.version, &h.version))
                     });
                     if !newer {
                         st.up_to_date.insert(id.clone());
@@ -954,7 +1219,12 @@ fn check_one(id: String, cx: &mut App) {
 
 /// The settings of an installed add-on, under the cards when its "Settings" button is on, and always while Settings' search reads
 /// the pages (so they are found by name: an add-on's settings belong to the search only while it is installed).
-fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App) -> Vec<AnyElement> {
+fn addon_settings(
+    id: &str,
+    info: Option<&AddonInfo>,
+    p: &Palette,
+    cx: &mut App,
+) -> Vec<AnyElement> {
     let mut out = Vec::new();
     match id {
         crate::hyperdownload::ID => {
@@ -974,7 +1244,8 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
         }
         crate::ctx_menu::INALTERM => {
             out.push(heading(p, t!("inalterm ayarları"), None));
-            let on = rf_win::shell::is_inalterm(&cx.global::<crate::settings::Settings>().terminal_path);
+            let on =
+                rf_win::shell::is_inalterm(&cx.global::<crate::settings::Settings>().terminal_path);
             out.push(card(
                 p,
                 L::SquareTerminal,
@@ -1021,7 +1292,13 @@ fn symbol(id: &str) -> L {
 
 /// A button of a store card. `primary` is the card's one main action (accent filled); the others are quiet. Tab reaches it, and
 /// the focus ring shows where it stands (the plain `button` has none).
-fn action(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, primary: bool, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
+fn action(
+    id: impl Into<ElementId>,
+    p: &Palette,
+    label: impl Into<SharedString>,
+    primary: bool,
+    run: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
     let ring = p.text;
     let base = div()
         .id(id)
@@ -1040,16 +1317,33 @@ fn action(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>,
         .active(|s| s.opacity(0.8));
     let base = if primary {
         let accent = p.accent;
-        base.bg(accent).border_color(accent).text_color(p.accent_text).font_weight(FontWeight::MEDIUM).hover(|s| s.opacity(0.9))
+        base.bg(accent)
+            .border_color(accent)
+            .text_color(p.accent_text)
+            .font_weight(FontWeight::MEDIUM)
+            .hover(|s| s.opacity(0.9))
     } else {
-        base.bg(p.hover).border_color(p.border).hover(|s| s.bg(p.pressed))
+        base.bg(p.hover)
+            .border_color(p.border)
+            .hover(|s| s.bg(p.pressed))
     };
-    base.child(label.into()).on_click(move |_, window, cx| run(window, cx)).into_any_element()
+    base.child(label.into())
+        .on_click(move |_, window, cx| run(window, cx))
+        .into_any_element()
 }
 
 /// The small pill of a card: who made it, "Installed", "Experimental".
-pub(crate) fn pill(p: &Palette, icon: Option<L>, text: impl Into<SharedString>, tint: bool) -> AnyElement {
-    let (fg, bg, line) = if tint { (p.accent, p.accent.opacity(0.14), p.accent.opacity(0.0)) } else { (p.text_secondary, p.hover, p.border) };
+pub(crate) fn pill(
+    p: &Palette,
+    icon: Option<L>,
+    text: impl Into<SharedString>,
+    tint: bool,
+) -> AnyElement {
+    let (fg, bg, line) = if tint {
+        (p.accent, p.accent.opacity(0.14), p.accent.opacity(0.0))
+    } else {
+        (p.text_secondary, p.hover, p.border)
+    };
     h_flex()
         .flex_shrink_0()
         .h(px(20.))
@@ -1085,7 +1379,15 @@ pub(crate) fn maker_badge(p: &Palette, maker: addons::Maker, author: Option<&str
 
 /// A store card's frame: it takes the width the grid gives it and the height of the tallest in its row.
 pub(crate) fn tile(p: &Palette) -> Div {
-    v_flex().flex_1().min_w_0().gap_3().p_4().rounded(crate::theme::RADIUS).bg(p.hover).border_1().border_color(p.border)
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_3()
+        .p_4()
+        .rounded(crate::theme::RADIUS)
+        .bg(p.hover)
+        .border_1()
+        .border_color(p.border)
 }
 
 /// Cards in rows of `cols` of equal width. A row that is not full gets empty places, so the last card keeps the width of the others.
@@ -1098,7 +1400,11 @@ pub(crate) fn grid(cards: Vec<AnyElement>, cols: usize) -> AnyElement {
         for n in 0..cols {
             row = row.child(match it.next() {
                 Some(c) => v_flex().flex_1().min_w_0().child(c).into_any_element(),
-                None => div().id(SharedString::from(format!("grid-gap-{n}"))).flex_1().min_w_0().into_any_element(),
+                None => div()
+                    .id(SharedString::from(format!("grid-gap-{n}")))
+                    .flex_1()
+                    .min_w_0()
+                    .into_any_element(),
             });
         }
         rows = rows.child(row);
@@ -1123,13 +1429,25 @@ pub(crate) fn heading(p: &Palette, title: &str, note: Option<String>) -> AnyElem
         .pb_1()
         .gap_2()
         .items_baseline()
-        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title.to_string()))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child(title.to_string()),
+        )
         .children(note.map(|n| div().text_xs().text_color(p.text_secondary).child(n)))
         .into_any_element()
 }
 
 /// A page's empty, loading or failed state: a symbol, what is the matter, what to do.
-pub(crate) fn notice(p: &Palette, icon: L, title: &str, body: Option<&str>, control: Option<AnyElement>) -> AnyElement {
+pub(crate) fn notice(
+    p: &Palette,
+    icon: L,
+    title: &str,
+    body: Option<&str>,
+    control: Option<AnyElement>,
+) -> AnyElement {
     v_flex()
         .w_full()
         .items_center()
@@ -1140,19 +1458,47 @@ pub(crate) fn notice(p: &Palette, icon: L, title: &str, body: Option<&str>, cont
         .border_1()
         .border_color(p.border)
         .child(Icon::new(icon).size(px(24.)).text_color(p.text_tertiary))
-        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text).child(title.to_string()))
-        .children(body.map(|b| div().max_w(px(460.)).text_xs().text_center().text_color(p.text_secondary).child(b.to_string())))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text)
+                .child(title.to_string()),
+        )
+        .children(body.map(|b| {
+            div()
+                .max_w(px(460.))
+                .text_xs()
+                .text_center()
+                .text_color(p.text_secondary)
+                .child(b.to_string())
+        }))
         .children(control.map(|c| div().pt_1().child(c)))
         .into_any_element()
 }
 
 /// A download's progress: a thin bar under the card's words.
 pub(crate) fn progress_bar(p: &Palette, fraction: Option<f32>) -> AnyElement {
-    let track = div().w_full().h(px(4.)).rounded_full().bg(p.border).overflow_hidden();
+    let track = div()
+        .w_full()
+        .h(px(4.))
+        .rounded_full()
+        .bg(p.border)
+        .overflow_hidden();
     match fraction {
-        Some(f) => track.child(div().h_full().rounded_full().bg(p.accent).w(relative(f.clamp(0.02, 1.0)))).into_any_element(),
+        Some(f) => track
+            .child(
+                div()
+                    .h_full()
+                    .rounded_full()
+                    .bg(p.accent)
+                    .w(relative(f.clamp(0.02, 1.0))),
+            )
+            .into_any_element(),
         // (size not known: a part of the bar stands for the work going on)
-        None => track.child(div().h_full().rounded_full().bg(p.accent).w(relative(0.3))).into_any_element(),
+        None => track
+            .child(div().h_full().rounded_full().bg(p.accent).w(relative(0.3)))
+            .into_any_element(),
     }
 }
 
@@ -1164,20 +1510,34 @@ pub(crate) fn progress_bar(p: &Palette, fraction: Option<f32>) -> AnyElement {
 fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     let id = info.id.clone();
     let have = addons::installed(&id);
-    let busy = state(cx).busy.get(&id).map(|b| (b.done.load(Ordering::Relaxed), b.total, b.cancel.clone()));
+    let busy = state(cx)
+        .busy
+        .get(&id)
+        .map(|b| (b.done.load(Ordering::Relaxed), b.total, b.cancel.clone()));
     let error = state(cx).errors.get(&id).cloned();
     let available = info.file().is_some();
-    let update = available && have.as_ref().is_some_and(|h| addons::newer(&info.version, &h.version));
+    let update = available
+        && have
+            .as_ref()
+            .is_some_and(|h| addons::newer(&info.version, &h.version));
     let open = state(cx).open.as_deref() == Some(id.as_str());
     let stats = state(cx).stats.get(&id).copied();
 
-    let mut badges = h_flex().gap_1p5().flex_shrink_0().items_center().child(maker_badge(p, info.maker(), info.author.as_deref()));
+    let mut badges = h_flex()
+        .gap_1p5()
+        .flex_shrink_0()
+        .items_center()
+        .child(maker_badge(p, info.maker(), info.author.as_deref()));
     if info.experimental {
         badges = badges.child(crate::settings_view::experimental_pill(p));
     }
     // the add-on's own logo when it has come (the web, or the copy kept for no connection), else our symbol for it
     let mark: AnyElement = match logo(info, cx) {
-        Some(l) => img(l).flex_shrink_0().size(px(36.)).rounded(crate::theme::RADIUS_SM).into_any_element(),
+        Some(l) => img(l)
+            .flex_shrink_0()
+            .size(px(36.))
+            .rounded(crate::theme::RADIUS_SM)
+            .into_any_element(),
         None => div()
             .flex_shrink_0()
             .size(px(36.))
@@ -1193,7 +1553,11 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
         let id = id.clone();
         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
             let st = state(cx);
-            st.open = if st.open.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) };
+            st.open = if st.open.as_deref() == Some(id.as_str()) {
+                None
+            } else {
+                Some(id.clone())
+            };
             cx.refresh_windows();
         }
     };
@@ -1211,7 +1575,15 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
         .border_1()
         .border_color(gpui_kit::transparent_black())
         .focus_visible(move |s| s.border_color(ring))
-        .child(Icon::new(if open { L::ChevronDown } else { L::ChevronRight }).size(px(14.)).text_color(p.text_tertiary))
+        .child(
+            Icon::new(if open {
+                L::ChevronDown
+            } else {
+                L::ChevronRight
+            })
+            .size(px(14.))
+            .text_color(p.text_tertiary),
+        )
         .child(mark)
         .child(
             v_flex()
@@ -1224,7 +1596,14 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
                         .items_center()
                         // (a narrow window cuts the numbers at the line's end off; nothing runs under the buttons)
                         .overflow_hidden()
-                        .child(div().flex_shrink_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(info.name.clone()))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(info.name.clone()),
+                        )
                         .child(badges)
                         .children(stats.filter(|_| !open).map(|s| stats_marks(p, s, false))),
                 )
@@ -1239,18 +1618,40 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     // where it stands, in a word, and the one thing to do next
     let mut stand = h_flex().flex_shrink_0().gap_2().items_center();
     if update {
-        stand = stand.child(pill(p, Some(L::ArrowUp), format!("{} {}", t!("Yeni sürüm:"), info.version), true));
+        stand = stand.child(pill(
+            p,
+            Some(L::ArrowUp),
+            format!("{} {}", t!("Yeni sürüm:"), info.version),
+            true,
+        ));
     } else if let Some(h) = &have {
-        stand = stand.child(pill(p, Some(L::CircleCheck), format!("{} {}", t!("Kurulu"), h.version), false));
+        stand = stand.child(pill(
+            p,
+            Some(L::CircleCheck),
+            format!("{} {}", t!("Kurulu"), h.version),
+            false,
+        ));
     }
     // (closed only: the opened row has every button at its foot)
     if busy.is_none() && !open {
         if update {
             let i = info.clone();
-            stand = stand.child(action(SharedString::from(format!("addon-quick-update-{id}")), p, t!("Güncelle"), true, move |_, cx| install(i.clone(), cx)));
+            stand = stand.child(action(
+                SharedString::from(format!("addon-quick-update-{id}")),
+                p,
+                t!("Güncelle"),
+                true,
+                move |_, cx| install(i.clone(), cx),
+            ));
         } else if have.is_none() && available {
             let i = info.clone();
-            stand = stand.child(action(SharedString::from(format!("addon-quick-install-{id}")), p, t!("Kur"), true, move |_, cx| install(i.clone(), cx)));
+            stand = stand.child(action(
+                SharedString::from(format!("addon-quick-install-{id}")),
+                p,
+                t!("Kur"),
+                true,
+                move |_, cx| install(i.clone(), cx),
+            ));
         }
     }
 
@@ -1259,22 +1660,49 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
         .rounded(crate::theme::RADIUS)
         .bg(p.hover)
         .border_1()
-        .border_color(if open { p.accent.opacity(0.5) } else { p.border })
-        .child(h_flex().w_full().gap_3().p_3().items_center().child(head).child(stand));
+        .border_color(if open {
+            p.accent.opacity(0.5)
+        } else {
+            p.border
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .gap_3()
+                .p_3()
+                .items_center()
+                .child(head)
+                .child(stand),
+        );
     // a download shows on the closed row too
     if let Some((done, total, _)) = &busy {
         let fraction = (*total > 0).then(|| *done as f32 / *total as f32);
         frame = frame.child(div().px_3().pb_3().child(progress_bar(p, fraction)));
     }
     if let Some(e) = &error {
-        frame = frame.child(div().px_3().pb_3().text_xs().text_color(p.danger).child(e.clone()));
+        frame = frame.child(
+            div()
+                .px_3()
+                .pb_3()
+                .text_xs()
+                .text_color(p.danger)
+                .child(e.clone()),
+        );
     }
     if !open {
         return frame.into_any_element();
     }
 
-    let mut meta = h_flex().gap_x_3().gap_y_1().flex_wrap().items_center().text_xs().text_color(p.text_tertiary);
-    meta = meta.child(format!("v{}", info.version)).child(info.license.clone());
+    let mut meta = h_flex()
+        .gap_x_3()
+        .gap_y_1()
+        .flex_wrap()
+        .items_center()
+        .text_xs()
+        .text_color(p.text_tertiary);
+    meta = meta
+        .child(format!("v{}", info.version))
+        .child(info.license.clone());
     if let Some(f) = info.file().filter(|f| f.size > 0) {
         meta = meta.child(format!("{:.1} MB", f.size as f64 / 1e6));
     }
@@ -1292,7 +1720,11 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
                 .cursor_pointer()
                 .tab_index(0)
                 .hover(|s| s.underline())
-                .child(Icon::new(L::ExternalLink).size(px(11.)).text_color(p.accent))
+                .child(
+                    Icon::new(L::ExternalLink)
+                        .size(px(11.))
+                        .text_color(p.accent),
+                )
                 .child(t!("Kaynak kodu"))
                 .on_click(move |_, _, _| open_url(source.clone())),
         );
@@ -1304,19 +1736,32 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     let footer: AnyElement = match (&busy, &have) {
         (Some((done, total, cancel)), _) => {
             let (done, total, cancel) = (*done, *total, cancel.clone());
-            let text = if total > 0 { format!("{} {}%", t!("İndiriliyor"), (done * 100 / total.max(1)).min(100)) } else { format!("{} {:.1} MB", t!("İndiriliyor"), done as f64 / 1e6) };
+            let text = if total > 0 {
+                format!(
+                    "{} {}%",
+                    t!("İndiriliyor"),
+                    (done * 100 / total.max(1)).min(100)
+                )
+            } else {
+                format!("{} {:.1} MB", t!("İndiriliyor"), done as f64 / 1e6)
+            };
             let fraction = (total > 0).then(|| done as f32 / total as f32);
             v_flex()
                 .gap_2()
                 .child(progress_bar(p, fraction))
                 .child(
-                    h_flex().gap_2().items_center().justify_between().child(div().text_sm().text_color(p.text_secondary).child(text)).child(action(
-                        SharedString::from(format!("addon-cancel-{id}")),
-                        p,
-                        t!("İptal"),
-                        false,
-                        move |_, _| cancel.store(true, Ordering::Relaxed),
-                    )),
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_sm().text_color(p.text_secondary).child(text))
+                        .child(action(
+                            SharedString::from(format!("addon-cancel-{id}")),
+                            p,
+                            t!("İptal"),
+                            false,
+                            move |_, _| cancel.store(true, Ordering::Relaxed),
+                        )),
                 )
                 .into_any_element()
         }
@@ -1324,30 +1769,49 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
             let mut row = h_flex().gap_2().flex_wrap().items_center();
             // a program of its own (HyperTask): opened from here. It had no other way in (Discord, 2026-12-10: "I don't even know how
             // to start it"). HyperDownload is not: it runs in the background and its window is the app's Downloads page.
-            let program = (id != crate::hyperdownload::ID).then(|| addons::program(&id)).flatten();
+            let program = (id != crate::hyperdownload::ID)
+                .then(|| addons::program(&id))
+                .flatten();
             let can_open = program.is_some();
             if let Some(exe) = program {
-                row = row.child(action(SharedString::from(format!("addon-open-{id}")), p, t!("Aç"), !update, move |_, cx| {
-                    // (the add-on takes rustyfiles' theme and language for its first frame: HyperTask's README)
-                    let s = cx.global::<crate::settings::Settings>();
-                    let theme = match s.theme {
-                        crate::settings::ThemePref::System => "system",
-                        crate::settings::ThemePref::Light => "light",
-                        crate::settings::ThemePref::Dark => "dark",
-                        crate::settings::ThemePref::Black => "black",
-                    };
-                    let args = ["--theme".to_string(), theme.to_string(), "--lang".to_string(), s.language.code().to_string()];
-                    let exe = exe.clone();
-                    std::thread::spawn(move || {
-                        if let Err(e) = std::process::Command::new(&exe).args(&args).spawn() {
-                            log::warn!("add-on: could not start {}: {e}", exe.display());
-                        }
-                    });
-                }));
+                row = row.child(action(
+                    SharedString::from(format!("addon-open-{id}")),
+                    p,
+                    t!("Aç"),
+                    !update,
+                    move |_, cx| {
+                        // (the add-on takes rustyfiles' theme and language for its first frame: HyperTask's README)
+                        let s = cx.global::<crate::settings::Settings>();
+                        let theme = match s.theme {
+                            crate::settings::ThemePref::System => "system",
+                            crate::settings::ThemePref::Light => "light",
+                            crate::settings::ThemePref::Dark => "dark",
+                            crate::settings::ThemePref::Black => "black",
+                        };
+                        let args = [
+                            "--theme".to_string(),
+                            theme.to_string(),
+                            "--lang".to_string(),
+                            s.language.code().to_string(),
+                        ];
+                        let exe = exe.clone();
+                        std::thread::spawn(move || {
+                            if let Err(e) = std::process::Command::new(&exe).args(&args).spawn() {
+                                log::warn!("add-on: could not start {}: {e}", exe.display());
+                            }
+                        });
+                    },
+                ));
             }
             if update {
                 let i = info.clone();
-                row = row.child(action(SharedString::from(format!("addon-update-{id}")), p, t!("Güncelle"), true, move |_, cx| install(i.clone(), cx)));
+                row = row.child(action(
+                    SharedString::from(format!("addon-update-{id}")),
+                    p,
+                    t!("Güncelle"),
+                    true,
+                    move |_, cx| install(i.clone(), cx),
+                ));
             } else {
                 // each add-on can be asked about now, apart from the background check every six hours
                 let checking = state(cx).checking.contains(&id);
@@ -1355,7 +1819,11 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
                 row = row.child(action(
                     SharedString::from(format!("addon-check-{id}")),
                     p,
-                    if checking { t!("Denetleniyor…") } else { t!("Güncellemeleri denetle") },
+                    if checking {
+                        t!("Denetleniyor…")
+                    } else {
+                        t!("Güncellemeleri denetle")
+                    },
                     false,
                     move |_, cx| check_one(cid.clone(), cx),
                 ));
@@ -1363,37 +1831,89 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
             // a desktop shortcut, only when asked for (the Start menu entry is made on its own)
             if addons::can_add_desktop_link(&id) {
                 let did = id.clone();
-                row = row.child(action(SharedString::from(format!("addon-desktop-{id}")), p, t!("Masaüstüne kısayol"), false, move |_, cx| {
-                    let did = did.clone();
-                    cx.spawn(async move |cx| {
-                        let r = cx.background_spawn(async move { addons::add_desktop_link(&did) }).await;
-                        if let Err(e) = r {
-                            log::warn!("add-on: the desktop shortcut was not made: {e}");
-                        }
-                        cx.update(|cx| cx.refresh_windows());
-                    })
-                    .detach();
-                }));
+                row = row.child(action(
+                    SharedString::from(format!("addon-desktop-{id}")),
+                    p,
+                    t!("Masaüstüne kısayol"),
+                    false,
+                    move |_, cx| {
+                        let did = did.clone();
+                        cx.spawn(async move |cx| {
+                            let r = cx
+                                .background_spawn(async move { addons::add_desktop_link(&did) })
+                                .await;
+                            if let Err(e) = r {
+                                log::warn!("add-on: the desktop shortcut was not made: {e}");
+                            }
+                            cx.update(|cx| cx.refresh_windows());
+                        })
+                        .detach();
+                    },
+                ));
             }
             let _ = (h, can_open);
             let rid = id.clone();
-            row.child(action(SharedString::from(format!("addon-remove-{id}")), p, t!("Kaldır"), false, move |_, cx| remove(rid.clone(), cx))).into_any_element()
+            row.child(action(
+                SharedString::from(format!("addon-remove-{id}")),
+                p,
+                t!("Kaldır"),
+                false,
+                move |_, cx| remove(rid.clone(), cx),
+            ))
+            .into_any_element()
         }
         (None, None) if available => {
             let i = info.clone();
-            h_flex().child(action(SharedString::from(format!("addon-install-{id}")), p, t!("Kur"), true, move |_, cx| install(i.clone(), cx))).into_any_element()
+            h_flex()
+                .child(action(
+                    SharedString::from(format!("addon-install-{id}")),
+                    p,
+                    t!("Kur"),
+                    true,
+                    move |_, cx| install(i.clone(), cx),
+                ))
+                .into_any_element()
         }
-        (None, None) => div().text_xs().text_color(p.text_secondary).child(t!("Bu işlemci için henüz bir sürümü yok.")).into_any_element(),
+        (None, None) => div()
+            .text_xs()
+            .text_color(p.text_secondary)
+            .child(t!("Bu işlemci için henüz bir sürümü yok."))
+            .into_any_element(),
     };
 
-
-    let part = |title: &str| div().pt_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title.to_string());
-    let mut body = v_flex().w_full().gap_2().px_4().pb_4().pt_3().border_t_1().border_color(p.border);
+    let part = |title: &str| {
+        div()
+            .pt_1()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.text)
+            .child(title.to_string())
+    };
+    let mut body = v_flex()
+        .w_full()
+        .gap_2()
+        .px_4()
+        .pb_4()
+        .pt_3()
+        .border_t_1()
+        .border_color(p.border);
     if let Some(text) = details(info) {
-        body = body.child(div().max_w(px(720.)).text_sm().text_color(p.text_secondary).child(text));
+        body = body.child(
+            div()
+                .max_w(px(720.))
+                .text_sm()
+                .text_color(p.text_secondary)
+                .child(text),
+        );
     }
     if let Some(text) = usage(info) {
-        body = body.child(part(t!("Nasıl kullanılır"))).child(div().max_w(px(720.)).text_sm().text_color(p.text_secondary).child(text));
+        body = body.child(part(t!("Nasıl kullanılır"))).child(
+            div()
+                .max_w(px(720.))
+                .text_sm()
+                .text_color(p.text_secondary)
+                .child(text),
+        );
     }
     // its pictures, in a strip that scrolls sideways; one that could not be read is left out, one still coming holds its place
     let shots: Vec<AnyElement> = info
@@ -1403,7 +1923,13 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
         .enumerate()
         .filter_map(|(n, url)| {
             let known = state(cx).shots.contains_key(url);
-            let frame = div().flex_shrink_0().h(px(SHOT_H)).rounded(crate::theme::RADIUS_SM).border_1().border_color(p.border).overflow_hidden();
+            let frame = div()
+                .flex_shrink_0()
+                .h(px(SHOT_H))
+                .rounded(crate::theme::RADIUS_SM)
+                .border_1()
+                .border_color(p.border)
+                .overflow_hidden();
             match shot(url, cx) {
                 Some((picture, ratio)) => {
                     let url = url.clone();
@@ -1418,14 +1944,37 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
                     )
                 }
                 None if known => None,
-                None => Some(frame.w(px(SHOT_H * 16. / 9.)).bg(p.pressed).into_any_element()),
+                None => Some(
+                    frame
+                        .w(px(SHOT_H * 16. / 9.))
+                        .bg(p.pressed)
+                        .into_any_element(),
+                ),
             }
         })
         .collect();
     if !shots.is_empty() {
-        body = body
-            .child(part(t!("Ekran görüntüleri")))
-            .child(h_flex().id(SharedString::from(format!("addon-shots-{id}"))).w_full().gap_2().pb_1().overflow_x_scroll().children(shots));
+        body = body.child(part(t!("Ekran görüntüleri"))).child(
+            h_flex()
+                .id(SharedString::from(format!("addon-shots-{id}")))
+                .w_full()
+                .gap_2()
+                .pb_1()
+                .overflow_x_scroll()
+                .children(shots),
+        );
+    }
+    // an add-on someone else makes: said plainly before it is installed (the list pins its file, but what is in it is its maker's)
+    if info.maker() == addons::Maker::Community {
+        body = body.child(
+            h_flex()
+                .gap_2()
+                .items_start()
+                .text_xs()
+                .text_color(p.text_secondary)
+                .child(Icon::new(L::ShieldAlert).size(px(13.)).text_color(p.text_tertiary))
+                .child(div().flex_1().child(t!("Bu eklentiyi rustyfiles değil, yazarı yapıyor. İndirilen dosya listedeki sürümle karşılaştırılır; ama eklenti her program gibi sizin yetkilerinizle çalışır. Yalnızca yazarına güveniyorsanız kurun."))),
+        );
     }
     body = body.child(meta).child(div().pt_1().child(footer));
     // its settings, here with the rest of it (only while it is installed)
@@ -1445,7 +1994,11 @@ fn theme_card(info: &ThemeInfo, p: &Palette, cx: &mut App) -> AnyElement {
     let busy = state(cx).busy.contains_key(&key);
     let error = state(cx).errors.get(&key).cloned();
 
-    let colors: Vec<gpui_kit::Hsla> = info.colors.iter().filter_map(|c| crate::themes::parse_hex(c)).collect();
+    let colors: Vec<gpui_kit::Hsla> = info
+        .colors
+        .iter()
+        .filter_map(|c| crate::themes::parse_hex(c))
+        .collect();
     let strip = h_flex()
         .w_full()
         .h(px(52.))
@@ -1455,10 +2008,22 @@ fn theme_card(info: &ThemeInfo, p: &Palette, cx: &mut App) -> AnyElement {
         .overflow_hidden()
         .children(colors.into_iter().enumerate().map(|(n, c)| {
             // (the first colour is the theme's ground, so it gets the most of the strip)
-            if n == 0 { div().h_full().flex_shrink_0().w(relative(0.5)).bg(c) } else { div().h_full().flex_1().bg(c) }
+            if n == 0 {
+                div().h_full().flex_shrink_0().w(relative(0.5)).bg(c)
+            } else {
+                div().h_full().flex_1().bg(c)
+            }
         }));
 
-    let mut pills = h_flex().gap_1p5().flex_wrap().items_center().child(maker_badge(p, info.maker(), short_author(info.author.as_deref()).as_deref()));
+    let mut pills = h_flex()
+        .gap_1p5()
+        .flex_wrap()
+        .items_center()
+        .child(maker_badge(
+            p,
+            info.maker(),
+            short_author(info.author.as_deref()).as_deref(),
+        ));
     if applied {
         pills = pills.child(pill(p, Some(L::Check), t!("Uygulanıyor"), true));
     } else if have {
@@ -1467,20 +2032,45 @@ fn theme_card(info: &ThemeInfo, p: &Palette, cx: &mut App) -> AnyElement {
 
     let id = info.id.clone();
     let footer: AnyElement = if busy {
-        div().text_sm().text_color(p.text_secondary).child(t!("Hazırlanıyor…")).into_any_element()
+        div()
+            .text_sm()
+            .text_color(p.text_secondary)
+            .child(t!("Hazırlanıyor…"))
+            .into_any_element()
     } else if have {
         let (apply_id, remove_id) = (id.clone(), id.clone());
         let mut row = h_flex().gap_2().flex_wrap().items_center();
         if !applied {
-            row = row.child(action(SharedString::from(format!("theme-apply-{id}")), p, t!("Uygula"), true, move |_, cx| {
-                let n = apply_id.clone();
-                crate::settings::update(cx, |s| s.theme_folder = n)
-            }));
+            row = row.child(action(
+                SharedString::from(format!("theme-apply-{id}")),
+                p,
+                t!("Uygula"),
+                true,
+                move |_, cx| {
+                    let n = apply_id.clone();
+                    crate::settings::update(cx, |s| s.theme_folder = n)
+                },
+            ));
         }
-        row.child(action(SharedString::from(format!("theme-remove-{id}")), p, t!("Kaldır"), false, move |_, cx| remove_theme(remove_id.clone(), cx))).into_any_element()
+        row.child(action(
+            SharedString::from(format!("theme-remove-{id}")),
+            p,
+            t!("Kaldır"),
+            false,
+            move |_, cx| remove_theme(remove_id.clone(), cx),
+        ))
+        .into_any_element()
     } else {
         let i = info.clone();
-        h_flex().child(action(SharedString::from(format!("theme-install-{id}")), p, t!("Kur"), true, move |_, cx| install_theme(i.clone(), cx))).into_any_element()
+        h_flex()
+            .child(action(
+                SharedString::from(format!("theme-install-{id}")),
+                p,
+                t!("Kur"),
+                true,
+                move |_, cx| install_theme(i.clone(), cx),
+            ))
+            .into_any_element()
     };
 
     tile(p)
@@ -1488,11 +2078,28 @@ fn theme_card(info: &ThemeInfo, p: &Palette, cx: &mut App) -> AnyElement {
         .child(
             v_flex()
                 .gap_1()
-                .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(info.name.clone()))
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child(info.name.clone()),
+                )
                 .child(pills),
         )
-        .child(div().flex_1().text_xs().text_color(p.text_secondary).child(info.description.clone()))
-        .child(div().text_xs().text_color(p.text_tertiary).child(format!("v{}", info.version)))
+        .child(
+            div()
+                .flex_1()
+                .text_xs()
+                .text_color(p.text_secondary)
+                .child(info.description.clone()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child(format!("v{}", info.version)),
+        )
         .children(error.map(|e| div().text_xs().text_color(p.danger).child(e)))
         .child(footer)
         .into_any_element()
@@ -1501,7 +2108,11 @@ fn theme_card(info: &ThemeInfo, p: &Palette, cx: &mut App) -> AnyElement {
 /// A long author line ("A, B, C") would push the card's badge past its edge: at most 26 characters, with "…".
 fn short_author(a: Option<&str>) -> Option<String> {
     let a = a?.trim();
-    Some(if a.chars().count() > 26 { format!("{}…", a.chars().take(25).collect::<String>().trim_end()) } else { a.to_string() })
+    Some(if a.chars().count() > 26 {
+        format!("{}…", a.chars().take(25).collect::<String>().trim_end())
+    } else {
+        a.to_string()
+    })
 }
 
 /// The key of a theme in the page's state (what is busy, what went wrong); an add-on's id never has a colon.
@@ -1516,15 +2127,48 @@ fn load_themes(cx: &mut App) {
     }
     st.themes_loading = true;
     cx.spawn(async move |cx| {
-        let got = cx.background_spawn(async { themes_market::fetch_list() }).await;
+        // (which of them are installed is read here too: it is a look in the themes folder for each, not for the interface thread)
+        let got = cx
+            .background_spawn(async {
+                themes_market::fetch_list().map(|l| {
+                    let root = crate::themes::dir();
+                    let have: std::collections::HashSet<String> = l
+                        .themes
+                        .iter()
+                        .filter(|t| {
+                            root.as_deref()
+                                .is_some_and(|r| themes_market::installed_in(r, &t.id))
+                        })
+                        .map(|t| t.id.clone())
+                        .collect();
+                    (l, have)
+                })
+            })
+            .await;
         cx.update(|cx| {
+            let (got, have) = match got {
+                Ok((l, have)) => (Ok(l), have),
+                Err(e) => (Err(e), Default::default()),
+            };
             let st = cx.global_mut::<State>();
             st.themes_loading = false;
             st.theme_hay = match &got {
-                Ok(l) => l.themes.iter().map(|t| rf_core::entry::fold_case(&format!("{} {}", t.name, t.author.as_deref().unwrap_or("")))).collect(),
+                Ok(l) => l
+                    .themes
+                    .iter()
+                    .map(|t| {
+                        rf_core::entry::fold_case(&format!(
+                            "{} {}",
+                            t.name,
+                            t.author.as_deref().unwrap_or("")
+                        ))
+                    })
+                    .collect(),
                 Err(_) => Vec::new(),
             };
             st.themes = Some(got);
+            st.theme_installed = have;
+            start_theme_order(cx);
             cx.refresh_windows();
         });
     })
@@ -1536,7 +2180,14 @@ fn install_theme(info: ThemeInfo, cx: &mut App) {
     let key = theme_key(&info.id);
     let st = state(cx);
     st.errors.remove(&key);
-    st.busy.insert(key.clone(), Busy { done: Arc::new(AtomicU64::new(0)), total: 0, cancel: Arc::new(AtomicBool::new(false)) });
+    st.busy.insert(
+        key.clone(),
+        Busy {
+            done: Arc::new(AtomicU64::new(0)),
+            total: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+    );
     cx.refresh_windows();
     cx.spawn(async move |cx| {
         let id = info.id.clone();
@@ -1554,8 +2205,13 @@ fn install_theme(info: ThemeInfo, cx: &mut App) {
             }
             let st = cx.global_mut::<State>();
             st.busy.remove(&key);
-            if let Err(e) = got {
-                st.errors.insert(key, e);
+            match got {
+                Ok(_) => {
+                    st.theme_installed.insert(id);
+                }
+                Err(e) => {
+                    st.errors.insert(key, e);
+                }
             }
             cx.refresh_windows();
         });
@@ -1569,6 +2225,7 @@ fn remove_theme(id: String, cx: &mut App) {
         crate::settings::update(cx, |s| s.theme_folder.clear());
     }
     let key = theme_key(&id);
+    let gone = id.clone();
     let task = cx.background_spawn(async move {
         let root = crate::themes::dir().ok_or("no folder for themes")?;
         themes_market::remove_in(&root, &id)
@@ -1580,6 +2237,7 @@ fn remove_theme(id: String, cx: &mut App) {
             match got {
                 Ok(()) => {
                     st.errors.remove(&key);
+                    st.theme_installed.remove(&gone);
                 }
                 Err(e) => {
                     st.errors.insert(key, e);
@@ -1592,12 +2250,17 @@ fn remove_theme(id: String, cx: &mut App) {
 }
 
 /// The search box and the Dark / Light / All choice over the store's themes.
-fn theme_toolbar(p: &Palette, search: Option<&Entity<InputState>>, filter: ThemeFilter) -> AnyElement {
+fn theme_toolbar(
+    p: &Palette,
+    search: Option<&Entity<InputState>>,
+    filter: ThemeFilter,
+) -> AnyElement {
     let chip = |id: &'static str, label: &str, me: ThemeFilter| {
         chip(p, id, label, filter == me).on_click(move |_, _, cx| {
             let st = state(cx);
             st.theme_filter = me;
             st.theme_shown = THEMES_AT_FIRST;
+            start_theme_order(cx);
             cx.refresh_windows();
         })
     };
@@ -1618,7 +2281,12 @@ fn theme_toolbar(p: &Palette, search: Option<&Entity<InputState>>, filter: Theme
                 .bg(p.hover)
                 .border_1()
                 .border_color(p.border)
-                .child(Icon::new(L::Search).size(px(14.)).flex_shrink_0().text_color(p.text_secondary))
+                .child(
+                    Icon::new(L::Search)
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .text_color(p.text_secondary),
+                )
                 .child(crate::text_menu::input(e).appearance(false).cleanable(true))
         }))
         .child(
@@ -1633,6 +2301,9 @@ fn theme_toolbar(p: &Palette, search: Option<&Entity<InputState>>, filter: Theme
 
 /// The Themes part of the page.
 fn themes_section(p: &Palette, cols: usize, cx: &mut App) -> Vec<AnyElement> {
+    if !state(cx).catalog_requested_by_user {
+        return Vec::new();
+    }
     if state(cx).themes.is_none() {
         load_themes(cx);
     }
@@ -1641,7 +2312,13 @@ fn themes_section(p: &Palette, cols: usize, cx: &mut App) -> Vec<AnyElement> {
     match list {
         None => {
             out.push(heading(p, t!("Temalar"), None));
-            out.push(notice(p, L::LoaderCircle, t!("Tema listesi okunuyor…"), None, None));
+            out.push(notice(
+                p,
+                L::LoaderCircle,
+                t!("Tema listesi okunuyor…"),
+                None,
+                None,
+            ));
         }
         Some(Err(e)) => {
             out.push(heading(p, t!("Temalar"), None));
@@ -1650,26 +2327,47 @@ fn themes_section(p: &Palette, cols: usize, cx: &mut App) -> Vec<AnyElement> {
                 L::CircleAlert,
                 t!("Tema listesi okunamadı"),
                 Some(&e),
-                Some(action("themes-retry", p, t!("Yeniden dene"), true, |_, cx| {
-                    state(cx).themes = None;
-                    load_themes(cx);
-                })),
+                Some(action(
+                    "themes-retry",
+                    p,
+                    t!("Yeniden dene"),
+                    true,
+                    |_, cx| {
+                        state(cx).themes = None;
+                        load_themes(cx);
+                    },
+                )),
             ));
         }
         Some(Ok(list)) => {
             let total = list.themes.len();
             let search = state(cx).theme_search.clone();
-            let query = search.as_ref().map(|e| e.read(cx).value().trim().to_string()).unwrap_or_default();
-            let (filter, shown) = {
+            let query = search
+                .as_ref()
+                .map(|e| e.read(cx).value().trim().to_string())
+                .unwrap_or_default();
+            let (filter, shown, restarted) = {
                 let st = state(cx);
                 // (a new search starts at the first cards again)
-                if query != st.theme_query {
+                let restarted = query != st.theme_query;
+                if restarted {
                     st.theme_query = query.clone();
                     st.theme_shown = THEMES_AT_FIRST;
                 }
-                (st.theme_filter, st.theme_shown.max(THEMES_AT_FIRST))
+                (
+                    st.theme_filter,
+                    st.theme_shown.max(THEMES_AT_FIRST),
+                    restarted,
+                )
             };
+            if restarted {
+                start_theme_order(cx);
+            }
             let hits = matching_themes(&list.themes, &state(cx).theme_hay, &query, filter);
+            let hits = {
+                let (installed, applied) = &state(cx).theme_first;
+                installed_first(&list.themes, hits, installed, applied)
+            };
             let note = match total {
                 0 => None,
                 n if hits.len() == n => Some(n.to_string()),
@@ -1677,13 +2375,33 @@ fn themes_section(p: &Palette, cols: usize, cx: &mut App) -> Vec<AnyElement> {
             };
             out.push(heading(p, t!("Temalar"), note));
             if list.themes.is_empty() {
-                out.push(notice(p, L::Palette, t!("Şu an kurulabilecek bir tema yok."), Some(t!("Kendi temanızı Ayarlar › Görünüm › Tema klasörü'nden de kullanabilirsiniz.")), None));
+                out.push(notice(
+                    p,
+                    L::Palette,
+                    t!("Şu an kurulabilecek bir tema yok."),
+                    Some(t!(
+                        "Kendi temanızı Ayarlar › Görünüm › Tema klasörü'nden de kullanabilirsiniz."
+                    )),
+                    None,
+                ));
             } else {
                 out.push(theme_toolbar(p, search.as_ref(), filter));
                 if hits.is_empty() {
-                    out.push(notice(p, L::SearchX, t!("Eşleşen tema yok"), Some(t!("Başka bir ad ya da yapımcı yazın, ya da süzgeci Tümü yapın.")), None));
+                    out.push(notice(
+                        p,
+                        L::SearchX,
+                        t!("Eşleşen tema yok"),
+                        Some(t!(
+                            "Başka bir ad ya da yapımcı yazın, ya da süzgeci Tümü yapın."
+                        )),
+                        None,
+                    ));
                 } else {
-                    let cards: Vec<AnyElement> = hits.iter().take(shown).map(|&i| theme_card(&list.themes[i], p, cx)).collect();
+                    let cards: Vec<AnyElement> = hits
+                        .iter()
+                        .take(shown)
+                        .map(|&i| theme_card(&list.themes[i], p, cx))
+                        .collect();
                     out.push(grid(cards, cols));
                     if hits.len() > shown {
                         let more = hits.len() - shown;
@@ -1694,12 +2412,24 @@ fn themes_section(p: &Palette, cols: usize, cx: &mut App) -> Vec<AnyElement> {
                                 .items_center()
                                 .gap_3()
                                 .pt_1()
-                                .child(action("themes-more", p, t!("Daha fazla göster"), false, |_, cx| {
-                                    let st = state(cx);
-                                    st.theme_shown = st.theme_shown.max(THEMES_AT_FIRST) + THEMES_AT_FIRST;
-                                    cx.refresh_windows();
-                                }))
-                                .child(div().text_xs().text_color(p.text_secondary).child(format!("{shown} / {}", shown + more)))
+                                .child(action(
+                                    "themes-more",
+                                    p,
+                                    t!("Daha fazla göster"),
+                                    false,
+                                    |_, cx| {
+                                        let st = state(cx);
+                                        st.theme_shown =
+                                            st.theme_shown.max(THEMES_AT_FIRST) + THEMES_AT_FIRST;
+                                        cx.refresh_windows();
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child(format!("{shown} / {}", shown + more)),
+                                )
                                 .into_any_element(),
                         );
                     }
@@ -1715,28 +2445,78 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     if crate::settings_view::collecting() {
         let manifest = state(cx).manifest.clone().and_then(Result::ok);
         let mut out = Vec::new();
-        for id in [crate::hyperdownload::ID, "hypertask", crate::ctx_menu::INALTERM] {
+        for id in [
+            crate::hyperdownload::ID,
+            "hypertask",
+            crate::ctx_menu::INALTERM,
+        ] {
             if addons::installed(id).is_some() {
-                let info = manifest.as_ref().and_then(|m| m.addons.iter().find(|i| i.id == id).cloned());
+                let info = manifest
+                    .as_ref()
+                    .and_then(|m| m.addons.iter().find(|i| i.id == id).cloned());
                 out.extend(addon_settings(id, info.as_ref(), p, cx));
             }
         }
         return out;
     }
+    let intro_text = t!(
+        "Eklentiler rustyfiles'a ayrı programlar olarak eklenir: yalnızca siz kurunca indirilir, rustyfiles'ın listesindeki parmak iziyle (SHA-256) denetlenir ve istediğiniz zaman kaldırılır."
+    );
+    let mut out: Vec<AnyElement> = vec![
+        v_flex()
+            .w_full()
+            .pb_1()
+            // (the page's title, "Eklenti mağazası", is the Settings shell's own)
+            .child(if crate::rtl::has_rtl(intro_text) {
+                crate::settings_view::rtl_multiline_block(
+                    "addons-intro",
+                    intro_text,
+                    14.0,
+                    21.0,
+                    p.text_secondary,
+                )
+            } else {
+                div()
+                    .max_w(px(640.))
+                    .text_sm()
+                    .text_color(p.text_secondary)
+                    .child(intro_text)
+                    .into_any_element()
+            })
+            .into_any_element(),
+    ];
+    if !state(cx).catalog_requested_by_user {
+        for id in [crate::hyperdownload::ID, "hypertask"] {
+            if addons::installed(id).is_some() {
+                out.extend(addon_settings(id, None, p, cx));
+            }
+        }
+        out.push(notice(
+            p,
+            L::Package,
+            t!("Eklenti mağazası"),
+            Some(t!("Eklentiler rustyfiles'a ayrı programlar olarak eklenir: yalnızca siz kurunca indirilir, rustyfiles'ın listesindeki parmak iziyle (SHA-256) denetlenir ve istediğiniz zaman kaldırılır.")),
+            Some(action("addons-load-catalog", p, t!("Güncellemeleri denetle"), true, |_, cx| {
+                state(cx).catalog_requested_by_user = true;
+                load(cx);
+                load_themes(cx);
+            })),
+        ));
+        return out;
+    }
     if state(cx).manifest.is_none() {
         load(cx);
     }
-    let mut out: Vec<AnyElement> = vec![
-        v_flex()
-            .pb_1()
-            // (the page's title, "Eklenti mağazası", is the Settings shell's own)
-            .child(div().max_w(px(640.)).text_sm().text_color(p.text_secondary).child(t!("Eklentiler rustyfiles'a ayrı programlar olarak eklenir: yalnızca siz kurunca indirilir, rustyfiles'ın listesindeki parmak iziyle (SHA-256) denetlenir ve istediğiniz zaman kaldırılır.")))
-            .into_any_element(),
-    ];
     let st = state(cx);
     let manifest = match &st.manifest {
         None => {
-            out.push(notice(p, L::LoaderCircle, t!("Eklenti listesi okunuyor…"), None, None));
+            out.push(notice(
+                p,
+                L::LoaderCircle,
+                t!("Eklenti listesi okunuyor…"),
+                None,
+                None,
+            ));
             return out;
         }
         Some(Err(e)) => {
@@ -1746,10 +2526,16 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 L::CircleAlert,
                 t!("Eklenti listesi okunamadı"),
                 Some(&e),
-                Some(action("addons-retry", p, t!("Yeniden dene"), true, |_, cx| {
-                    state(cx).manifest = None;
-                    load(cx);
-                })),
+                Some(action(
+                    "addons-retry",
+                    p,
+                    t!("Yeniden dene"),
+                    true,
+                    |_, cx| {
+                        state(cx).manifest = None;
+                        load(cx);
+                    },
+                )),
             ));
             return out;
         }
@@ -1772,13 +2558,29 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let mut buttons = h_flex().gap_2().items_center();
     if !waiting.is_empty() {
         let all = waiting.clone();
-        buttons = buttons.child(action("addons-update-all", p, format!("{} ({})", t!("Tümünü güncelle"), waiting.len()), true, move |_, cx| {
-            for info in all.clone() {
-                install(info, cx);
-            }
-        }));
+        buttons = buttons.child(action(
+            "addons-update-all",
+            p,
+            format!("{} ({})", t!("Tümünü güncelle"), waiting.len()),
+            true,
+            move |_, cx| {
+                for info in all.clone() {
+                    install(info, cx);
+                }
+            },
+        ));
     }
-    buttons = buttons.child(action("addons-refresh", p, if refreshing { t!("Okunuyor…") } else { t!("Yenile") }, false, |_, cx| refresh_list(cx)));
+    buttons = buttons.child(action(
+        "addons-refresh",
+        p,
+        if refreshing {
+            t!("Okunuyor…")
+        } else {
+            t!("Yenile")
+        },
+        false,
+        |_, cx| refresh_list(cx),
+    ));
     out.push(card(
         p,
         L::Package,
@@ -1787,15 +2589,34 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         buttons.into_any_element(),
     ));
     if let Some(e) = refresh_error {
-        out.push(notice(p, L::CircleAlert, t!("Eklenti listesi okunamadı"), Some(&e), None));
+        out.push(notice(
+            p,
+            L::CircleAlert,
+            t!("Eklenti listesi okunamadı"),
+            Some(&e),
+            None,
+        ));
     }
-    out.push(heading(p, t!("Eklentiler"), (!manifest.addons.is_empty()).then(|| manifest.addons.len().to_string())));
+    out.push(heading(
+        p,
+        t!("Eklentiler"),
+        (!manifest.addons.is_empty()).then(|| manifest.addons.len().to_string()),
+    ));
     if manifest.addons.is_empty() {
-        out.push(notice(p, L::Package, t!("Şu an kurulabilecek bir eklenti yok."), Some(t!("Yeni eklentiler çıkınca burada görünür.")), None));
+        out.push(notice(
+            p,
+            L::Package,
+            t!("Şu an kurulabilecek bir eklenti yok."),
+            Some(t!("Yeni eklentiler çıkınca burada görünür.")),
+            None,
+        ));
     }
     // the search over them (the user, 2026-12-18: "there are not many now, there will be"): the same box as the themes' below
     let search = state(cx).addon_search.clone();
-    let query = search.as_ref().map(|e| e.read(cx).value().trim().to_string()).unwrap_or_default();
+    let query = search
+        .as_ref()
+        .map(|e| e.read(cx).value().trim().to_string())
+        .unwrap_or_default();
     if !manifest.addons.is_empty() {
         let sort = state(cx).addon_sort;
         let order = |id: &'static str, label: &str, me: AddonSort| {
@@ -1822,15 +2643,28 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                         .bg(p.hover)
                         .border_1()
                         .border_color(p.border)
-                        .child(Icon::new(L::Search).size(px(14.)).flex_shrink_0().text_color(p.text_secondary))
+                        .child(
+                            Icon::new(L::Search)
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(p.text_secondary),
+                        )
                         .child(crate::text_menu::input(e).appearance(false).cleanable(true))
                 }))
                 .child(
                     h_flex()
                         .gap_1p5()
                         .child(order("addons-sort-list", t!("Varsayılan"), AddonSort::List))
-                        .child(order("addons-sort-downloads", t!("En çok indirilen"), AddonSort::Downloads))
-                        .child(order("addons-sort-stars", t!("En çok yıldız"), AddonSort::Stars))
+                        .child(order(
+                            "addons-sort-downloads",
+                            t!("En çok indirilen"),
+                            AddonSort::Downloads,
+                        ))
+                        .child(order(
+                            "addons-sort-stars",
+                            t!("En çok yıldız"),
+                            AddonSort::Stars,
+                        ))
                         .child(order("addons-sort-name", t!("Ada göre"), AddonSort::Name)),
                 )
                 .into_any_element(),
@@ -1841,12 +2675,26 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         let st = state(cx);
         (st.addon_sort, st.stats.clone())
     };
-    let shown = sorted_addons(&manifest.addons, matching_addons(&manifest.addons, &query, addon_words), sort, &stats);
+    let shown = sorted_addons(
+        &manifest.addons,
+        matching_addons(&manifest.addons, &query, addon_words),
+        sort,
+        &stats,
+    );
     if shown.is_empty() && !manifest.addons.is_empty() {
-        out.push(notice(p, L::SearchX, t!("Eşleşen eklenti yok"), Some(t!("Başka bir ad ya da başka bir sözcük yazın.")), None));
+        out.push(notice(
+            p,
+            L::SearchX,
+            t!("Eşleşen eklenti yok"),
+            Some(t!("Başka bir ad ya da başka bir sözcük yazın.")),
+            None,
+        ));
     }
     // a list: each add-on one row, opened in place for the rest of it (`addon_row`)
-    let rows: Vec<AnyElement> = shown.iter().map(|&i| addon_row(&manifest.addons[i], p, cx)).collect();
+    let rows: Vec<AnyElement> = shown
+        .iter()
+        .map(|&i| addon_row(&manifest.addons[i], p, cx))
+        .collect();
     if !rows.is_empty() {
         out.push(v_flex().w_full().gap_2().children(rows).into_any_element());
     }
@@ -1858,7 +2706,10 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ThemeFilter, ThemeInfo, decode_logo, downloading, has_settings, matching_addons, matching_themes};
+    use super::{
+        ThemeFilter, ThemeInfo, decode_logo, downloading, has_settings, installed_first,
+        matching_addons, matching_themes,
+    };
     use serde_json::json;
 
     #[test]
@@ -1872,51 +2723,122 @@ mod tests {
             {"id": "bt", "name": "Battray", "version": "1", "license": "MIT", "source": ""},
         ]}))
         .unwrap();
-        let stats: std::collections::HashMap<String, Stats> = [("hd", (77, 32_115)), ("ht", (90, 23_884)), ("bt", (27, 9_620))]
-            .into_iter()
-            .map(|(id, (stars, downloads))| (id.to_string(), Stats { stars, downloads }))
-            .collect();
-        let ids = |sort, shown: Vec<usize>| super::sorted_addons(&list.addons, shown, sort, &stats).into_iter().map(|i| list.addons[i].id.as_str()).collect::<Vec<_>>();
+        let stats: std::collections::HashMap<String, Stats> = [
+            ("hd", (77, 32_115)),
+            ("ht", (90, 23_884)),
+            ("bt", (27, 9_620)),
+        ]
+        .into_iter()
+        .map(|(id, (stars, downloads))| (id.to_string(), Stats { stars, downloads }))
+        .collect();
+        let ids = |sort, shown: Vec<usize>| {
+            super::sorted_addons(&list.addons, shown, sort, &stats)
+                .into_iter()
+                .map(|i| list.addons[i].id.as_str())
+                .collect::<Vec<_>>()
+        };
         let all = || vec![0, 1, 2, 3];
         assert_eq!(ids(List, all()), ["hd", "ht", "new", "bt"]);
-        assert_eq!(ids(Downloads, all()), ["hd", "ht", "bt", "new"], "the one with no numbers yet comes last");
+        assert_eq!(
+            ids(Downloads, all()),
+            ["hd", "ht", "bt", "new"],
+            "the one with no numbers yet comes last"
+        );
         assert_eq!(ids(Stars, all()), ["ht", "hd", "bt", "new"]);
-        assert_eq!(ids(Name, all()), ["bt", "new", "hd", "ht"], "capitals do not decide the order");
-        assert_eq!(ids(Downloads, vec![3, 1]), ["ht", "bt"], "only what the search left");
+        assert_eq!(
+            ids(Name, all()),
+            ["bt", "new", "hd", "ht"],
+            "capitals do not decide the order"
+        );
+        assert_eq!(
+            ids(Downloads, vec![3, 1]),
+            ["ht", "bt"],
+            "only what the search left"
+        );
         assert_eq!(ids(Stars, all()), ids(Stars, all()));
         let none = std::collections::HashMap::new();
-        assert_eq!(super::sorted_addons(&list.addons, all(), Downloads, &none), all(), "before any number has come: the list's order");
+        assert_eq!(
+            super::sorted_addons(&list.addons, all(), Downloads, &none),
+            all(),
+            "before any number has come: the list's order"
+        );
     }
 
     #[test]
     fn a_count_is_short_on_the_row_and_whole_in_the_opened_one() {
         let short = |n| super::short_count(n);
         assert_eq!([short(0), short(830), short(999)], ["0", "830", "999"]);
-        assert_eq!([short(1_000), short(9_620), short(13_066), short(32_115)], ["1K", "9.6K", "13K", "32K"]);
-        assert_eq!([short(999_499), short(999_500), short(1_234_567), short(25_000_000)], ["999K", "1M", "1.2M", "25M"]);
+        assert_eq!(
+            [short(1_000), short(9_620), short(13_066), short(32_115)],
+            ["1K", "9.6K", "13K", "32K"]
+        );
+        assert_eq!(
+            [
+                short(999_499),
+                short(999_500),
+                short(1_234_567),
+                short(25_000_000)
+            ],
+            ["999K", "1M", "1.2M", "25M"]
+        );
         let full = |n| super::full_count(n);
-        assert_eq!([full(0), full(999), full(1_000), full(32_115), full(1_234_567)], ["0", "999", "1,000", "32,115", "1,234,567"]);
+        assert_eq!(
+            [
+                full(0),
+                full(999),
+                full(1_000),
+                full(32_115),
+                full(1_234_567)
+            ],
+            ["0", "999", "1,000", "32,115", "1,234,567"]
+        );
     }
 
     #[test]
     fn a_logo_is_read_from_an_svg_and_a_broken_file_keeps_the_symbol() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>"#;
         assert!(decode_logo(svg, "https://x/icon.svg").is_some());
-        assert!(decode_logo(b"not a picture", "https://x/icon.png").is_none(), "a broken download falls back to the symbol");
+        assert!(
+            decode_logo(b"not a picture", "https://x/icon.png").is_none(),
+            "a broken download falls back to the symbol"
+        );
     }
 
     #[test]
     fn every_listed_add_on_names_a_logo_and_the_ones_with_settings_have_the_button() {
-        let list: crate::addons::Manifest = serde_json::from_slice(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../addons.json")).unwrap()).unwrap();
+        let list: crate::addons::Manifest =
+            serde_json::from_slice(include_bytes!("../../../addons.json")).unwrap();
         for a in &list.addons {
-            assert!(a.icon.as_deref().is_some_and(|u| u.starts_with("https://")), "{} has no logo", a.id);
+            assert!(
+                a.icon.as_deref().is_some_and(|u| u.starts_with("https://")),
+                "{} has no logo",
+                a.id
+            );
         }
-        assert!(has_settings("hyperdownload") && has_settings("hypertask") && has_settings("inalterm") && !has_settings("battray"));
+        assert!(
+            has_settings("hyperdownload")
+                && has_settings("hypertask")
+                && has_settings("inalterm")
+                && !has_settings("battray")
+        );
         // inalterm becomes the terminal when it is installed, unless a terminal was chosen by hand; no other add-on touches it
-        assert_eq!(super::terminal_after_install("inalterm", ""), Some("inalterm".to_string()));
-        assert_eq!(super::terminal_after_install("inalterm", "  "), Some("inalterm".to_string()));
-        assert_eq!(super::terminal_after_install("inalterm", r"C:\tools\wezterm.exe"), None);
+        assert_eq!(
+            super::terminal_after_install("inalterm", ""),
+            Some("inalterm".to_string())
+        );
+        assert_eq!(
+            super::terminal_after_install("inalterm", "  "),
+            Some("inalterm".to_string())
+        );
+        assert_eq!(
+            super::terminal_after_install("inalterm", r"C:\tools\wezterm.exe"),
+            None
+        );
         assert_eq!(super::terminal_after_install("hypertask", ""), None);
+        assert!(
+            !super::State::default().catalog_requested_by_user,
+            "add-on/theme catalog fetch must be user-click opt-in"
+        );
     }
 
     fn theme(name: &str, author: &str, appearance: Option<&str>) -> ThemeInfo {
@@ -1929,26 +2851,113 @@ mod tests {
     /// shows under both.
     #[test]
     fn the_theme_search_and_filter_pick_the_right_cards() {
-        let list = vec![theme("Nord Ice", "Ann Lee", Some("dark")), theme("Paper", "Bo", Some("light")), theme("Plain", "Cy", None)];
-        let hay: Vec<String> = list.iter().map(|t| rf_core::entry::fold_case(&format!("{} {}", t.name, t.author.as_deref().unwrap_or("")))).collect();
-        assert_eq!(matching_themes(&list, &hay, "", ThemeFilter::All), vec![0, 1, 2]);
-        assert_eq!(matching_themes(&list, &hay, "", ThemeFilter::Dark), vec![0, 2]);
-        assert_eq!(matching_themes(&list, &hay, "", ThemeFilter::Light), vec![1, 2]);
-        assert_eq!(matching_themes(&list, &hay, "NORD lee", ThemeFilter::All), vec![0]);
+        let list = vec![
+            theme("Nord Ice", "Ann Lee", Some("dark")),
+            theme("Paper", "Bo", Some("light")),
+            theme("Plain", "Cy", None),
+        ];
+        let hay: Vec<String> = list
+            .iter()
+            .map(|t| {
+                rf_core::entry::fold_case(&format!(
+                    "{} {}",
+                    t.name,
+                    t.author.as_deref().unwrap_or("")
+                ))
+            })
+            .collect();
+        assert_eq!(
+            matching_themes(&list, &hay, "", ThemeFilter::All),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            matching_themes(&list, &hay, "", ThemeFilter::Dark),
+            vec![0, 2]
+        );
+        assert_eq!(
+            matching_themes(&list, &hay, "", ThemeFilter::Light),
+            vec![1, 2]
+        );
+        assert_eq!(
+            matching_themes(&list, &hay, "NORD lee", ThemeFilter::All),
+            vec![0]
+        );
         assert!(matching_themes(&list, &hay, "nord", ThemeFilter::Light).is_empty());
+    }
+
+    /// The applied theme comes first, then the other installed ones, then the rest, each part in the list's order; a search or a
+    /// filter keeps that order among its matches, and a theme in use that is not installed (a folder of one's own) is not lifted.
+    #[test]
+    fn installed_themes_come_first_and_the_applied_one_before_them() {
+        let list: Vec<ThemeInfo> = ["a", "b", "c", "d", "e", "f"]
+            .iter()
+            .map(|n| theme(n, "x", None))
+            .collect();
+        let set = |ids: &[&str]| {
+            ids.iter()
+                .map(|s| s.to_string())
+                .collect::<std::collections::HashSet<String>>()
+        };
+        let all: Vec<usize> = (0..list.len()).collect();
+        assert_eq!(
+            installed_first(&list, all.clone(), &set(&[]), ""),
+            [0, 1, 2, 3, 4, 5],
+            "nothing installed: the list's order"
+        );
+        assert_eq!(
+            installed_first(&list, all.clone(), &set(&["e", "b"]), ""),
+            [1, 4, 0, 2, 3, 5]
+        );
+        assert_eq!(
+            installed_first(&list, all.clone(), &set(&["e", "b"]), "e"),
+            [4, 1, 0, 2, 3, 5]
+        );
+        assert_eq!(
+            installed_first(&list, all.clone(), &set(&["e"]), "mine"),
+            [4, 0, 1, 2, 3, 5]
+        );
+        assert_eq!(
+            installed_first(&list, all, &set(&["b"]), "c"),
+            [1, 0, 2, 3, 4, 5],
+            "applied but not installed stays in place"
+        );
+        assert_eq!(
+            installed_first(&list, vec![0, 2, 5], &set(&["f", "b"]), "f"),
+            [5, 0, 2],
+            "among a search's matches"
+        );
     }
 
     /// The add-ons' search: every typed word has to be in what the page says about the add-on, in any case; nothing typed shows all.
     #[test]
     fn the_add_on_search_finds_by_name_maker_and_what_it_does() {
-        let list: crate::addons::Manifest = serde_json::from_slice(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../addons.json")).unwrap()).unwrap();
-        let words = |a: &crate::addons::AddonInfo| format!("{} {} {} {}", a.name, a.id, a.author.as_deref().unwrap_or(""), a.summary.as_deref().unwrap_or(""));
-        let ids = |q: &str| matching_addons(&list.addons, q, words).into_iter().map(|i| list.addons[i].id.clone()).collect::<Vec<_>>();
+        let list: crate::addons::Manifest = serde_json::from_slice(
+            &std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../addons.json")).unwrap(),
+        )
+        .unwrap();
+        let words = |a: &crate::addons::AddonInfo| {
+            format!(
+                "{} {} {} {}",
+                a.name,
+                a.id,
+                a.author.as_deref().unwrap_or(""),
+                a.summary.as_deref().unwrap_or("")
+            )
+        };
+        let ids = |q: &str| {
+            matching_addons(&list.addons, q, words)
+                .into_iter()
+                .map(|i| list.addons[i].id.clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(ids("").len(), list.addons.len());
         assert_eq!(ids("   ").len(), list.addons.len());
         assert_eq!(ids("HYPERTASK"), ["hypertask"]);
         assert_eq!(ids("hyper"), ["hyperdownload", "hypertask"]);
-        assert!(ids("hyper task download").is_empty(), "every word has to match");
+        assert!(
+            ids("hyper task download").is_empty(),
+            "every word has to match"
+        );
         assert_eq!(ids("task hyper"), ["hypertask"], "in any order");
         assert!(ids("no such add-on anywhere").is_empty());
     }
@@ -1960,19 +2969,36 @@ mod tests {
         let week = Some(Duration::from_secs(7 * 24 * 3600));
         assert!(!super::kept_is_enough(None, week), "nothing kept: the web");
         assert!(super::kept_is_enough(Some(Duration::from_secs(60)), week));
-        assert!(super::kept_is_enough(Some(Duration::from_secs(7 * 24 * 3600)), week));
-        assert!(!super::kept_is_enough(Some(Duration::from_secs(8 * 24 * 3600)), week), "older than a week: asked again");
-        assert!(super::kept_is_enough(Some(Duration::from_secs(400 * 24 * 3600)), None), "a screenshot's copy never ages");
+        assert!(super::kept_is_enough(
+            Some(Duration::from_secs(7 * 24 * 3600)),
+            week
+        ));
+        assert!(
+            !super::kept_is_enough(Some(Duration::from_secs(8 * 24 * 3600)), week),
+            "older than a week: asked again"
+        );
+        assert!(
+            super::kept_is_enough(Some(Duration::from_secs(400 * 24 * 3600)), None),
+            "a screenshot's copy never ages"
+        );
     }
 
     /// An automatic update waits while something downloads, not while a finished torrent seeds.
     #[test]
     fn only_unfinished_downloads_hold_an_update() {
         assert!(!downloading(&[]));
-        assert!(!downloading(&[json!({"totalLength": "100", "completedLength": "100"})]));
-        assert!(downloading(&[json!({"totalLength": "100", "completedLength": "40"})]));
+        assert!(!downloading(&[
+            json!({"totalLength": "100", "completedLength": "100"})
+        ]));
+        assert!(downloading(&[
+            json!({"totalLength": "100", "completedLength": "40"})
+        ]));
         // a magnet still looking for its metadata has no size yet
-        assert!(downloading(&[json!({"totalLength": "0", "completedLength": "0"})]));
-        assert!(downloading(&[json!({"totalLength": 100, "completedLength": 99})]));
+        assert!(downloading(&[
+            json!({"totalLength": "0", "completedLength": "0"})
+        ]));
+        assert!(downloading(&[
+            json!({"totalLength": 100, "completedLength": 99})
+        ]));
     }
 }

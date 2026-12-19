@@ -54,7 +54,12 @@ pub struct Item<'a> {
 
 impl<'a> Item<'a> {
     pub fn of(e: &'a crate::Entry) -> Self {
-        Item { name: &e.name, dir: e.is_dir(), size: e.size, modified_ms: e.modified_ms }
+        Item {
+            name: &e.name,
+            dir: e.is_dir(),
+            size: e.size,
+            modified_ms: e.modified_ms,
+        }
     }
 }
 
@@ -123,8 +128,14 @@ pub fn compare(left: &[Item], right: &[Item], checks: &ContentChecks) -> Compari
 
 /// [`compare`], with `inside` saying by [`name_key`] which folders that both sides have differ inside (from a walk of the
 /// subfolders): those get [`Mark::DiffersInside`] on both sides instead of counting as equal.
-pub fn compare_with_inside(left: &[Item], right: &[Item], checks: &ContentChecks, inside: &dyn Fn(&str) -> bool) -> Comparison {
-    let right_by_key: HashMap<String, &Item> = right.iter().map(|i| (name_key(i.name), i)).collect();
+pub fn compare_with_inside(
+    left: &[Item],
+    right: &[Item],
+    checks: &ContentChecks,
+    inside: &dyn Fn(&str) -> bool,
+) -> Comparison {
+    let right_by_key: HashMap<String, &Item> =
+        right.iter().map(|i| (name_key(i.name), i)).collect();
     let mut out = Comparison::default();
     let mut matched: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for l in left {
@@ -135,7 +146,9 @@ pub fn compare_with_inside(left: &[Item], right: &[Item], checks: &ContentChecks
         };
         matched.insert(r.name);
         let marks = match pair_marks(l, r, checks.get(&key)) {
-            None if l.dir && r.dir && inside(&key) => Some((Mark::DiffersInside, Mark::DiffersInside)),
+            None if l.dir && r.dir && inside(&key) => {
+                Some((Mark::DiffersInside, Mark::DiffersInside))
+            }
             m => m,
         };
         if let Some((lm, rm)) = marks {
@@ -157,7 +170,9 @@ impl Marks {
             Mark::Unique => self.summary.unique += 1,
             Mark::Newer => self.summary.newer += 1,
             Mark::Older => self.summary.older += 1,
-            Mark::Differs | Mark::KindDiffers | Mark::ContentDiffers | Mark::DiffersInside => self.summary.differs += 1,
+            Mark::Differs | Mark::KindDiffers | Mark::ContentDiffers | Mark::DiffersInside => {
+                self.summary.differs += 1
+            }
         }
         self.by_key.insert(key, mark);
     }
@@ -184,7 +199,14 @@ fn pair_marks(l: &Item, r: &Item, check: Option<&ContentCheck>) -> Option<(Mark,
         return Some((Mark::Differs, Mark::Differs));
     }
     match check {
-        Some(c) if c.size == l.size && c.left_ms == l.modified_ms && c.right_ms == r.modified_ms && !c.same => Some((Mark::ContentDiffers, Mark::ContentDiffers)),
+        Some(c)
+            if c.size == l.size
+                && c.left_ms == l.modified_ms
+                && c.right_ms == r.modified_ms
+                && !c.same =>
+        {
+            Some((Mark::ContentDiffers, Mark::ContentDiffers))
+        }
         _ => None,
     }
 }
@@ -203,14 +225,20 @@ pub struct ContentPair {
 impl ContentPair {
     /// The check of this pair, with `same` its answer.
     pub fn checked(&self, same: bool) -> ContentCheck {
-        ContentCheck { size: self.size, left_ms: self.left_ms, right_ms: self.right_ms, same }
+        ContentCheck {
+            size: self.size,
+            left_ms: self.left_ms,
+            right_ms: self.right_ms,
+            same,
+        }
     }
 }
 
 /// The pairs a contents check reads, leaving out those already checked on the same facts. Empty files are equal without
 /// reading them.
 pub fn content_pairs(left: &[Item], right: &[Item], checks: &ContentChecks) -> Vec<ContentPair> {
-    let right_by_key: HashMap<String, &Item> = right.iter().map(|i| (name_key(i.name), i)).collect();
+    let right_by_key: HashMap<String, &Item> =
+        right.iter().map(|i| (name_key(i.name), i)).collect();
     left.iter()
         .filter(|l| !l.dir && l.size > 0)
         .filter_map(|l| {
@@ -219,7 +247,14 @@ pub fn content_pairs(left: &[Item], right: &[Item], checks: &ContentChecks) -> V
             if r.dir || pair_marks(l, r, None).is_some() {
                 return None;
             }
-            let pair = ContentPair { key, left_name: l.name.to_string(), right_name: r.name.to_string(), size: l.size, left_ms: l.modified_ms, right_ms: r.modified_ms };
+            let pair = ContentPair {
+                key,
+                left_name: l.name.to_string(),
+                right_name: r.name.to_string(),
+                size: l.size,
+                left_ms: l.modified_ms,
+                right_ms: r.modified_ms,
+            };
             match checks.get(&pair.key) {
                 Some(c) if *c == pair.checked(c.same) => None,
                 _ => Some(pair),
@@ -230,7 +265,12 @@ pub fn content_pairs(left: &[Item], right: &[Item], checks: &ContentChecks) -> V
 
 /// Whether two readers give the same bytes. `cancelled` is asked between chunks; `None` when it said yes. `progress` gets the
 /// bytes read from each side since the last call.
-pub fn same_reader(a: &mut dyn Read, b: &mut dyn Read, progress: &mut dyn FnMut(u64), cancelled: &dyn Fn() -> bool) -> std::io::Result<Option<bool>> {
+pub fn same_reader(
+    a: &mut dyn Read,
+    b: &mut dyn Read,
+    progress: &mut dyn FnMut(u64),
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<Option<bool>> {
     const CHUNK: usize = 1 << 20;
     let mut x = vec![0u8; CHUNK];
     let mut y = vec![0u8; CHUNK];
@@ -266,7 +306,12 @@ fn fill(r: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
 }
 
 /// Whether two files have the same contents (see [`same_reader`]). Files of other sizes are told apart without reading them.
-pub fn same_content(a: &Path, b: &Path, progress: &mut dyn FnMut(u64), cancelled: &dyn Fn() -> bool) -> std::io::Result<Option<bool>> {
+pub fn same_content(
+    a: &Path,
+    b: &Path,
+    progress: &mut dyn FnMut(u64),
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<Option<bool>> {
     let mut fa = std::fs::File::open(a)?;
     let mut fb = std::fs::File::open(b)?;
     if fa.metadata()?.len() != fb.metadata()?.len() {
@@ -280,11 +325,21 @@ mod tests {
     use super::*;
 
     fn file(name: &str, size: u64, modified_ms: i64) -> Item<'_> {
-        Item { name, dir: false, size, modified_ms }
+        Item {
+            name,
+            dir: false,
+            size,
+            modified_ms,
+        }
     }
 
     fn dir(name: &str) -> Item<'_> {
-        Item { name, dir: true, size: 0, modified_ms: 1_000_000 }
+        Item {
+            name,
+            dir: true,
+            size: 0,
+            modified_ms: 1_000_000,
+        }
     }
 
     const T: i64 = 1_700_000_000_000;
@@ -297,13 +352,29 @@ mod tests {
         assert_eq!(c.left.get("a.txt"), Some(Mark::Unique));
         assert_eq!(c.left.get("photos"), Some(Mark::Unique));
         assert_eq!(c.right.get("b.txt"), Some(Mark::Unique));
-        assert_eq!(c.left.summary, Summary { unique: 2, ..Summary::default() });
-        assert_eq!(c.right.summary, Summary { unique: 1, ..Summary::default() });
+        assert_eq!(
+            c.left.summary,
+            Summary {
+                unique: 2,
+                ..Summary::default()
+            }
+        );
+        assert_eq!(
+            c.right.summary,
+            Summary {
+                unique: 1,
+                ..Summary::default()
+            }
+        );
     }
 
     #[test]
     fn the_newer_file_is_newer_and_the_other_older() {
-        let c = compare(&[file("a.txt", 1, T + 60_000)], &[file("a.txt", 1, T)], &ContentChecks::new());
+        let c = compare(
+            &[file("a.txt", 1, T + 60_000)],
+            &[file("a.txt", 1, T)],
+            &ContentChecks::new(),
+        );
         assert_eq!(c.left.get("a.txt"), Some(Mark::Newer));
         assert_eq!(c.right.get("a.txt"), Some(Mark::Older));
         assert!(Mark::Newer.worth_copying());
@@ -313,23 +384,39 @@ mod tests {
     #[test]
     fn times_two_seconds_apart_are_the_same_time() {
         // a copy on a FAT stick keeps its time to two seconds
-        let c = compare(&[file("a.txt", 5, T + 1_999)], &[file("a.txt", 5, T)], &ContentChecks::new());
+        let c = compare(
+            &[file("a.txt", 5, T + 1_999)],
+            &[file("a.txt", 5, T)],
+            &ContentChecks::new(),
+        );
         assert_eq!(c.left.summary.total(), 0);
         assert_eq!(c.right.summary.total(), 0);
-        let c = compare(&[file("a.txt", 5, T)], &[file("a.txt", 5, T + 2_001)], &ContentChecks::new());
+        let c = compare(
+            &[file("a.txt", 5, T)],
+            &[file("a.txt", 5, T + 2_001)],
+            &ContentChecks::new(),
+        );
         assert_eq!(c.left.get("a.txt"), Some(Mark::Older));
     }
 
     #[test]
     fn same_time_and_another_size_differ_on_both_sides() {
-        let c = compare(&[file("a.txt", 5, T)], &[file("a.txt", 6, T)], &ContentChecks::new());
+        let c = compare(
+            &[file("a.txt", 5, T)],
+            &[file("a.txt", 6, T)],
+            &ContentChecks::new(),
+        );
         assert_eq!(c.left.get("a.txt"), Some(Mark::Differs));
         assert_eq!(c.right.get("a.txt"), Some(Mark::Differs));
     }
 
     #[test]
     fn a_file_against_a_folder_differs_in_kind_and_two_folders_are_equal() {
-        let c = compare(&[file("x", 5, T), dir("d")], &[dir("x"), dir("d")], &ContentChecks::new());
+        let c = compare(
+            &[file("x", 5, T), dir("d")],
+            &[dir("x"), dir("d")],
+            &ContentChecks::new(),
+        );
         assert_eq!(c.left.get("x"), Some(Mark::KindDiffers));
         assert_eq!(c.right.get("x"), Some(Mark::KindDiffers));
         assert_eq!(c.left.get("d"), None);
@@ -343,7 +430,9 @@ mod tests {
     fn a_folder_known_to_differ_inside_is_marked_on_both_sides() {
         let left = [dir("same"), dir("Changed"), file("x", 1, T)];
         let right = [dir("same"), dir("changed"), dir("x")];
-        let c = compare_with_inside(&left, &right, &ContentChecks::new(), &|k| k == "changed" || k == "x");
+        let c = compare_with_inside(&left, &right, &ContentChecks::new(), &|k| {
+            k == "changed" || k == "x"
+        });
         assert_eq!(c.left.get("Changed"), Some(Mark::DiffersInside));
         assert_eq!(c.right.get("changed"), Some(Mark::DiffersInside));
         assert_eq!(c.left.get("same"), None);
@@ -355,15 +444,27 @@ mod tests {
 
     #[test]
     fn an_unknown_time_compares_by_size_only() {
-        let c = compare(&[file("a.txt", 5, 0)], &[file("a.txt", 5, T)], &ContentChecks::new());
+        let c = compare(
+            &[file("a.txt", 5, 0)],
+            &[file("a.txt", 5, T)],
+            &ContentChecks::new(),
+        );
         assert_eq!(c.left.summary.total(), 0);
-        let c = compare(&[file("a.txt", 5, 0)], &[file("a.txt", 7, T)], &ContentChecks::new());
+        let c = compare(
+            &[file("a.txt", 5, 0)],
+            &[file("a.txt", 7, T)],
+            &ContentChecks::new(),
+        );
         assert_eq!(c.left.get("a.txt"), Some(Mark::Differs));
     }
 
     #[test]
     fn names_meet_whatever_their_case() {
-        let c = compare(&[file("Résumé.PDF", 5, T)], &[file("rÉsumÉ.pdf", 5, T)], &ContentChecks::new());
+        let c = compare(
+            &[file("Résumé.PDF", 5, T)],
+            &[file("rÉsumÉ.pdf", 5, T)],
+            &ContentChecks::new(),
+        );
         assert_eq!(c.left.summary.total(), 0, "{:?}", c.left);
         assert_eq!(c.right.summary.total(), 0, "{:?}", c.right);
     }
@@ -371,14 +472,22 @@ mod tests {
     #[test]
     fn a_composed_and_a_decomposed_name_are_two_files() {
         // NTFS keeps both in one folder: "é" composed on one side, decomposed (as a Mac writes it) on the other
-        let c = compare(&[file("résumé.pdf", 5, T)], &[file("re\u{301}sume\u{301}.pdf", 5, T)], &ContentChecks::new());
+        let c = compare(
+            &[file("résumé.pdf", 5, T)],
+            &[file("re\u{301}sume\u{301}.pdf", 5, T)],
+            &ContentChecks::new(),
+        );
         assert_eq!(c.left.get("résumé.pdf"), Some(Mark::Unique));
         assert_eq!(c.right.get("re\u{301}sume\u{301}.pdf"), Some(Mark::Unique));
     }
 
     #[test]
     fn dotless_i_is_another_letter() {
-        let c = compare(&[file("kır.txt", 5, T)], &[file("kir.txt", 5, T)], &ContentChecks::new());
+        let c = compare(
+            &[file("kır.txt", 5, T)],
+            &[file("kir.txt", 5, T)],
+            &ContentChecks::new(),
+        );
         assert_eq!(c.left.get("kır.txt"), Some(Mark::Unique));
         assert_eq!(c.right.get("kir.txt"), Some(Mark::Unique));
     }
@@ -407,10 +516,29 @@ mod tests {
 
     #[test]
     fn only_files_nothing_else_tells_apart_are_read() {
-        let left = [file("newer", 5, T + 60_000), file("size", 5, T), file("empty", 0, T), dir("d"), file("alone", 5, T), file("same", 9, T)];
-        let right = [file("newer", 5, T), file("size", 6, T), file("empty", 0, T), dir("d"), file("same", 9, T)];
+        let left = [
+            file("newer", 5, T + 60_000),
+            file("size", 5, T),
+            file("empty", 0, T),
+            dir("d"),
+            file("alone", 5, T),
+            file("same", 9, T),
+        ];
+        let right = [
+            file("newer", 5, T),
+            file("size", 6, T),
+            file("empty", 0, T),
+            dir("d"),
+            file("same", 9, T),
+        ];
         let pairs = content_pairs(&left, &right, &ContentChecks::new());
-        assert_eq!(pairs.iter().map(|p| p.left_name.as_str()).collect::<Vec<_>>(), ["same"]);
+        assert_eq!(
+            pairs
+                .iter()
+                .map(|p| p.left_name.as_str())
+                .collect::<Vec<_>>(),
+            ["same"]
+        );
     }
 
     #[test]
@@ -419,12 +547,24 @@ mod tests {
         let mut other = big.clone();
         let never = || false;
         let mut read = 0u64;
-        assert_eq!(same_reader(&mut &big[..], &mut &other[..], &mut |n| read += n, &never).unwrap(), Some(true));
+        assert_eq!(
+            same_reader(&mut &big[..], &mut &other[..], &mut |n| read += n, &never).unwrap(),
+            Some(true)
+        );
         assert_eq!(read, big.len() as u64);
         other[2_500_000] ^= 1;
-        assert_eq!(same_reader(&mut &big[..], &mut &other[..], &mut |_| {}, &never).unwrap(), Some(false));
-        assert_eq!(same_reader(&mut &big[..10], &mut &big[..11], &mut |_| {}, &never).unwrap(), Some(false));
-        assert_eq!(same_reader(&mut &big[..], &mut &big[..], &mut |_| {}, &|| true).unwrap(), None);
+        assert_eq!(
+            same_reader(&mut &big[..], &mut &other[..], &mut |_| {}, &never).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            same_reader(&mut &big[..10], &mut &big[..11], &mut |_| {}, &never).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            same_reader(&mut &big[..], &mut &big[..], &mut |_| {}, &|| true).unwrap(),
+            None
+        );
     }
 
     /// A reader that gives at most a few bytes at a time, as a network file can.
@@ -441,7 +581,10 @@ mod tests {
     #[test]
     fn short_reads_do_not_make_equal_files_differ() {
         let data: Vec<u8> = (0..100_000u32).map(|i| (i % 97) as u8).collect();
-        assert_eq!(same_reader(&mut Trickle(&data), &mut &data[..], &mut |_| {}, &|| false).unwrap(), Some(true));
+        assert_eq!(
+            same_reader(&mut Trickle(&data), &mut &data[..], &mut |_| {}, &|| false).unwrap(),
+            Some(true)
+        );
     }
 
     #[test]
@@ -453,10 +596,19 @@ mod tests {
         std::fs::write(&b, b"hello").unwrap();
         std::fs::write(&c, b"hellO").unwrap();
         let never = || false;
-        assert_eq!(same_content(&a, &b, &mut |_| {}, &never).unwrap(), Some(true));
-        assert_eq!(same_content(&a, &c, &mut |_| {}, &never).unwrap(), Some(false));
+        assert_eq!(
+            same_content(&a, &b, &mut |_| {}, &never).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            same_content(&a, &c, &mut |_| {}, &never).unwrap(),
+            Some(false)
+        );
         std::fs::write(&c, b"hello!").unwrap();
-        assert_eq!(same_content(&a, &c, &mut |_| {}, &never).unwrap(), Some(false));
+        assert_eq!(
+            same_content(&a, &c, &mut |_| {}, &never).unwrap(),
+            Some(false)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

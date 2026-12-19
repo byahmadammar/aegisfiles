@@ -12,7 +12,9 @@ pub mod read;
 /// program the entry is pasted into keeps the keyboard. Whether this is enough for a toolkit window is to be seen on a screen.
 pub fn make_no_activate(hwnd: isize) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE,
+    };
     unsafe {
         let h = HWND(hwnd as *mut _);
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
@@ -24,12 +26,20 @@ pub fn make_no_activate(hwnd: isize) {
 mod scans {
     /// The code of a source before its tests, comment lines removed.
     fn code_of(text: &str) -> String {
-        text.split("#[cfg(test)]").next().unwrap_or(text).lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+        text.split("#[cfg(test)]")
+            .next()
+            .unwrap_or(text)
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
     fn no_log_statement_names_clipboard_content() {
-        let banned = ["text", "kept", "Kept", "paths", "png", "dib", "content", "entry", "bytes", "units"];
+        let banned = [
+            "text", "kept", "Kept", "paths", "png", "dib", "content", "entry", "bytes", "units",
+        ];
         for (name, src) in [
             ("listener.rs", include_str!("listener.rs")),
             ("read.rs", include_str!("read.rs")),
@@ -44,12 +54,22 @@ mod scans {
                 let stmt = &tail[..end];
                 for b in banned {
                     // (format arguments only: the message text is plain words chosen here)
-                    let args = stmt.split_once('"').and_then(|(_, r)| r.rsplit_once('"')).map_or("", |(_, a)| a);
-                    assert!(!args.contains(b), "{name}: a log call formats `{b}`: {stmt}");
-                    let inline: Vec<&str> = stmt.match_indices('{').map(|(i, _)| &stmt[i..]).collect();
+                    let args = stmt
+                        .split_once('"')
+                        .and_then(|(_, r)| r.rsplit_once('"'))
+                        .map_or("", |(_, a)| a);
+                    assert!(
+                        !args.contains(b),
+                        "{name}: a log call formats `{b}`: {stmt}"
+                    );
+                    let inline: Vec<&str> =
+                        stmt.match_indices('{').map(|(i, _)| &stmt[i..]).collect();
                     for i in inline {
                         let name_end = i.find('}').unwrap_or(i.len());
-                        assert!(!i[..name_end].contains(b), "{name}: a log call formats `{b}`: {stmt}");
+                        assert!(
+                            !i[..name_end].contains(b),
+                            "{name}: a log call formats `{b}`: {stmt}"
+                        );
                     }
                 }
                 rest = &tail[end.min(tail.len())..];

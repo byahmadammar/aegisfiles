@@ -19,9 +19,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use parking_lot::Mutex;
 use rf_core::cliphist::{Kept, Limits, Store};
+use rf_win::cliphist::caret;
 use rf_win::cliphist::listener::{self, Listener};
 use rf_win::cliphist::paste::{self, PasteResult};
-use rf_win::cliphist::caret;
 use rf_win::dock::layout::Rect;
 use rf_win::winkey::ClipKey;
 
@@ -46,7 +46,11 @@ const NOTE_FOR: Duration = Duration::from_secs(3);
 
 /// The panel's height for this many entries.
 pub fn height_for(entries: usize) -> f32 {
-    let body = if entries == 0 { EMPTY_H } else { entries.min(MAX_ROWS) as f32 * ROW_H };
+    let body = if entries == 0 {
+        EMPTY_H
+    } else {
+        entries.min(MAX_ROWS) as f32 * ROW_H
+    };
     HEAD_H + body + 2.0 * PAD
 }
 
@@ -91,12 +95,19 @@ pub enum Preview {
 pub fn preview(kept: &Kept) -> Preview {
     match kept {
         Kept::Text(s) => {
-            let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+            let line = s
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
             let folded = line.split_whitespace().collect::<Vec<_>>().join(" ");
             Preview::Text(folded.chars().take(120).collect())
         }
         Kept::Files { paths, .. } if paths.len() == 1 => {
-            Preview::File(paths[0].file_name().map_or_else(|| paths[0].display().to_string(), |n| n.to_string_lossy().into_owned()))
+            Preview::File(paths[0].file_name().map_or_else(
+                || paths[0].display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            ))
         }
         Kept::Files { paths, .. } => Preview::Files(paths.len()),
         Kept::Image { png_or_dib, is_png } => Preview::Image(image_size(png_or_dib, *is_png)),
@@ -154,11 +165,16 @@ fn ids() -> Vec<u64> {
 /// row down) does not move the selection to another entry. An entry that is gone leaves the selection at its old place, held to the
 /// list. Pure.
 pub fn selected_index(ids: &[u64], selected_id: Option<u64>, fallback: usize) -> usize {
-    selected_id.and_then(|id| ids.iter().position(|&i| i == id)).unwrap_or(fallback).min(ids.len().saturating_sub(1))
+    selected_id
+        .and_then(|id| ids.iter().position(|&i| i == id))
+        .unwrap_or(fallback)
+        .min(ids.len().saturating_sub(1))
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,7 +207,8 @@ struct ClipWin {
 impl Global for ClipWin {}
 
 fn is_list_open(cx: &App) -> bool {
-    cx.try_global::<ClipWin>().is_some_and(|w| w.mode == Mode::List)
+    cx.try_global::<ClipWin>()
+        .is_some_and(|w| w.mode == Mode::List)
 }
 
 /// Starts or stops the listener to match the settings: it runs only while the panel can open (shell mode with the Windows key switch,
@@ -201,7 +218,13 @@ pub fn sync(cx: &mut App) {
     // (also only while the shell's keyboard layer runs: without it nothing opens the panel, and a history nobody can look at or
     // clear must not go on recording)
     let want = crate::shell::keylayer::takes_shell_chords(cx)
-        && cx.try_global::<Settings>().is_some_and(|s| s.shell_clip_panel && crate::shell::keylayer::combos_wanted(s.shell_win_key, crate::shell::live::current()));
+        && cx.try_global::<Settings>().is_some_and(|s| {
+            s.shell_clip_panel
+                && crate::shell::keylayer::combos_wanted(
+                    s.shell_win_key,
+                    crate::shell::live::current(),
+                )
+        });
     let running = LISTENER.lock().is_some();
     if want && !running {
         if STARTING.swap(true, Ordering::AcqRel) {
@@ -259,7 +282,10 @@ pub fn toggle(cx: &mut App) -> bool {
     let target = rf_win::window::foreground();
     cx.spawn(async move |cx| {
         // (UI Automation may take its budget: off the UI thread)
-        let anchor = cx.background_executor().spawn(async move { caret::find_anchor(target) }).await;
+        let anchor = cx
+            .background_executor()
+            .spawn(async move { caret::find_anchor(target) })
+            .await;
         cx.update(|cx| {
             show(target, anchor, cx);
             OPENING.store(false, std::sync::atomic::Ordering::Release);
@@ -271,18 +297,34 @@ pub fn toggle(cx: &mut App) -> bool {
 
 fn show(target: isize, anchor: caret::Anchor, cx: &mut App) {
     let len = history().lock().len();
-    let (scale, work) = caret::monitor_at(anchor.rect.0, anchor.rect.3).unwrap_or((1.0, (0, 0, 1920, 1080)));
-    let (w, h) = ((WIDTH * scale).round() as i32, (height_for(len) * scale).round() as i32);
+    let (scale, work) =
+        caret::monitor_at(anchor.rect.0, anchor.rect.3).unwrap_or((1.0, (0, 0, 1920, 1080)));
+    let (w, h) = (
+        (WIDTH * scale).round() as i32,
+        (height_for(len) * scale).round() as i32,
+    );
     let (x, y) = caret::place(&anchor, (w, h), work);
     let rect = Rect::from_xywh(x, y, w, h);
-    let Some((handle, hwnd)) = ensure_window(rect, scale, cx) else { return };
+    let Some((handle, hwnd)) = ensure_window(rect, scale, cx) else {
+        return;
+    };
     if !rf_win::dock::panel::show_at(hwnd, rect) {
         log::warn!("clipboard history: the panel could not be shown");
         return;
     }
     // (never `bring_to_front`: the program the entry goes into keeps the keyboard)
     let seen = CHANGES.load(std::sync::atomic::Ordering::Relaxed);
-    cx.set_global(ClipWin { handle, hwnd, mode: Mode::List, target, rect, selected: 0, selected_id: ids().first().copied(), seen, note: None });
+    cx.set_global(ClipWin {
+        handle,
+        hwnd,
+        mode: Mode::List,
+        target,
+        rect,
+        selected: 0,
+        selected_id: ids().first().copied(),
+        seen,
+        note: None,
+    });
     let _ = handle.update(cx, |v, window, cx| v.on_shown(window, cx));
     crate::shell::keylayer::set_clip_open(cx, true);
 }
@@ -291,8 +333,18 @@ fn ensure_window(near: Rect, scale: f32, cx: &mut App) -> Option<(WindowHandle<C
     if let Some(w) = cx.try_global::<ClipWin>() {
         return Some((w.handle, w.hwnd));
     }
-    let handle = crate::dock::popup_win::open_hidden((WIDTH, height_for(0)), None, near, scale, |cx| close(cx), |window, cx| ClipPanel::new(window, cx), cx)?;
-    let hwnd = handle.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).ok()?;
+    let handle = crate::dock::popup_win::open_hidden(
+        (WIDTH, height_for(0)),
+        None,
+        near,
+        scale,
+        |cx| close(cx),
+        |window, cx| ClipPanel::new(window, cx),
+        cx,
+    )?;
+    let hwnd = handle
+        .update(cx, |_, window, _| crate::look::window::hwnd_of(window))
+        .ok()?;
     if hwnd == 0 {
         return None;
     }
@@ -303,7 +355,9 @@ fn ensure_window(near: Rect, scale: f32, cx: &mut App) -> Option<(WindowHandle<C
 /// Puts the panel away and gives the keys back. Safe at any time.
 pub fn close(cx: &mut App) {
     crate::shell::keylayer::set_clip_open(cx, false);
-    let Some(w) = cx.try_global::<ClipWin>() else { return };
+    let Some(w) = cx.try_global::<ClipWin>() else {
+        return;
+    };
     if w.mode == Mode::Closed {
         return;
     }
@@ -340,7 +394,11 @@ pub fn key(k: ClipKey, cx: &mut App) {
                 return;
             }
             let w = cx.global::<ClipWin>();
-            let to = move_selection(selected_index(&ids, w.selected_id, w.selected), ids.len(), k);
+            let to = move_selection(
+                selected_index(&ids, w.selected_id, w.selected),
+                ids.len(),
+                k,
+            );
             cx.update_global::<ClipWin, _>(|w, _| {
                 w.selected = to;
                 w.selected_id = ids.get(to).copied();
@@ -394,7 +452,9 @@ fn clear_all(cx: &mut App) {
 
 /// The list changed length: the panel is as high as its rows.
 fn resize(cx: &mut App) {
-    let Some(w) = cx.try_global::<ClipWin>() else { return };
+    let Some(w) = cx.try_global::<ClipWin>() else {
+        return;
+    };
     if w.mode != Mode::List {
         return;
     }
@@ -410,13 +470,20 @@ fn resize(cx: &mut App) {
 
 /// Pastes this entry: the panel goes away, then the entry is written and Ctrl+V sent on a background thread.
 fn choose(id: u64, cx: &mut App) {
-    let Some(entry) = history().lock().get(id).cloned() else { return };
+    let Some(entry) = history().lock().get(id).cloned() else {
+        return;
+    };
     let target = cx.global::<ClipWin>().target;
     close(cx);
-    let Some(listener) = LISTENER.lock().clone() else { return };
+    let Some(listener) = LISTENER.lock().clone() else {
+        return;
+    };
     let kept = entry.kept;
     cx.spawn(async move |cx| {
-        let result = cx.background_executor().spawn(async move { paste::paste(&kept, target, &listener) }).await;
+        let result = cx
+            .background_executor()
+            .spawn(async move { paste::paste(&kept, target, &listener) })
+            .await;
         cx.update(|cx| {
             if result != PasteResult::Sent {
                 log::info!("clipboard history: the paste was not sent ({result:?})");
@@ -431,14 +498,21 @@ fn choose(id: u64, cx: &mut App) {
 
 /// The one line that says the entry is on the clipboard and has to be pasted by hand. It stands where the list stood.
 fn show_note(note: &'static str, cx: &mut App) {
-    let Some(w) = cx.try_global::<ClipWin>() else { return };
+    let Some(w) = cx.try_global::<ClipWin>() else {
+        return;
+    };
     // (the list was opened again while the paste waited: it is not ours to replace, and its keys would be taken with nothing to answer them)
     if w.mode == Mode::List {
         return;
     }
     let (handle, hwnd, old) = (w.handle, w.hwnd, w.rect);
     let scale = (old.width() as f32 / WIDTH).max(0.5);
-    let rect = Rect::from_xywh(old.left, old.top, old.width(), ((NOTE_H + 2.0 * PAD) * scale).round() as i32);
+    let rect = Rect::from_xywh(
+        old.left,
+        old.top,
+        old.width(),
+        ((NOTE_H + 2.0 * PAD) * scale).round() as i32,
+    );
     if !rf_win::dock::panel::show_at(hwnd, rect) {
         return;
     }
@@ -453,7 +527,10 @@ fn show_note(note: &'static str, cx: &mut App) {
         cx.background_executor().timer(NOTE_FOR).await;
         cx.update(|cx| {
             // (a newer note, or an opened list, is not ours to close)
-            if cx.try_global::<ClipWin>().is_some_and(|w| w.mode == Mode::Note && w.note.is_some_and(|(_, t)| t == at)) {
+            if cx
+                .try_global::<ClipWin>()
+                .is_some_and(|w| w.mode == Mode::Note && w.note.is_some_and(|(_, t)| t == at))
+            {
                 close(cx);
             }
         });
@@ -472,19 +549,31 @@ pub struct ClipPanel {
 
 impl ClipPanel {
     fn new(window: &mut Window, _cx: &mut Context<Self>) -> Self {
-        ClipPanel { hwnd: crate::look::window::hwnd_of(window), popup: None, _glass: None, _guard: None }
+        ClipPanel {
+            hwnd: crate::look::window::hwnd_of(window),
+            popup: None,
+            _glass: None,
+            _guard: None,
+        }
     }
 
     fn on_shown(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.popup.is_none() {
-            self.popup = Some(PopupGlass::start_dock_panel(self.hwnd, crate::settings::effective_dark()));
-            self._glass = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
+            self.popup = Some(PopupGlass::start_dock_panel(
+                self.hwnd,
+                crate::settings::effective_dark(),
+            ));
+            self._glass = Some(glass_watch::watch(cx, |this: &mut Self| {
+                this.popup.as_mut()
+            }));
         }
         // The panel goes away when another window takes the foreground, or a click lands outside it: the program in front keeps the
         // keyboard all along, so these are the only two things that tell us the user has moved on.
         self._guard = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(50)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
                 if this.update(cx, |_, cx| guard_tick(cx)).is_err() {
                     break;
                 }
@@ -502,7 +591,9 @@ impl ClipPanel {
 }
 
 fn guard_tick(cx: &mut Context<ClipPanel>) {
-    let Some(w) = cx.try_global::<ClipWin>() else { return };
+    let Some(w) = cx.try_global::<ClipWin>() else {
+        return;
+    };
     if w.mode != Mode::List {
         return;
     }
@@ -520,7 +611,9 @@ fn guard_tick(cx: &mut Context<ClipPanel>) {
     }
     let front = rf_win::window::foreground();
     let outside = rf_win::dock::panel::any_button_down()
-        && rf_win::dock::panel::cursor().is_some_and(|(x, y)| x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom);
+        && rf_win::dock::panel::cursor().is_some_and(|(x, y)| {
+            x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom
+        });
     if (front != target && front != hwnd) || outside {
         cx.defer(close);
     }
@@ -528,20 +621,41 @@ fn guard_tick(cx: &mut Context<ClipPanel>) {
 
 impl Render for ClipPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(win) = cx.try_global::<ClipWin>() else { return div().size_full().into_any_element() };
+        let Some(win) = cx.try_global::<ClipWin>() else {
+            return div().size_full().into_any_element();
+        };
         if win.mode == Mode::Closed {
             return div().size_full().into_any_element();
         }
         let dark = crate::settings::effective_dark();
-        let pal = Palette { mix: if dark { 0.0 } else { 1.0 } };
-        let fill = glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
+        let pal = Palette {
+            mix: if dark { 0.0 } else { 1.0 },
+        };
+        let fill =
+            glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
         let (text, secondary) = (pal.text().hsla(), pal.text_secondary().hsla());
-        let (hover, pressed, field) = (pal.hover_fill().hsla(), pal.press_plate().hsla(), pal.field_fill().hsla());
+        let (hover, pressed, field) = (
+            pal.hover_fill().hsla(),
+            pal.press_plate().hsla(),
+            pal.field_fill().hsla(),
+        );
         let mut body = v_flex().size_full().p(px(PAD));
 
         if let Some((note, _)) = win.note.filter(|_| win.mode == Mode::Note) {
-            let line = if note == "elevated" { t!("Kopyalandı. Bu pencere yönetici olarak çalışıyor, Ctrl+V'ye kendiniz basın.") } else { t!("Kopyalandı. Yapıştırmak için Ctrl+V'ye basın.") };
-            body = body.child(div().h(px(NOTE_H)).px(px(8.)).flex().items_center().text_color(text).child(line));
+            let line = if note == "elevated" {
+                t!("Kopyalandı. Bu pencere yönetici olarak çalışıyor, Ctrl+V'ye kendiniz basın.")
+            } else {
+                t!("Kopyalandı. Yapıştırmak için Ctrl+V'ye basın.")
+            };
+            body = body.child(
+                div()
+                    .h(px(NOTE_H))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .text_color(text)
+                    .child(line),
+            );
         } else {
             // (what the rows need and no more, taken under the lock: not the entries' data, which may be megabytes and would be
             // copied on every frame)
@@ -550,7 +664,16 @@ impl Render for ClipPanel {
                 let order: Vec<u64> = h.entries().map(|e| e.id).collect();
                 let selected = selected_index(&order, win.selected_id, win.selected);
                 let (start, end) = visible_rows(selected, order.len());
-                (order.len(), selected, h.entries().enumerate().skip(start).take(end - start).map(|(i, e)| (i, e.id, e.pinned, preview(&e.kept))).collect())
+                (
+                    order.len(),
+                    selected,
+                    h.entries()
+                        .enumerate()
+                        .skip(start)
+                        .take(end - start)
+                        .map(|(i, e)| (i, e.id, e.pinned, preview(&e.kept)))
+                        .collect(),
+                )
             };
             let clear = div()
                 .id("clip-clear")
@@ -575,18 +698,45 @@ impl Render for ClipPanel {
                     .when(len > 0, |d| d.child(clear)),
             );
             if len == 0 {
-                body = body.child(div().h(px(EMPTY_H)).flex().items_center().justify_center().text_color(secondary).child(t!("Henüz kopyalanan bir şey yok")));
+                body = body.child(
+                    div()
+                        .h(px(EMPTY_H))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(secondary)
+                        .child(t!("Henüz kopyalanan bir şey yok")),
+                );
             }
             for (i, id, pinned, shown) in rows {
                 let (icon, label) = match shown {
                     Preview::Text(s) => (L::FileText, s),
                     Preview::File(n) => (L::File, n),
                     Preview::Files(n) => (L::Files, t!("{n} dosya").replace("{n}", &n.to_string())),
-                    Preview::Image(Some((w, h))) => (L::Image, t!("Resim {w} x {h}").replace("{w}", &w.to_string()).replace("{h}", &h.to_string())),
-                    Preview::Image(None) => (L::Image, t!("Resim {w} x {h}").replace("{w}", "?").replace("{h}", "?")),
+                    Preview::Image(Some((w, h))) => (
+                        L::Image,
+                        t!("Resim {w} x {h}")
+                            .replace("{w}", &w.to_string())
+                            .replace("{h}", &h.to_string()),
+                    ),
+                    Preview::Image(None) => (
+                        L::Image,
+                        t!("Resim {w} x {h}")
+                            .replace("{w}", "?")
+                            .replace("{h}", "?"),
+                    ),
                 };
                 let small = |id: &'static str, icon: L| {
-                    div().id((id, i)).size(px(26.)).flex().items_center().justify_center().rounded(px(6.)).cursor_pointer().hover(move |s| s.bg(pressed)).child(Icon::new(icon).size(px(14.)).text_color(secondary))
+                    div()
+                        .id((id, i))
+                        .size(px(26.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pressed))
+                        .child(Icon::new(icon).size(px(14.)).text_color(secondary))
                 };
                 body = body.child(
                     h_flex()
@@ -599,28 +749,51 @@ impl Render for ClipPanel {
                         .cursor_pointer()
                         .when(i == selected, |d| d.bg(hover))
                         .hover(move |s| s.bg(hover))
-                        .child(Icon::new(icon).size(px(16.)).flex_shrink_0().text_color(text))
+                        .child(
+                            Icon::new(icon)
+                                .size(px(16.))
+                                .flex_shrink_0()
+                                .text_color(text),
+                        )
                         .child(div().flex_1().min_w_0().truncate().child(label))
-                        .child(small("clip-pin", if pinned { L::PinOff } else { L::Pin }).on_click(cx.listener(move |_, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.defer(move |cx| toggle_pin(id, cx));
-                        })))
-                        .child(small("clip-del", L::X).on_click(cx.listener(move |_, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.defer(move |cx| delete(id, cx));
-                        })))
-                        .on_click(cx.listener(move |_, _, _, cx| cx.defer(move |cx| choose(id, cx)))),
+                        .child(
+                            small("clip-pin", if pinned { L::PinOff } else { L::Pin }).on_click(
+                                cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.defer(move |cx| toggle_pin(id, cx));
+                                }),
+                            ),
+                        )
+                        .child(
+                            small("clip-del", L::X).on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.defer(move |cx| delete(id, cx));
+                            })),
+                        )
+                        .on_click(
+                            cx.listener(move |_, _, _, cx| cx.defer(move |cx| choose(id, cx))),
+                        ),
                 );
             }
         }
-        div().id("clip-panel").size_full().bg(fill).text_color(text).text_size(px(13.)).child(body).into_any_element()
+        div()
+            .id("clip-panel")
+            .size_full()
+            .bg(fill)
+            .text_color(text)
+            .text_size(px(13.))
+            .child(body)
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     // (explicit names: `super::*` would bring the toolkit's own `test` attribute along and shadow the standard one)
-    use super::{ClipKey, Kept, MAX_ROWS, Preview, height_for, image_size, move_selection, note_for, preview, selected_index, visible_rows};
+    use super::{
+        ClipKey, Kept, MAX_ROWS, Preview, height_for, image_size, move_selection, note_for,
+        preview, selected_index, visible_rows,
+    };
     use rf_win::cliphist::paste::PasteResult;
     use std::path::PathBuf;
 
@@ -638,9 +811,16 @@ mod tests {
 
     #[test]
     fn the_panel_is_as_high_as_its_rows_up_to_a_page() {
-        assert!(height_for(0) >= height_for(1), "the empty line is at least a row high");
+        assert!(
+            height_for(0) >= height_for(1),
+            "the empty line is at least a row high"
+        );
         assert!(height_for(1) < height_for(MAX_ROWS));
-        assert_eq!(height_for(MAX_ROWS), height_for(50), "more rows scroll instead of growing");
+        assert_eq!(
+            height_for(MAX_ROWS),
+            height_for(50),
+            "more rows scroll instead of growing"
+        );
     }
 
     #[test]
@@ -653,7 +833,11 @@ mod tests {
         assert_eq!(move_selection(3, 30, ClipKey::PageDown), 3 + MAX_ROWS);
         assert_eq!(move_selection(28, 30, ClipKey::PageDown), 29);
         assert_eq!(move_selection(3, 30, ClipKey::PageUp), 0);
-        assert_eq!(move_selection(0, 0, ClipKey::Down), 0, "an empty list has nothing to select");
+        assert_eq!(
+            move_selection(0, 0, ClipKey::Down),
+            0,
+            "an empty list has nothing to select"
+        );
     }
 
     #[test]
@@ -671,22 +855,33 @@ mod tests {
 
     #[test]
     fn a_text_row_is_its_first_line_folded_and_cut() {
-        assert_eq!(preview(&Kept::Text("\n  hello   big\tworld \nsecond".into())), Preview::Text("hello big world".into()));
+        assert_eq!(
+            preview(&Kept::Text("\n  hello   big\tworld \nsecond".into())),
+            Preview::Text("hello big world".into())
+        );
         let long = "x".repeat(500);
         assert_eq!(preview(&Kept::Text(long)), Preview::Text("x".repeat(120)));
     }
 
     #[test]
     fn a_file_row_is_the_name_or_the_count() {
-        let one = Kept::Files { paths: vec![PathBuf::from(r"C:\a\report.pdf")], move_: false };
+        let one = Kept::Files {
+            paths: vec![PathBuf::from(r"C:\a\report.pdf")],
+            move_: false,
+        };
         assert_eq!(preview(&one), Preview::File("report.pdf".into()));
-        let many = Kept::Files { paths: vec![PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("c")], move_: true };
+        let many = Kept::Files {
+            paths: vec![PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("c")],
+            move_: true,
+        };
         assert_eq!(preview(&many), Preview::Files(3));
     }
 
     #[test]
     fn a_picture_row_reads_its_size_from_the_head_of_the_bytes() {
-        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
         png.extend_from_slice(&640u32.to_be_bytes());
         png.extend_from_slice(&480u32.to_be_bytes());
         assert_eq!(image_size(&png, true), Some((640, 480)));
@@ -695,8 +890,18 @@ mod tests {
         dib[0] = 40;
         dib[4..8].copy_from_slice(&320i32.to_le_bytes());
         dib[8..12].copy_from_slice(&(-200i32).to_le_bytes());
-        assert_eq!(image_size(&dib, false), Some((320, 200)), "a top-down bitmap has a negative height");
-        assert_eq!(preview(&Kept::Image { png_or_dib: png, is_png: true }), Preview::Image(Some((640, 480))));
+        assert_eq!(
+            image_size(&dib, false),
+            Some((320, 200)),
+            "a top-down bitmap has a negative height"
+        );
+        assert_eq!(
+            preview(&Kept::Image {
+                png_or_dib: png,
+                is_png: true
+            }),
+            Preview::Image(Some((640, 480)))
+        );
     }
 
     #[test]

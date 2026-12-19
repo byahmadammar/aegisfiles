@@ -29,7 +29,9 @@ pub fn decode(bytes: &[u8]) -> Approval {
         return Approval::Unknown;
     }
     let first = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let ft = u64::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let ft = u64::from_le_bytes([
+        bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+    ]);
     let ft = (ft != 0).then_some(ft);
     match first {
         2 | 6 => Approval::Enabled { changed: ft },
@@ -56,8 +58,16 @@ mod tests {
 
     #[test]
     fn what_is_written_reads_back_as_asked() {
-        assert_eq!(decode(&encode(true, 123)), Approval::Enabled { changed: None });
-        assert_eq!(decode(&encode(false, 0x01dc_b048_e34a_99c1)), Approval::Disabled { since: Some(0x01dc_b048_e34a_99c1) });
+        assert_eq!(
+            decode(&encode(true, 123)),
+            Approval::Enabled { changed: None }
+        );
+        assert_eq!(
+            decode(&encode(false, 0x01dc_b048_e34a_99c1)),
+            Approval::Disabled {
+                since: Some(0x01dc_b048_e34a_99c1)
+            }
+        );
         assert_eq!(&encode(true, 5)[..4], &[2, 0, 0, 0]);
     }
 
@@ -72,12 +82,36 @@ mod tests {
         assert_eq!(decode(&value(2, 0)), Approval::Enabled { changed: None });
         assert_eq!(decode(&value(6, 0)), Approval::Enabled { changed: None });
         // an enabled value that carries the time it was switched back on (seen on a real machine)
-        assert_eq!(decode(&value(2, 0x01dd_2918_20f7_f7f1)), Approval::Enabled { changed: Some(0x01dd_2918_20f7_f7f1) });
-        assert_eq!(decode(&value(3, 0x01dc_b048_e34a_99c1)), Approval::Disabled { since: Some(0x01dc_b048_e34a_99c1) });
+        assert_eq!(
+            decode(&value(2, 0x01dd_2918_20f7_f7f1)),
+            Approval::Enabled {
+                changed: Some(0x01dd_2918_20f7_f7f1)
+            }
+        );
+        assert_eq!(
+            decode(&value(3, 0x01dc_b048_e34a_99c1)),
+            Approval::Disabled {
+                since: Some(0x01dc_b048_e34a_99c1)
+            }
+        );
         assert_eq!(decode(&value(3, 0)), Approval::Disabled { since: None });
         // issue 3775, a reporter's PC: 01 and 07 with a time, both shown as off in Settings > Apps > Startup
-        assert_eq!(decode(&[0x01, 0, 0, 0, 0xFA, 0xBD, 0xDE, 0x75, 0x26, 0x43, 0xDD, 0x01]), Approval::Disabled { since: Some(0x01dd_4326_75de_bdfa) });
-        assert_eq!(decode(&[0x07, 0, 0, 0, 0xC5, 0x0D, 0xD7, 0xDF, 0x96, 0x39, 0xDD, 0x01]), Approval::Disabled { since: Some(0x01dd_3996_dfd7_0dc5) });
+        assert_eq!(
+            decode(&[
+                0x01, 0, 0, 0, 0xFA, 0xBD, 0xDE, 0x75, 0x26, 0x43, 0xDD, 0x01
+            ]),
+            Approval::Disabled {
+                since: Some(0x01dd_4326_75de_bdfa)
+            }
+        );
+        assert_eq!(
+            decode(&[
+                0x07, 0, 0, 0, 0xC5, 0x0D, 0xD7, 0xDF, 0x96, 0x39, 0xDD, 0x01
+            ]),
+            Approval::Disabled {
+                since: Some(0x01dd_3996_dfd7_0dc5)
+            }
+        );
         // values nobody has seen stay unknown
         assert_eq!(decode(&value(5, 0)), Approval::Unknown);
         assert_eq!(decode(&value(0, 0)), Approval::Unknown);
@@ -86,18 +120,33 @@ mod tests {
     #[test]
     fn the_bytes_of_a_real_value_decode_as_stored() {
         // 03 00 00 00 + FILETIME, bytes as the registry shows them
-        let raw = [0x03, 0, 0, 0, 0xc1, 0x99, 0x4a, 0xda, 0x48, 0xb0, 0xdc, 0x01];
-        assert_eq!(decode(&raw), Approval::Disabled { since: Some(0x01dc_b048_da4a_99c1) });
+        let raw = [
+            0x03, 0, 0, 0, 0xc1, 0x99, 0x4a, 0xda, 0x48, 0xb0, 0xdc, 0x01,
+        ];
+        assert_eq!(
+            decode(&raw),
+            Approval::Disabled {
+                since: Some(0x01dc_b048_da4a_99c1)
+            }
+        );
     }
 
     #[test]
     fn unknown_layouts_are_unknown_and_never_guessed() {
         for first in [0u32, 4, 5, 8, 0x0100_0003, u32::MAX] {
-            assert_eq!(decode(&value(first, 0)), Approval::Unknown, "first dword {first}");
+            assert_eq!(
+                decode(&value(first, 0)),
+                Approval::Unknown,
+                "first dword {first}"
+            );
         }
         assert_eq!(decode(&[]), Approval::Unknown);
         assert_eq!(decode(&[3]), Approval::Unknown);
-        assert_eq!(decode(&[3, 0, 0, 0]), Approval::Unknown, "only the DWORD: not a layout we know");
+        assert_eq!(
+            decode(&[3, 0, 0, 0]),
+            Approval::Unknown,
+            "only the DWORD: not a layout we know"
+        );
         let mut longer = value(3, 1);
         longer.push(0);
         assert_eq!(decode(&longer), Approval::Unknown);

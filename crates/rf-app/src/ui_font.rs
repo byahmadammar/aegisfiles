@@ -31,7 +31,10 @@ pub fn register(cx: &App) {
     if REGISTERED.swap(true, Ordering::Relaxed) {
         return;
     }
-    let fonts = FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect();
+    let fonts = FONTS
+        .iter()
+        .map(|f| std::borrow::Cow::Borrowed(*f))
+        .collect();
     if let Err(e) = cx.text_system().add_fonts(fonts) {
         log::warn!("could not load the built-in font Inal Sans: {e:#}");
         REGISTERED.store(false, Ordering::Relaxed);

@@ -125,16 +125,25 @@ pub fn search(
     cancelled: &dyn Fn() -> bool,
     on_batch: &mut dyn FnMut(Vec<SearchHit>),
 ) -> anyhow::Result<SearchStats> {
-    anyhow::ensure!(q.root.is_dir(), crate::tr::tr("Klasör bulunamadı: {path}").replace("{path}", &q.root.display().to_string()));
+    anyhow::ensure!(
+        q.root.is_dir(),
+        crate::tr::tr("Klasör bulunamadı: {path}").replace("{path}", &q.root.display().to_string())
+    );
     let matcher = Matcher::new(&q.pattern);
     let max = q.max_results;
     let stop = AtomicBool::new(false);
     let reserved = AtomicUsize::new(0);
-    let (dirs, entries, skipped) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let (dirs, entries, skipped) = (
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    );
     let (tx, rx) = channel::<Vec<SearchHit>>();
 
     // as many threads as the Windows walk takes
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 8);
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(4, 8);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|i| format!("rf-search-{i}"))
@@ -216,16 +225,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("a/b/c")).unwrap();
         std::fs::create_dir_all(root.join("d")).unwrap();
-        for f in ["Report.TXT", "a/report2.txt", "a/b/c/deep_report.md", "a/b/notes.txt", "d/İstanbul.txt", "d/other.bin"] {
+        for f in [
+            "Report.TXT",
+            "a/report2.txt",
+            "a/b/c/deep_report.md",
+            "a/b/notes.txt",
+            "d/İstanbul.txt",
+            "d/other.bin",
+        ] {
             std::fs::write(root.join(f), b"x").unwrap();
         }
         root
     }
 
     fn run(root: &Path, pat: &str, max: usize, hidden: bool) -> (Vec<String>, SearchStats) {
-        let q = SearchQuery { root: root.to_path_buf(), pattern: pat.into(), include_hidden: hidden, max_results: max };
+        let q = SearchQuery {
+            root: root.to_path_buf(),
+            pattern: pat.into(),
+            include_hidden: hidden,
+            max_results: max,
+        };
         let mut names = Vec::new();
-        let st = search(&q, &|| false, &mut |b| names.extend(b.into_iter().map(|h| h.entry.name.to_string()))).unwrap();
+        let st = search(&q, &|| false, &mut |b| {
+            names.extend(b.into_iter().map(|h| h.entry.name.to_string()))
+        })
+        .unwrap();
         names.sort();
         (names, st)
     }
@@ -243,7 +267,10 @@ mod tests {
     #[test]
     fn wildcards_and_turkish_letters() {
         let root = tree("glob");
-        assert_eq!(run(&root, "*.txt", 100, false).0, vec!["Report.TXT", "notes.txt", "report2.txt", "İstanbul.txt"]);
+        assert_eq!(
+            run(&root, "*.txt", 100, false).0,
+            vec!["Report.TXT", "notes.txt", "report2.txt", "İstanbul.txt"]
+        );
         assert_eq!(run(&root, "report?.txt", 100, false).0, vec!["report2.txt"]);
         assert_eq!(run(&root, "*", 100, false).0.len(), 6 + 4); // files + dirs a, b, c, d
         assert_eq!(run(&root, "istanbul", 100, false).0, vec!["İstanbul.txt"]);
@@ -259,9 +286,22 @@ mod tests {
         // a link back to the root: followed, it would be walked again and again
         std::os::unix::fs::symlink(&root, root.join("a/loop_report")).unwrap();
         let (n, _) = run(&root, "report", 100, false);
-        assert_eq!(n, vec!["Report.TXT", "deep_report.md", "loop_report", "report2.txt"]);
+        assert_eq!(
+            n,
+            vec!["Report.TXT", "deep_report.md", "loop_report", "report2.txt"]
+        );
         let (n, _) = run(&root, "report", 100, true);
-        assert_eq!(n, vec![".report_dot", "Report.TXT", "deep_report.md", "loop_report", "report2.txt", "report_cached.txt"]);
+        assert_eq!(
+            n,
+            vec![
+                ".report_dot",
+                "Report.TXT",
+                "deep_report.md",
+                "loop_report",
+                "report2.txt",
+                "report_cached.txt"
+            ]
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -271,7 +311,12 @@ mod tests {
         let (n, st) = run(&root, "*.txt", 2, false);
         assert_eq!(n.len(), 2);
         assert!(st.truncated);
-        let q = SearchQuery { root: root.clone(), pattern: "*".into(), include_hidden: false, max_results: 100 };
+        let q = SearchQuery {
+            root: root.clone(),
+            pattern: "*".into(),
+            include_hidden: false,
+            max_results: 100,
+        };
         let mut got = 0;
         let st = search(&q, &|| true, &mut |b| got += b.len()).unwrap();
         assert!(st.cancelled);
@@ -286,7 +331,12 @@ mod tests {
         for i in 0..450 {
             std::fs::write(root.join(format!("f{i}.dat")), b"").unwrap();
         }
-        let q = SearchQuery { root: root.clone(), pattern: ".dat".into(), include_hidden: false, max_results: 10_000 };
+        let q = SearchQuery {
+            root: root.clone(),
+            pattern: ".dat".into(),
+            include_hidden: false,
+            max_results: 10_000,
+        };
         let mut sizes = Vec::new();
         search(&q, &|| false, &mut |b| sizes.push(b.len())).unwrap();
         assert_eq!(sizes.iter().sum::<usize>(), 450);
@@ -296,7 +346,12 @@ mod tests {
 
     #[test]
     fn a_missing_folder_is_an_error() {
-        let q = SearchQuery { root: "/no/such/folder/here".into(), pattern: "x".into(), include_hidden: false, max_results: 10 };
+        let q = SearchQuery {
+            root: "/no/such/folder/here".into(),
+            pattern: "x".into(),
+            include_hidden: false,
+            max_results: 10,
+        };
         assert!(search(&q, &|| false, &mut |_| {}).is_err());
     }
 }

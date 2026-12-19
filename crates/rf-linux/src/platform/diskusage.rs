@@ -142,7 +142,14 @@ impl Build<'_> {
             self.skipped.fetch_add(1, Ordering::Relaxed);
             return Vec::new();
         };
-        let (mut names, mut lens, mut sizes, mut allocs, mut flags, mut subs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut names, mut lens, mut sizes, mut allocs, mut flags, mut subs) = (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
         let mut bytes = 0u64;
         for entry in read.flatten() {
             // (an entry deleted since the listing has no metadata: it is simply not there)
@@ -158,7 +165,11 @@ impl Build<'_> {
             }
             let name = entry.file_name();
             let name = &name.as_bytes()[..name.len().min(u16::MAX as usize)];
-            let (size, alloc) = if is_dir { (0, 0) } else { (md.len(), md.blocks().saturating_mul(512)) };
+            let (size, alloc) = if is_dir {
+                (0, 0)
+            } else {
+                (md.len(), md.blocks().saturating_mul(512))
+            };
             if is_dir {
                 subs.push((flags.len() as u32, entry.path()));
             }
@@ -172,10 +183,20 @@ impl Build<'_> {
         if lens.is_empty() {
             return Vec::new();
         }
-        self.progress.entries.fetch_add(lens.len() as u64, Ordering::Relaxed);
+        self.progress
+            .entries
+            .fetch_add(lens.len() as u64, Ordering::Relaxed);
         self.progress.bytes.fetch_add(bytes, Ordering::Relaxed);
         let base = self.next.fetch_add(lens.len() as u32, Ordering::Relaxed);
-        self.chunks.lock().push(Chunk { base, parent: id, names, lens, sizes, allocs, flags });
+        self.chunks.lock().push(Chunk {
+            base,
+            parent: id,
+            names,
+            lens,
+            sizes,
+            allocs,
+            flags,
+        });
         subs.into_iter().map(|(k, path)| (path, base + k)).collect()
     }
 }
@@ -187,7 +208,10 @@ impl DiskTree {
         let b = Build {
             // (the root itself may be a link to a folder: the walk starts where it leads)
             dev: std::fs::metadata(root).map_or(0, |m| m.dev()),
-            queue: Mutex::new(Queue { todo: vec![(root.to_path_buf(), 0)], busy: 0 }),
+            queue: Mutex::new(Queue {
+                todo: vec![(root.to_path_buf(), 0)],
+                busy: 0,
+            }),
             wake: Condvar::new(),
             next: AtomicU32::new(1),
             chunks: Mutex::new(Vec::new()),
@@ -195,22 +219,41 @@ impl DiskTree {
             progress,
             skipped: AtomicU32::new(0),
         };
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 8);
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(4, 8);
         std::thread::scope(|s| {
             for i in 0..threads {
                 let b = &b;
-                let _ = std::thread::Builder::new().name(format!("rf-diskusage-{i}")).spawn_scoped(s, move || b.worker());
+                let _ = std::thread::Builder::new()
+                    .name(format!("rf-diskusage-{i}"))
+                    .spawn_scoped(s, move || b.worker());
             }
         });
         let total = b.next.load(Ordering::Relaxed) as usize;
-        DiskTree::assemble(root, total, b.chunks.into_inner(), b.skipped.load(Ordering::Relaxed), cancel.load(Ordering::Relaxed))
+        DiskTree::assemble(
+            root,
+            total,
+            b.chunks.into_inner(),
+            b.skipped.load(Ordering::Relaxed),
+            cancel.load(Ordering::Relaxed),
+        )
     }
 
     /// Lays the listed directories out as the arrays. `total` is the number of ids reserved, the
     /// root's included.
-    fn assemble(root: &Path, total: usize, mut chunks: Vec<Chunk>, skipped: u32, cancelled: bool) -> DiskTree {
+    fn assemble(
+        root: &Path,
+        total: usize,
+        mut chunks: Vec<Chunk>,
+        skipped: u32,
+        cancelled: bool,
+    ) -> DiskTree {
         chunks.sort_unstable_by_key(|c| c.base);
-        let dirs = 1 + chunks.iter().map(|c| c.flags.iter().filter(|&&f| f & DIR != 0).count()).sum::<usize>();
+        let dirs = 1 + chunks
+            .iter()
+            .map(|c| c.flags.iter().filter(|&&f| f & DIR != 0).count())
+            .sum::<usize>();
         let mut t = DiskTree {
             root: root.to_path_buf(),
             parent: vec![NONE; total],
@@ -300,11 +343,16 @@ impl DiskTree {
     /// Bytes held (arrays and names).
     pub fn memory(&self) -> usize {
         let n = self.parent.capacity();
-        n * (4 + 4 + 2 + 8 + 8 + 4 + 1) + self.dir_files.capacity() * (4 + 4 + 4) + self.names.capacity()
+        n * (4 + 4 + 2 + 8 + 8 + 4 + 1)
+            + self.dir_files.capacity() * (4 + 4 + 4)
+            + self.names.capacity()
     }
 
     fn raw_name(&self, i: u32) -> &[u8] {
-        let (o, l) = (self.name_off[i as usize] as usize, self.name_len[i as usize] as usize);
+        let (o, l) = (
+            self.name_off[i as usize] as usize,
+            self.name_len[i as usize] as usize,
+        );
         &self.names[o..o + l]
     }
 
@@ -383,7 +431,11 @@ impl DiskTree {
     /// of a big folder).
     pub fn sorted_children(&self, i: u32, m: Metric) -> Vec<u32> {
         let mut v: Vec<u32> = self.children(i).collect();
-        v.sort_unstable_by(|&a, &b| self.weight(b, m).cmp(&self.weight(a, m)).then_with(|| self.raw_name(a).cmp(self.raw_name(b))));
+        v.sort_unstable_by(|&a, &b| {
+            self.weight(b, m)
+                .cmp(&self.weight(a, m))
+                .then_with(|| self.raw_name(a).cmp(self.raw_name(b)))
+        });
         v
     }
 
@@ -430,27 +482,46 @@ impl DiskScan {
     /// Like [`DiskScan::start`], but `fast` is tried first. On Windows that reads the NTFS file
     /// table; Linux has no such path, and rf-app passes a `fast` that gives `None`, but a tree it
     /// does give is taken.
-    pub fn start_with(root: PathBuf, fast: impl FnOnce(&Path, &AtomicBool, &Progress) -> Option<DiskTree> + Send + 'static) -> DiskScan {
-        let scan = DiskScan { cancel: Arc::default(), progress: Arc::default(), result: Arc::default() };
-        let (cancel, progress, result) = (scan.cancel.clone(), scan.progress.clone(), scan.result.clone());
-        let _ = std::thread::Builder::new().name("rf-diskusage".into()).spawn(move || {
-            let quick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fast(&root, &cancel, &progress))).unwrap_or(None);
-            let t = match quick {
-                Some(t) => t,
-                None => {
-                    progress.entries.store(0, Ordering::Relaxed);
-                    progress.bytes.store(0, Ordering::Relaxed);
-                    DiskTree::build(&root, &cancel, &progress)
-                }
-            };
-            *result.lock() = Some(t);
-        });
+    pub fn start_with(
+        root: PathBuf,
+        fast: impl FnOnce(&Path, &AtomicBool, &Progress) -> Option<DiskTree> + Send + 'static,
+    ) -> DiskScan {
+        let scan = DiskScan {
+            cancel: Arc::default(),
+            progress: Arc::default(),
+            result: Arc::default(),
+        };
+        let (cancel, progress, result) = (
+            scan.cancel.clone(),
+            scan.progress.clone(),
+            scan.result.clone(),
+        );
+        let _ = std::thread::Builder::new()
+            .name("rf-diskusage".into())
+            .spawn(move || {
+                let quick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    fast(&root, &cancel, &progress)
+                }))
+                .unwrap_or(None);
+                let t = match quick {
+                    Some(t) => t,
+                    None => {
+                        progress.entries.store(0, Ordering::Relaxed);
+                        progress.bytes.store(0, Ordering::Relaxed);
+                        DiskTree::build(&root, &cancel, &progress)
+                    }
+                };
+                *result.lock() = Some(t);
+            });
         scan
     }
 
     /// (entries, bytes) found so far.
     pub fn progress(&self) -> (u64, u64) {
-        (self.progress.entries.load(Ordering::Relaxed), self.progress.bytes.load(Ordering::Relaxed))
+        (
+            self.progress.entries.load(Ordering::Relaxed),
+            self.progress.bytes.load(Ordering::Relaxed),
+        )
     }
 
     /// The tree once the walk has finished (taken: later calls return `None`).
@@ -475,7 +546,8 @@ mod tests {
     use std::fs;
 
     fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("rf-linux-diskusage-{name}-{}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("rf-linux-diskusage-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
@@ -486,7 +558,10 @@ mod tests {
     }
 
     fn names(t: &DiskTree, i: u32) -> Vec<String> {
-        t.sorted_children(i, Metric::Logical).into_iter().map(|c| t.name(c).to_string()).collect()
+        t.sorted_children(i, Metric::Logical)
+            .into_iter()
+            .map(|c| t.name(c).to_string())
+            .collect()
     }
 
     #[test]
@@ -503,7 +578,11 @@ mod tests {
         assert_eq!(t.skipped(), 0);
         assert_eq!(t.size(0), 4010);
         assert_eq!(t.files(0), 3);
-        assert_eq!(names(&t, 0), ["a", "top", "empty"], "biggest first, ties by name");
+        assert_eq!(
+            names(&t, 0),
+            ["a", "top", "empty"],
+            "biggest first, ties by name"
+        );
         let a = t.find(&d.join("a")).unwrap();
         assert!(t.is_dir(a));
         assert_eq!((t.size(a), t.files(a)), (4000, 2));
@@ -514,7 +593,10 @@ mod tests {
         assert_eq!(progress.bytes.load(Ordering::Relaxed), 4010);
         // what the files take on the disk is at least what they hold (ext4, tmpfs and btrfs give whole blocks)
         assert!(t.allocated(0) >= 4010, "{}", t.allocated(0));
-        assert_eq!(t.allocated(0), t.allocated(a) + t.allocated(t.find(&d.join("top")).unwrap()));
+        assert_eq!(
+            t.allocated(0),
+            t.allocated(a) + t.allocated(t.find(&d.join("top")).unwrap())
+        );
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -579,7 +661,10 @@ mod tests {
         fs::write(d.join("x/y/f"), vec![0u8; 700]).unwrap();
         fs::write(d.join("x/g"), vec![0u8; 300]).unwrap();
         let mut t = build(&d);
-        let (x, y) = (t.find(&d.join("x")).unwrap(), t.find(&d.join("x/y")).unwrap());
+        let (x, y) = (
+            t.find(&d.join("x")).unwrap(),
+            t.find(&d.join("x/y")).unwrap(),
+        );
         let alloc = t.allocated(0);
         let y_alloc = t.allocated(y);
         t.remove(y);
@@ -606,7 +691,10 @@ mod tests {
         fs::set_permissions(d.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(t.skipped(), 1);
         assert_eq!(t.size(0), 3);
-        assert!(t.find(&d.join("locked")).is_some(), "the folder itself is still listed");
+        assert!(
+            t.find(&d.join("locked")).is_some(),
+            "the folder itself is still listed"
+        );
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -640,7 +728,10 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let b = Build {
             dev: root_dev,
-            queue: Mutex::new(Queue { todo: Vec::new(), busy: 0 }),
+            queue: Mutex::new(Queue {
+                todo: Vec::new(),
+                busy: 0,
+            }),
             wake: Condvar::new(),
             next: AtomicU32::new(1),
             chunks: Mutex::new(Vec::new()),
@@ -649,7 +740,10 @@ mod tests {
             skipped: AtomicU32::new(0),
         };
         let subs = b.list(Path::new("/"), 0);
-        assert!(subs.iter().all(|(p, _)| p != Path::new("/proc")), "{subs:?}");
+        assert!(
+            subs.iter().all(|(p, _)| p != Path::new("/proc")),
+            "{subs:?}"
+        );
         assert!(!subs.is_empty(), "/ has folders on the same file system");
     }
 

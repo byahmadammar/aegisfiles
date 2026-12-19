@@ -1,0 +1,1015 @@
+//! Portable Health Doctor & Cache Trimmer (`RustyFiles CE`).
+//!
+//! Provides read-only diagnostics of Portable Edition isolation, unresolved durable
+//! recovery journals (`Recovery\`), configuration file readability/syntax sanity,
+//! Everything IPC health, and Windows Media Foundation DLL availability (N/KN safe).
+//!
+//! Optional transient cache trimming removes **only** rebuildable cache directories
+//! (`thumbs`, `thumbcache`, `cache`) and rotated `*.log.old` / `*.old.log` files while
+//! strictly rejecting NTFS junctions/reparse points and never touching `Recovery\`,
+//! `.jrn`/`.rnj`/`.rfaside*`/`.rfstage*`, configuration files, `backups\`, `themes\`,
+//! or `addons\`.
+
+use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+const CACHE_DIR_NAMES: &[&str] = &["thumbs", "thumbcache", "cache"];
+const PROTECTED_DIR_NAMES: &[&str] = &["recovery", "backups", "themes", "addons"];
+const CONFIG_FILE_NAMES: &[&str] = &[
+    "settings.toml",
+    "bookmarks.json",
+    "tags.json",
+    "folder_history.json",
+];
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecoveryHealth {
+    pub pending_jrn: usize,
+    pub pending_rnj: usize,
+    pub pending_rfaside_rec: usize,
+    pub total_unresolved: usize,
+    pub inspection_ok: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConfigFileStatus {
+    pub name: String,
+    pub path: String,
+    pub exists: bool,
+    pub readable: bool,
+    pub size_bytes: u64,
+    pub looks_valid_syntax: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct EverythingHealth {
+    pub available: bool,
+    pub latency_ms: Option<f64>,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaFoundationHealth {
+    pub mfplat_available: bool,
+    pub mf_available: bool,
+    pub mfreadwrite_available: bool,
+    pub n_kn_fallback_active: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CacheTrimReport {
+    pub cache_bytes_before: u64,
+    pub cache_files_before: usize,
+    pub trimmed: bool,
+    pub freed_bytes: u64,
+    pub removed_files: usize,
+    pub preserved_recovery: bool,
+    pub preserved_configs: bool,
+    pub errors: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PortableHealthReport {
+    pub ce_version: String,
+    pub commit: String,
+    pub portable_mode: bool,
+    pub portable_root: Option<String>,
+    pub app_dir: Option<String>,
+    pub local_data_dir: Option<String>,
+    pub recovery_dir: Option<String>,
+    pub isolation_ok: bool,
+    pub isolation_notes: Vec<String>,
+    pub recovery: RecoveryHealth,
+    pub configs: Vec<ConfigFileStatus>,
+    pub everything_ipc: EverythingHealth,
+    pub media_foundation: MediaFoundationHealth,
+    pub transient_cache: CacheTrimReport,
+    pub overall_healthy: bool,
+}
+
+impl PortableHealthReport {
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+    }
+
+    pub fn to_text_summary(&self) -> String {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "RustyFiles CE Portable Health Doctor ({}, commit {})",
+            self.ce_version, self.commit
+        ));
+        lines.push(format!(
+            "Overall: {}",
+            if self.overall_healthy {
+                "HEALTHY"
+            } else {
+                "ATTENTION REQUIRED"
+            }
+        ));
+        lines.push(format!(
+            "Portable mode: {} | Isolation OK: {}",
+            self.portable_mode, self.isolation_ok
+        ));
+        if let Some(root) = &self.portable_root {
+            lines.push(format!("Portable data root: {root}"));
+        }
+        if let Some(app) = &self.app_dir {
+            lines.push(format!("App dir: {app}"));
+        }
+        if let Some(local) = &self.local_data_dir {
+            lines.push(format!("Local data dir: {local}"));
+        }
+        if let Some(rec) = &self.recovery_dir {
+            lines.push(format!("Recovery dir: {rec}"));
+        }
+        for note in &self.isolation_notes {
+            lines.push(format!("  - Isolation note: {note}"));
+        }
+        lines.push(format!(
+            "Recovery: unresolved={} (jrn={}, rnj={}, rfaside.rec={}) | inspection_ok={}",
+            self.recovery.total_unresolved,
+            self.recovery.pending_jrn,
+            self.recovery.pending_rnj,
+            self.recovery.pending_rfaside_rec,
+            self.recovery.inspection_ok
+        ));
+        if let Some(err) = &self.recovery.error {
+            lines.push(format!("  - Recovery error: {err}"));
+        }
+        for cfg in &self.configs {
+            let state = if !cfg.exists {
+                "missing"
+            } else if !cfg.readable {
+                "unreadable"
+            } else if !cfg.looks_valid_syntax {
+                "invalid syntax"
+            } else {
+                "ok"
+            };
+            lines.push(format!(
+                "Config {}: {} ({} bytes)",
+                cfg.name, state, cfg.size_bytes
+            ));
+        }
+        match self.everything_ipc.latency_ms {
+            Some(ms) => lines.push(format!(
+                "Everything IPC: available={} ({ms:.2} ms) — {}",
+                self.everything_ipc.available, self.everything_ipc.detail
+            )),
+            None => lines.push(format!(
+                "Everything IPC: available={} — {}",
+                self.everything_ipc.available, self.everything_ipc.detail
+            )),
+        }
+        lines.push(format!(
+            "Media Foundation: mfplat={}, mf={}, mfreadwrite={}, n_kn_fallback_active={}",
+            self.media_foundation.mfplat_available,
+            self.media_foundation.mf_available,
+            self.media_foundation.mfreadwrite_available,
+            self.media_foundation.n_kn_fallback_active
+        ));
+        lines.push(format!(
+            "Transient cache: before={} bytes ({} files), trimmed={}, freed={} bytes ({} files), errors={}",
+            self.transient_cache.cache_bytes_before,
+            self.transient_cache.cache_files_before,
+            self.transient_cache.trimmed,
+            self.transient_cache.freed_bytes,
+            self.transient_cache.removed_files,
+            self.transient_cache.errors.len()
+        ));
+        for err in &self.transient_cache.errors {
+            lines.push(format!("  - Cache note: {err}"));
+        }
+        lines.join("\n")
+    }
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn is_protected_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    PROTECTED_DIR_NAMES.iter().any(|p| lower == *p)
+}
+
+fn is_protected_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if CONFIG_FILE_NAMES.iter().any(|c| lower == *c) {
+        return true;
+    }
+    lower.ends_with(".jrn")
+        || lower.ends_with(".rnj")
+        || lower.ends_with(".rec")
+        || lower.ends_with(".rfaside")
+        || lower.contains(".rfaside.")
+        || lower.ends_with(".rfstage")
+        || lower.contains(".rfstage.")
+}
+
+fn is_rotated_log_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".log.old") || lower.ends_with(".old.log")
+}
+
+fn normalize_path_cmp(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('/', "\\");
+    s.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn path_is_within(child: &Path, parent: &Path) -> bool {
+    let c = normalize_path_cmp(child);
+    let p = normalize_path_cmp(parent);
+    !p.is_empty() && (c == p || c.starts_with(&format!("{p}\\")))
+}
+
+fn check_isolation(
+    portable_root: Option<&Path>,
+    app_dir: Option<&Path>,
+    local_dir: Option<&Path>,
+    recovery_dir: Option<&Path>,
+) -> (bool, Vec<String>) {
+    let mut ok = true;
+    let mut notes = Vec::new();
+    let config_override = std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some_and(|v| !v.is_empty());
+
+    let (Some(app), Some(local), Some(rec)) = (app_dir, local_dir, recovery_dir) else {
+        return (
+            false,
+            vec!["Could not resolve app/local/recovery data directories".to_string()],
+        );
+    };
+
+    if let Some(root) = portable_root {
+        if config_override {
+            notes.push("RUSTYFILES_CONFIG_DIR override is active".to_string());
+        }
+        if !path_is_within(app, root) && !config_override {
+            ok = false;
+            notes.push(format!(
+                "app_dir '{}' escapes portable data root '{}'",
+                app.display(),
+                root.display()
+            ));
+        }
+        if !path_is_within(local, root) && !config_override {
+            ok = false;
+            notes.push(format!(
+                "local_data_dir '{}' escapes portable data root '{}'",
+                local.display(),
+                root.display()
+            ));
+        }
+        if !path_is_within(rec, root) && !config_override {
+            ok = false;
+            notes.push(format!(
+                "recovery_dir '{}' escapes portable data root '{}'",
+                rec.display(),
+                root.display()
+            ));
+        }
+    } else if !config_override {
+        // Non-portable CE installs must still stay isolated in RustyFilesCE, never upstream RustyFiles.
+        for (label, dir) in [
+            ("app_dir", app),
+            ("local_data_dir", local),
+            ("recovery_dir", rec),
+        ] {
+            let norm = normalize_path_cmp(dir);
+            if norm.ends_with("\\rustyfiles") || norm.contains("\\rustyfiles\\") {
+                ok = false;
+                notes.push(format!(
+                    "{label} '{}' collides with upstream RustyFiles profile directory",
+                    dir.display()
+                ));
+            }
+        }
+    }
+
+    if !path_is_within(rec, local) {
+        ok = false;
+        notes.push(format!(
+            "recovery_dir '{}' is outside local_data_dir '{}'",
+            rec.display(),
+            local.display()
+        ));
+    }
+
+    if notes.is_empty() {
+        notes.push(if portable_root.is_some() {
+            "All settings, caches, and Recovery journals are isolated under portable data\\"
+                .to_string()
+        } else {
+            "All settings, caches, and Recovery journals are isolated under RustyFilesCE profile"
+                .to_string()
+        });
+    }
+
+    (ok, notes)
+}
+
+/// Scans `recovery_dir` strictly without modifying anything.
+pub fn inspect_recovery_dir(recovery_dir: &Path) -> RecoveryHealth {
+    let mut health = RecoveryHealth {
+        inspection_ok: true,
+        ..Default::default()
+    };
+
+    if !recovery_dir.exists() {
+        return health;
+    }
+
+    if is_reparse_point(recovery_dir) {
+        health.inspection_ok = false;
+        health.total_unresolved = 1;
+        health.error = Some(format!(
+            "Recovery directory is a reparse point/junction: {}",
+            recovery_dir.display()
+        ));
+        return health;
+    }
+
+    let entries = match std::fs::read_dir(recovery_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return health,
+        Err(e) => {
+            health.inspection_ok = false;
+            health.total_unresolved = 1;
+            health.error = Some(format!(
+                "Failed to read Recovery directory '{}': {e}",
+                recovery_dir.display()
+            ));
+            return health;
+        }
+    };
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                health.inspection_ok = false;
+                health.error = Some(format!("Failed reading Recovery entry: {e}"));
+                continue;
+            }
+        };
+        let path = entry.path();
+        if is_reparse_point(&path) {
+            health.inspection_ok = false;
+            health.error = Some(format!(
+                "Skipped reparse point inside Recovery: {}",
+                path.display()
+            ));
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".jrn") {
+            health.pending_jrn += 1;
+        } else if name.ends_with(".rnj") {
+            health.pending_rnj += 1;
+        } else if name.ends_with(".rfaside.rec") || name.ends_with(".rec") {
+            health.pending_rfaside_rec += 1;
+        }
+    }
+
+    let local_total = health.pending_jrn + health.pending_rnj + health.pending_rfaside_rec;
+    match rf_win::fastcopy::unresolved_recovery_count_strict(recovery_dir) {
+        Ok(strict) => {
+            health.total_unresolved = local_total.max(strict);
+        }
+        Err(e) => {
+            health.inspection_ok = false;
+            health.total_unresolved = local_total.max(1);
+            health.error = Some(e);
+        }
+    }
+    health
+}
+
+fn inspect_config_file(base_dir: &Path, name: &str) -> ConfigFileStatus {
+    let path = base_dir.join(name);
+    let mut status = ConfigFileStatus {
+        name: name.to_string(),
+        path: path.display().to_string(),
+        ..Default::default()
+    };
+
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return status,
+        Err(e) => {
+            status.note = Some(format!("stat failed: {e}"));
+            return status;
+        }
+    };
+    status.exists = true;
+    status.size_bytes = meta.len();
+
+    if is_reparse_point(&path) {
+        status.note = Some("reparse point/symlink rejected".to_string());
+        return status;
+    }
+
+    let content = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            status.note = Some(format!("read failed: {e}"));
+            return status;
+        }
+    };
+    status.readable = true;
+
+    if name.ends_with(".json") {
+        match serde_json::from_str::<serde_json::Value>(&content) {
+            Ok(_) => status.looks_valid_syntax = true,
+            Err(e) => status.note = Some(format!("invalid JSON: {e}")),
+        }
+    } else if name.ends_with(".toml") {
+        match toml::from_str::<toml::Value>(&content) {
+            Ok(_) => status.looks_valid_syntax = true,
+            Err(e) => status.note = Some(format!("invalid TOML: {e}")),
+        }
+    } else {
+        status.looks_valid_syntax = true;
+    }
+    status
+}
+
+#[cfg(windows)]
+fn probe_system_dll(name: windows::core::PCWSTR) -> bool {
+    match rf_win::dll_guard::load_system(name) {
+        Ok(h) => {
+            if !h.is_invalid() {
+                unsafe {
+                    let _ = windows::Win32::Foundation::FreeLibrary(h);
+                }
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn probe_media_foundation() -> MediaFoundationHealth {
+    #[cfg(windows)]
+    {
+        let mfplat_available = probe_system_dll(windows::core::w!("mfplat.dll"));
+        let mf_available = probe_system_dll(windows::core::w!("mf.dll"));
+        let mfreadwrite_available = probe_system_dll(windows::core::w!("mfreadwrite.dll"));
+        let n_kn_fallback_active = !(mfplat_available && mf_available && mfreadwrite_available);
+        MediaFoundationHealth {
+            mfplat_available,
+            mf_available,
+            mfreadwrite_available,
+            n_kn_fallback_active,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        MediaFoundationHealth {
+            mfplat_available: false,
+            mf_available: false,
+            mfreadwrite_available: false,
+            n_kn_fallback_active: true,
+        }
+    }
+}
+
+pub fn probe_everything_ipc() -> EverythingHealth {
+    let (available, latency_ms, detail) = rf_win::everything::probe_ipc_health();
+    EverythingHealth {
+        available,
+        latency_ms,
+        detail,
+    }
+}
+
+fn unique_bases(app_dir: &Path, local_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in [app_dir, local_dir] {
+        let key = normalize_path_cmp(dir);
+        if !key.is_empty() && seen.insert(key) {
+            out.push(dir.to_path_buf());
+        }
+    }
+    out
+}
+
+fn walk_cache_dir(
+    dir: &Path,
+    recovery_dir: &Path,
+    delete: bool,
+    bytes: &mut u64,
+    files: &mut usize,
+    errors: &mut Vec<String>,
+) {
+    if is_reparse_point(dir) {
+        errors.push(format!(
+            "Refused junction/reparse point cache root or subdir: {}",
+            dir.display()
+        ));
+        return;
+    }
+    if path_is_within(dir, recovery_dir) || path_is_within(recovery_dir, dir) && dir == recovery_dir
+    {
+        errors.push(format!("Refused Recovery path: {}", dir.display()));
+        return;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            errors.push(format!("{}: {e}", dir.display()));
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(format!("{}: {e}", dir.display()));
+                continue;
+            }
+        };
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if is_reparse_point(&path) {
+            errors.push(format!(
+                "Refused junction/reparse point entry: {}",
+                path.display()
+            ));
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                errors.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        if meta.is_dir() {
+            if is_protected_dir_name(&name) || path == recovery_dir {
+                continue;
+            }
+            walk_cache_dir(&path, recovery_dir, delete, bytes, files, errors);
+            if delete {
+                let _ = std::fs::remove_dir(&path);
+            }
+        } else if meta.is_file() {
+            if is_protected_file_name(&name) {
+                continue;
+            }
+            let len = meta.len();
+            if delete {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        *bytes += len;
+                        *files += 1;
+                    }
+                    Err(e) => errors.push(format!("{}: {e}", path.display())),
+                }
+            } else {
+                *bytes += len;
+                *files += 1;
+            }
+        }
+    }
+}
+
+fn scan_or_trim_rotated_logs(
+    base: &Path,
+    delete: bool,
+    bytes: &mut u64,
+    files: &mut usize,
+    errors: &mut Vec<String>,
+) {
+    if is_reparse_point(base) {
+        errors.push(format!(
+            "Refused junction/reparse point base directory: {}",
+            base.display()
+        ));
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_rotated_log_file(&name) || is_protected_file_name(&name) {
+            continue;
+        }
+        if is_reparse_point(&path) {
+            errors.push(format!(
+                "Refused junction/reparse point rotated log: {}",
+                path.display()
+            ));
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        if delete {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    *bytes += len;
+                    *files += 1;
+                }
+                Err(e) => errors.push(format!("{}: {e}", path.display())),
+            }
+        } else {
+            *bytes += len;
+            *files += 1;
+        }
+    }
+}
+
+/// Measures rebuildable transient caches without deleting anything.
+pub fn measure_transient_caches_in(
+    app_dir: &Path,
+    local_dir: &Path,
+    recovery_dir: &Path,
+) -> (u64, usize, Vec<String>) {
+    let mut bytes = 0u64;
+    let mut files = 0usize;
+    let mut errors = Vec::new();
+    for base in unique_bases(app_dir, local_dir) {
+        for sub in CACHE_DIR_NAMES {
+            let dir = base.join(sub);
+            if dir.exists() {
+                walk_cache_dir(
+                    &dir,
+                    recovery_dir,
+                    false,
+                    &mut bytes,
+                    &mut files,
+                    &mut errors,
+                );
+            }
+        }
+        scan_or_trim_rotated_logs(&base, false, &mut bytes, &mut files, &mut errors);
+    }
+    (bytes, files, errors)
+}
+
+/// Trims ONLY rebuildable transient caches (`thumbs`, `thumbcache`, `cache`) and rotated
+/// `*.log.old` / `*.old.log` files while rejecting junctions/reparse points and preserving
+/// `Recovery\`, `.jrn`/`.rnj`/`.rfaside*`/`.rfstage*`, configs, `backups\`, `themes\`, `addons\`.
+pub fn trim_transient_caches_in(
+    app_dir: &Path,
+    local_dir: &Path,
+    recovery_dir: &Path,
+) -> CacheTrimReport {
+    let (before_bytes, before_files, mut measure_errors) =
+        measure_transient_caches_in(app_dir, local_dir, recovery_dir);
+    let mut freed_bytes = 0u64;
+    let mut removed_files = 0usize;
+    let mut errors = Vec::new();
+
+    for base in unique_bases(app_dir, local_dir) {
+        for sub in CACHE_DIR_NAMES {
+            let dir = base.join(sub);
+            if !dir.exists() {
+                continue;
+            }
+            if is_reparse_point(&dir) {
+                errors.push(format!(
+                    "Refused junction/reparse point cache root: {}",
+                    dir.display()
+                ));
+                continue;
+            }
+            if path_is_within(&dir, recovery_dir) {
+                errors.push(format!("Refused Recovery path: {}", dir.display()));
+                continue;
+            }
+            walk_cache_dir(
+                &dir,
+                recovery_dir,
+                true,
+                &mut freed_bytes,
+                &mut removed_files,
+                &mut errors,
+            );
+            let _ = std::fs::remove_dir(&dir);
+        }
+        scan_or_trim_rotated_logs(
+            &base,
+            true,
+            &mut freed_bytes,
+            &mut removed_files,
+            &mut errors,
+        );
+    }
+
+    // Deduplicate identical errors already captured during measurement.
+    for e in measure_errors.drain(..) {
+        if !errors.contains(&e) {
+            errors.push(e);
+        }
+    }
+
+    CacheTrimReport {
+        cache_bytes_before: before_bytes,
+        cache_files_before: before_files,
+        trimmed: true,
+        freed_bytes,
+        removed_files,
+        preserved_recovery: true,
+        preserved_configs: true,
+        errors,
+    }
+}
+
+/// Collects a full Portable Health Doctor report for the running instance.
+pub fn collect_health_report(trim_cache: bool) -> PortableHealthReport {
+    let portable_root = rf_win::portable::data_dir();
+    let app_dir = crate::settings::app_dir();
+    let local_dir = crate::settings::local_data_dir();
+    let recovery_dir = crate::settings::recovery_dir();
+
+    if let Some(rec) = &recovery_dir {
+        rf_win::fastcopy::set_recovery_dirs(rec.clone(), crate::settings::legacy_ce_journal_dirs());
+    }
+
+    let (isolation_ok, isolation_notes) = check_isolation(
+        portable_root.as_deref(),
+        app_dir.as_deref(),
+        local_dir.as_deref(),
+        recovery_dir.as_deref(),
+    );
+
+    let recovery = recovery_dir
+        .as_deref()
+        .map(inspect_recovery_dir)
+        .unwrap_or_else(|| RecoveryHealth {
+            inspection_ok: false,
+            error: Some("recovery_dir could not be resolved".to_string()),
+            ..Default::default()
+        });
+
+    let configs = app_dir
+        .as_deref()
+        .map(|base| {
+            CONFIG_FILE_NAMES
+                .iter()
+                .map(|name| inspect_config_file(base, name))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let everything_ipc = probe_everything_ipc();
+    let media_foundation = probe_media_foundation();
+
+    let transient_cache = match (
+        app_dir.as_deref(),
+        local_dir.as_deref(),
+        recovery_dir.as_deref(),
+    ) {
+        (Some(app), Some(local), Some(rec)) if trim_cache => {
+            trim_transient_caches_in(app, local, rec)
+        }
+        (Some(app), Some(local), Some(rec)) => {
+            let (before_bytes, before_files, errors) = measure_transient_caches_in(app, local, rec);
+            CacheTrimReport {
+                cache_bytes_before: before_bytes,
+                cache_files_before: before_files,
+                trimmed: false,
+                freed_bytes: 0,
+                removed_files: 0,
+                preserved_recovery: true,
+                preserved_configs: true,
+                errors,
+            }
+        }
+        _ => CacheTrimReport {
+            preserved_recovery: true,
+            preserved_configs: true,
+            errors: vec!["Could not resolve directories for cache inspection".to_string()],
+            ..Default::default()
+        },
+    };
+
+    let overall_healthy =
+        isolation_ok && recovery.inspection_ok && transient_cache.errors.is_empty();
+
+    PortableHealthReport {
+        ce_version: crate::installer::CE_APP_VERSION.to_string(),
+        commit: env!("RUSTYFILES_COMMIT").to_string(),
+        portable_mode: portable_root.is_some(),
+        portable_root: portable_root.map(|p| p.display().to_string()),
+        app_dir: app_dir.map(|p| p.display().to_string()),
+        local_data_dir: local_dir.map(|p| p.display().to_string()),
+        recovery_dir: recovery_dir.map(|p| p.display().to_string()),
+        isolation_ok,
+        isolation_notes,
+        recovery,
+        configs,
+        everything_ipc,
+        media_foundation,
+        transient_cache,
+        overall_healthy,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rf-ce-doctor-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn portable_isolation_verifies_paths_inside_data_dir() {
+        let root = Path::new(r"C:\Portable\RustyFilesCE\data");
+        let rec = root.join("Recovery");
+        let (ok, notes) = check_isolation(Some(root), Some(root), Some(root), Some(&rec));
+        assert!(ok, "expected isolated portable layout: {notes:?}");
+
+        let leaked = Path::new(r"C:\Users\me\AppData\Local\RustyFilesCE");
+        let (ok2, notes2) = check_isolation(Some(root), Some(root), Some(leaked), Some(&rec));
+        assert!(!ok2, "expected leaked local_data_dir to fail: {notes2:?}");
+    }
+
+    #[test]
+    fn recovery_scan_detects_jrn_rnj_and_rfaside_rec() {
+        let root = temp_root("recovery");
+        let rec = root.join("Recovery");
+        std::fs::create_dir_all(&rec).unwrap();
+        std::fs::write(rec.join("copy-1.jrn"), b"B\tc\t0\t0\ta\tb\n").unwrap();
+        std::fs::write(rec.join("rename-1.rnj"), b"R\ta\tb\n").unwrap();
+        std::fs::write(rec.join("old.rfaside.rec"), b"aside").unwrap();
+        std::fs::write(rec.join("notes.txt"), b"ignored").unwrap();
+
+        let health = inspect_recovery_dir(&rec);
+        assert!(health.inspection_ok);
+        assert_eq!(health.pending_jrn, 1);
+        assert_eq!(health.pending_rnj, 1);
+        assert_eq!(health.pending_rfaside_rec, 1);
+        assert!(health.total_unresolved >= 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trim_frees_cache_bytes_and_preserves_recovery_configs_and_backups() {
+        let root = temp_root("trim");
+        let rec = root.join("Recovery");
+        let thumbs = root.join("thumbs");
+        let cache = root.join("cache");
+        let backups = root.join("backups");
+        let themes = root.join("themes");
+        std::fs::create_dir_all(&rec).unwrap();
+        std::fs::create_dir_all(&thumbs).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::create_dir_all(&themes).unwrap();
+
+        std::fs::write(root.join("settings.toml"), "auto_update = false\n").unwrap();
+        std::fs::write(root.join("bookmarks.json"), "[]").unwrap();
+        std::fs::write(root.join("tags.json"), "{}").unwrap();
+        std::fs::write(root.join("folder_history.json"), "[]").unwrap();
+        std::fs::write(root.join("rustyfiles.log.old"), vec![b'x'; 128]).unwrap();
+        std::fs::write(thumbs.join("t1.bin"), vec![b'a'; 256]).unwrap();
+        std::fs::write(cache.join("c1.bin"), vec![b'b'; 512]).unwrap();
+        std::fs::write(cache.join("keep.jrn"), b"journal").unwrap();
+        std::fs::write(rec.join("pending.jrn"), b"pending").unwrap();
+        std::fs::write(backups.join("snap.toml"), b"backup").unwrap();
+        std::fs::write(themes.join("my.toml"), b"theme").unwrap();
+
+        let rep = trim_transient_caches_in(&root, &root, &rec);
+        assert!(rep.trimmed);
+        assert_eq!(rep.freed_bytes, 128 + 256 + 512);
+        assert_eq!(rep.removed_files, 3);
+        assert!(rep.preserved_recovery);
+        assert!(rep.preserved_configs);
+
+        assert!(root.join("settings.toml").is_file());
+        assert!(root.join("bookmarks.json").is_file());
+        assert!(root.join("tags.json").is_file());
+        assert!(root.join("folder_history.json").is_file());
+        assert!(rec.join("pending.jrn").is_file());
+        assert!(cache.join("keep.jrn").is_file());
+        assert!(backups.join("snap.toml").is_file());
+        assert!(themes.join("my.toml").is_file());
+        assert!(!root.join("rustyfiles.log.old").exists());
+        assert!(!thumbs.join("t1.bin").exists());
+        assert!(!cache.join("c1.bin").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trim_rejects_windows_junction_reparse_point() {
+        let root = temp_root("junction");
+        let rec = root.join("Recovery");
+        let outside = temp_root("outside");
+        let victim = outside.join("must_survive.bin");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&rec).unwrap();
+        std::fs::write(&victim, b"precious-external-data").unwrap();
+
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &cache.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .expect("spawn cmd mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let rep = trim_transient_caches_in(&root, &root, &rec);
+        assert!(
+            victim.is_file(),
+            "junction target file must NEVER be deleted"
+        );
+        assert_eq!(rep.removed_files, 0);
+        assert!(
+            !rep.errors.is_empty(),
+            "junction rejection must be reported in errors"
+        );
+
+        let _ = std::fs::remove_dir(&cache);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn report_json_and_text_summaries_include_key_fields() {
+        let rep = PortableHealthReport {
+            ce_version: crate::installer::CE_APP_VERSION.to_string(),
+            commit: "abc1234".to_string(),
+            portable_mode: true,
+            portable_root: Some(r"C:\p\data".to_string()),
+            app_dir: Some(r"C:\p\data".to_string()),
+            local_data_dir: Some(r"C:\p\data".to_string()),
+            recovery_dir: Some(r"C:\p\data\Recovery".to_string()),
+            isolation_ok: true,
+            isolation_notes: vec!["isolated".to_string()],
+            recovery: RecoveryHealth {
+                inspection_ok: true,
+                ..Default::default()
+            },
+            configs: Vec::new(),
+            everything_ipc: EverythingHealth {
+                available: false,
+                latency_ms: None,
+                detail: "not running".to_string(),
+            },
+            media_foundation: MediaFoundationHealth {
+                mfplat_available: false,
+                mf_available: false,
+                mfreadwrite_available: false,
+                n_kn_fallback_active: true,
+            },
+            transient_cache: CacheTrimReport::default(),
+            overall_healthy: true,
+        };
+        let json = rep.to_json_pretty();
+        assert!(json.contains("\"portable_mode\": true"));
+        assert!(json.contains("\"isolation_ok\": true"));
+        assert!(json.contains("\"n_kn_fallback_active\": true"));
+        assert!(json.contains(crate::installer::CE_APP_VERSION));
+        let text = rep.to_text_summary();
+        assert!(text.contains("HEALTHY"));
+        assert!(text.contains("Media Foundation"));
+    }
+}
