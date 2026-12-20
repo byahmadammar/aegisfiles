@@ -340,31 +340,44 @@ pub fn stream_file_digests_handle_bound(
     }
 }
 
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn is_windows_reserved_name(component: &str) -> bool {
     let stem = component.split('.').next().unwrap_or(component);
     let upper = stem.to_ascii_uppercase();
-    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || matches!(
-            upper.as_str(),
-            "COM1"
-                | "COM2"
-                | "COM3"
-                | "COM4"
-                | "COM5"
-                | "COM6"
-                | "COM7"
-                | "COM8"
-                | "COM9"
-                | "LPT1"
-                | "LPT2"
-                | "LPT3"
-                | "LPT4"
-                | "LPT5"
-                | "LPT6"
-                | "LPT7"
-                | "LPT8"
-                | "LPT9"
-        )
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || matches!(
+        upper.as_str(),
+        "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Validates a relative path from a `.sha256` sidecar manifest, rejecting traversal, absolute
@@ -517,6 +530,10 @@ pub fn generate_sha256_sidecar(
                 target_file.display()
             ),
         ));
+    }
+
+    if let Some(parent) = target_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_non_reparse_dir(parent)?;
     }
 
     let leaf = target_file
@@ -683,7 +700,7 @@ pub fn verify_sha256_manifest_in_dir(
             .and_then(|full| stream_file_digests_handle_bound(&full, cancel));
 
         match verified {
-            Ok(digest) if digest.sha256 == expected_sha256 => {
+            Ok(digest) if ct_eq_bytes(digest.sha256.as_bytes(), expected_sha256.as_bytes()) => {
                 passed += 1;
                 entries.push(SidecarVerifyEntry {
                     relative_path: rel_display,
@@ -947,6 +964,9 @@ mod tests {
             "sub/trailing./ok.txt",
             "sub/trailing /ok.txt",
             "CON",
+            "CONIN$",
+            "conout$.txt",
+            "sub/CONIN$.sha256",
             "prn.txt",
             "sub/NUL.bin",
             "COM1",
@@ -973,6 +993,14 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].0, zero_sha);
         assert_eq!(parsed[0].1, PathBuf::from("sub").join("ok.txt"));
+
+        // Constant-time digest comparison helper sanity checks.
+        assert!(ct_eq_bytes(zero_sha.as_bytes(), zero_sha.as_bytes()));
+        assert!(!ct_eq_bytes(
+            zero_sha.as_bytes(),
+            b"f3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        ));
+        assert!(!ct_eq_bytes(b"abc", b"abcd"));
     }
 
     #[cfg(windows)]

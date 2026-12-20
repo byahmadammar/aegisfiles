@@ -538,8 +538,7 @@ fn walk_cache_dir(
         ));
         return;
     }
-    if path_is_within(dir, recovery_dir) || path_is_within(recovery_dir, dir) && dir == recovery_dir
-    {
+    if path_is_within(dir, recovery_dir) {
         errors.push(format!("Refused Recovery path: {}", dir.display()));
         return;
     }
@@ -656,6 +655,86 @@ fn scan_or_trim_rotated_logs(
     }
 }
 
+fn snapshot_recovery_files(recovery_dir: &Path) -> (Vec<PathBuf>, bool) {
+    match std::fs::symlink_metadata(recovery_dir) {
+        Ok(meta) => {
+            if is_reparse_point(recovery_dir) || !meta.is_dir() {
+                return (Vec::new(), false);
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (Vec::new(), true),
+        Err(_) => return (Vec::new(), false),
+    }
+    let Ok(rd) = std::fs::read_dir(recovery_dir) else {
+        return (Vec::new(), false);
+    };
+    let mut files = Vec::new();
+    let mut ok = true;
+    for entry in rd {
+        match entry {
+            Ok(e) => {
+                let path = e.path();
+                if is_reparse_point(&path) {
+                    ok = false;
+                    continue;
+                }
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                    files.push(path);
+                }
+            }
+            Err(_) => ok = false,
+        }
+    }
+    (files, ok)
+}
+
+fn snapshot_config_files(app_dir: &Path, local_dir: &Path) -> (Vec<PathBuf>, bool) {
+    let mut files = Vec::new();
+    let mut ok = true;
+    for base in unique_bases(app_dir, local_dir) {
+        match std::fs::symlink_metadata(&base) {
+            Ok(_) if is_reparse_point(&base) => {
+                ok = false;
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                ok = false;
+                continue;
+            }
+        }
+        for name in CONFIG_FILE_NAMES {
+            let p = base.join(name);
+            match std::fs::symlink_metadata(&p) {
+                Ok(m) if !is_reparse_point(&p) && m.is_file() => files.push(p),
+                Ok(_) => ok = false,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => ok = false,
+            }
+        }
+    }
+    (files, ok)
+}
+
+fn verify_files_still_present(files: &[PathBuf]) -> bool {
+    files
+        .iter()
+        .all(|p| !is_reparse_point(p) && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+}
+
+fn compute_overall_healthy(
+    isolation_ok: bool,
+    recovery_ok: bool,
+    cache_errors: &[String],
+    configs: &[ConfigFileStatus],
+) -> bool {
+    let configs_healthy = configs
+        .iter()
+        .all(|c| !c.exists || (c.readable && c.looks_valid_syntax));
+    isolation_ok && recovery_ok && cache_errors.is_empty() && configs_healthy
+}
+
 /// Measures rebuildable transient caches without deleting anything.
 pub fn measure_transient_caches_in(
     app_dir: &Path,
@@ -666,17 +745,28 @@ pub fn measure_transient_caches_in(
     let mut files = 0usize;
     let mut errors = Vec::new();
     for base in unique_bases(app_dir, local_dir) {
+        if is_reparse_point(&base) {
+            errors.push(format!(
+                "Refused junction/reparse point base directory: {}",
+                base.display()
+            ));
+            continue;
+        }
         for sub in CACHE_DIR_NAMES {
             let dir = base.join(sub);
-            if dir.exists() {
-                walk_cache_dir(
-                    &dir,
-                    recovery_dir,
-                    false,
-                    &mut bytes,
-                    &mut files,
-                    &mut errors,
-                );
+            match std::fs::symlink_metadata(&dir) {
+                Ok(_) => {
+                    walk_cache_dir(
+                        &dir,
+                        recovery_dir,
+                        false,
+                        &mut bytes,
+                        &mut files,
+                        &mut errors,
+                    );
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => errors.push(format!("{}: {e}", dir.display())),
             }
         }
         scan_or_trim_rotated_logs(&base, false, &mut bytes, &mut files, &mut errors);
@@ -692,6 +782,8 @@ pub fn trim_transient_caches_in(
     local_dir: &Path,
     recovery_dir: &Path,
 ) -> CacheTrimReport {
+    let (rec_before, rec_snap_ok) = snapshot_recovery_files(recovery_dir);
+    let (cfg_before, cfg_snap_ok) = snapshot_config_files(app_dir, local_dir);
     let (before_bytes, before_files, mut measure_errors) =
         measure_transient_caches_in(app_dir, local_dir, recovery_dir);
     let mut freed_bytes = 0u64;
@@ -699,10 +791,22 @@ pub fn trim_transient_caches_in(
     let mut errors = Vec::new();
 
     for base in unique_bases(app_dir, local_dir) {
+        if is_reparse_point(&base) {
+            errors.push(format!(
+                "Refused junction/reparse point base directory: {}",
+                base.display()
+            ));
+            continue;
+        }
         for sub in CACHE_DIR_NAMES {
             let dir = base.join(sub);
-            if !dir.exists() {
-                continue;
+            match std::fs::symlink_metadata(&dir) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    errors.push(format!("{}: {e}", dir.display()));
+                    continue;
+                }
             }
             if is_reparse_point(&dir) {
                 errors.push(format!(
@@ -741,14 +845,17 @@ pub fn trim_transient_caches_in(
         }
     }
 
+    let preserved_recovery = rec_snap_ok && verify_files_still_present(&rec_before);
+    let preserved_configs = cfg_snap_ok && verify_files_still_present(&cfg_before);
+
     CacheTrimReport {
         cache_bytes_before: before_bytes,
         cache_files_before: before_files,
         trimmed: true,
         freed_bytes,
         removed_files,
-        preserved_recovery: true,
-        preserved_configs: true,
+        preserved_recovery,
+        preserved_configs,
         errors,
     }
 }
@@ -780,7 +887,7 @@ pub fn collect_health_report(trim_cache: bool) -> PortableHealthReport {
             ..Default::default()
         });
 
-    let configs = app_dir
+    let configs: Vec<ConfigFileStatus> = app_dir
         .as_deref()
         .map(|base| {
             CONFIG_FILE_NAMES
@@ -802,6 +909,8 @@ pub fn collect_health_report(trim_cache: bool) -> PortableHealthReport {
             trim_transient_caches_in(app, local, rec)
         }
         (Some(app), Some(local), Some(rec)) => {
+            let (_, rec_snap_ok) = snapshot_recovery_files(rec);
+            let (_, cfg_snap_ok) = snapshot_config_files(app, local);
             let (before_bytes, before_files, errors) = measure_transient_caches_in(app, local, rec);
             CacheTrimReport {
                 cache_bytes_before: before_bytes,
@@ -809,21 +918,25 @@ pub fn collect_health_report(trim_cache: bool) -> PortableHealthReport {
                 trimmed: false,
                 freed_bytes: 0,
                 removed_files: 0,
-                preserved_recovery: true,
-                preserved_configs: true,
+                preserved_recovery: rec_snap_ok,
+                preserved_configs: cfg_snap_ok,
                 errors,
             }
         }
         _ => CacheTrimReport {
-            preserved_recovery: true,
-            preserved_configs: true,
+            preserved_recovery: false,
+            preserved_configs: false,
             errors: vec!["Could not resolve directories for cache inspection".to_string()],
             ..Default::default()
         },
     };
 
-    let overall_healthy =
-        isolation_ok && recovery.inspection_ok && transient_cache.errors.is_empty();
+    let overall_healthy = compute_overall_healthy(
+        isolation_ok,
+        recovery.inspection_ok,
+        &transient_cache.errors,
+        &configs,
+    );
 
     PortableHealthReport {
         ce_version: crate::installer::CE_APP_VERSION.to_string(),
@@ -970,6 +1083,101 @@ mod tests {
         let _ = std::fs::remove_dir(&cache);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trim_rejects_windows_junction_base_directory() {
+        let holder = temp_root("base-holder");
+        let base_link = holder.join("data-link");
+        let outside = temp_root("base-outside");
+        let outside_cache = outside.join("cache");
+        std::fs::create_dir_all(&outside_cache).unwrap();
+        let victim_cache = outside_cache.join("must_survive.bin");
+        let victim_log = outside.join("rustyfiles.log.old");
+        std::fs::write(&victim_cache, b"external-cache").unwrap();
+        std::fs::write(&victim_log, b"external-log").unwrap();
+        let rec = holder.join("Recovery");
+        std::fs::create_dir_all(&rec).unwrap();
+
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &base_link.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .expect("spawn cmd mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let (m_bytes, m_files, m_errors) =
+            measure_transient_caches_in(&base_link, &base_link, &rec);
+        assert_eq!(m_bytes, 0);
+        assert_eq!(m_files, 0);
+        assert!(
+            !m_errors.is_empty(),
+            "measure must refuse junction base dir"
+        );
+
+        let rep = trim_transient_caches_in(&base_link, &base_link, &rec);
+        assert!(victim_cache.is_file(), "external cache file must survive");
+        assert!(victim_log.is_file(), "external rotated log must survive");
+        assert_eq!(rep.removed_files, 0);
+        assert!(
+            !rep.preserved_configs,
+            "junction base must not report configs preserved"
+        );
+        assert!(
+            !rep.errors.is_empty(),
+            "trim must report junction base refusal"
+        );
+
+        let _ = std::fs::remove_dir(&base_link);
+        let _ = std::fs::remove_dir_all(&holder);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn overall_healthy_flags_unreadable_or_corrupt_existing_configs() {
+        let root = temp_root("configs");
+        std::fs::write(root.join("settings.toml"), "this is = [not valid toml").unwrap();
+        std::fs::write(root.join("bookmarks.json"), "{broken json").unwrap();
+        let bad_toml = inspect_config_file(&root, "settings.toml");
+        let bad_json = inspect_config_file(&root, "bookmarks.json");
+        let missing = inspect_config_file(&root, "tags.json");
+
+        assert!(bad_toml.exists && bad_toml.readable && !bad_toml.looks_valid_syntax);
+        assert!(bad_json.exists && bad_json.readable && !bad_json.looks_valid_syntax);
+        assert!(!missing.exists);
+
+        // Missing config alone keeps overall_healthy true.
+        assert!(compute_overall_healthy(true, true, &[], &[missing.clone()]));
+        // Corrupt existing TOML or JSON flips overall_healthy false.
+        assert!(!compute_overall_healthy(true, true, &[], &[bad_toml]));
+        assert!(!compute_overall_healthy(true, true, &[], &[bad_json]));
+        // Unreadable existing config flips overall_healthy false.
+        let unreadable = ConfigFileStatus {
+            name: "settings.toml".to_string(),
+            path: root.join("settings.toml").display().to_string(),
+            exists: true,
+            readable: false,
+            size_bytes: 12,
+            looks_valid_syntax: false,
+            note: Some("locked".to_string()),
+        };
+        assert!(!compute_overall_healthy(true, true, &[], &[unreadable]));
+        // Valid existing config keeps overall_healthy true.
+        std::fs::write(root.join("tags.json"), "{}").unwrap();
+        let ok_json = inspect_config_file(&root, "tags.json");
+        assert!(compute_overall_healthy(
+            true,
+            true,
+            &[],
+            &[ok_json, missing]
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

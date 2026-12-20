@@ -2911,18 +2911,51 @@ fn split_query_tokens(s: &str) -> Vec<&str> {
     tokens
 }
 
-fn expand_arabic_token_to_regex(token: &str) -> Option<String> {
+fn token_has_explicit_regex(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = b"regex:";
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    for i in 0..=(bytes.len() - needle.len()) {
+        if &bytes[i..i + needle.len()] == needle
+            && (i == 0 || matches!(bytes[i - 1], b':' | b'(' | b'!' | b'|'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_scope_path(inner: &str) -> bool {
+    let b = inner.as_bytes();
+    inner.contains('\\')
+        || inner.ends_with('/')
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
+fn expand_arabic_chars_to_regex(input: &str, collapse_ws_to_regex: bool) -> Option<String> {
     const MARK_CLASS: &str =
         "[\u{0640}\u{0610}-\u{061A}\u{064B}-\u{065F}\u{0670}\u{06D6}-\u{06ED}]*";
-    if !has_arabic_codepoint(token) {
+    if !has_arabic_codepoint(input) {
         return None;
     }
-    let mut out = String::with_capacity(token.len() * 4);
+    let mut out = String::with_capacity(input.len() * 4);
     let mut emitted = false;
-    for ch in token.chars() {
+    let mut prev_ws = false;
+    for ch in input.chars() {
         if is_arabic_diacritic_or_tatweel(ch) || ch == '"' {
             continue;
         }
+        if collapse_ws_to_regex && ch.is_whitespace() {
+            if emitted && !prev_ws {
+                out.push_str(r"\s+");
+                prev_ws = true;
+            }
+            continue;
+        }
+        prev_ws = false;
         emitted = true;
         match ch {
             'ا' | 'أ' | 'إ' | 'آ' | '\u{0671}' => {
@@ -2954,18 +2987,77 @@ fn expand_arabic_token_to_regex(token: &str) -> Option<String> {
             c => out.push(c),
         }
     }
+    if prev_ws && out.ends_with(r"\s+") {
+        out.truncate(out.len() - 3);
+    }
     if !emitted {
         return None;
     }
     Some(format!("regex:\"{out}\""))
 }
 
-/// Expands plain Arabic tokens (and `path:<arabic>` / `!<arabic>`) inside a formatted Everything
-/// query into PCRE `regex:"..."` character-class expressions so `أ/إ/آ/ٱ <-> ا`, `ة <-> ه`,
-/// `ى/ی <-> ي`, `ك <-> ک`, tatweel, and Arabic combining marks match identically to Native search.
-/// Returns `(expanded_query, arabic_expanded)`. Leaves `filters.regex`, explicit `regex:` queries,
-/// quoted scope roots, and Everything operators (`ext:`, `size:`, `dm:`, `folder:`, `file:`, etc.)
-/// untouched.
+fn expand_arabic_token_to_regex(token: &str) -> Option<String> {
+    expand_arabic_chars_to_regex(token, false)
+}
+
+fn expand_plain_segment(segment: &str) -> (String, bool) {
+    let (neg, rest) = match segment.strip_prefix('!') {
+        Some(r) => ("!", r),
+        None => ("", segment),
+    };
+    if let Some(colon) = rest.find(':') {
+        let op_lower = rest[..colon].to_ascii_lowercase();
+        let val = &rest[colon + 1..];
+        if op_lower == "path" && has_arabic_codepoint(val) {
+            if let Some(rx) = expand_arabic_token_to_regex(val) {
+                return (format!("{neg}path:{rx}"), true);
+            }
+        }
+        // Preserve all other operators (`ext:`, `size:`, `dm:`, `folder:`, `file:`, etc.).
+        return (segment.to_string(), false);
+    }
+    if let Some(rx) = expand_arabic_token_to_regex(rest) {
+        (format!("{neg}{rx}"), true)
+    } else {
+        (segment.to_string(), false)
+    }
+}
+
+fn expand_token_with_grouping(token: &str) -> (String, bool) {
+    // Split on grouping/boolean delimiters `(`, `)`, `|` outside quotes while preserving them verbatim.
+    let mut out = String::with_capacity(token.len() * 2);
+    let mut expanded_any = false;
+    let mut seg_start = 0;
+    for (idx, ch) in token.char_indices() {
+        if matches!(ch, '(' | ')' | '|') {
+            if idx > seg_start {
+                let (seg, exp) = expand_plain_segment(&token[seg_start..idx]);
+                out.push_str(&seg);
+                expanded_any |= exp;
+            }
+            out.push(ch);
+            seg_start = idx + ch.len_utf8();
+        }
+    }
+    if seg_start < token.len() {
+        let (seg, exp) = expand_plain_segment(&token[seg_start..]);
+        out.push_str(&seg);
+        expanded_any |= exp;
+    }
+    if expanded_any {
+        (out, true)
+    } else {
+        (token.to_string(), false)
+    }
+}
+
+/// Expands plain Arabic tokens, grouped `(a|b)` expressions, quoted Arabic phrases, and
+/// `path:<arabic>` / `!<arabic>` inside a formatted Everything query into PCRE `regex:"..."`
+/// character-class expressions so `أ/إ/آ/ٱ <-> ا`, `ة <-> ه`, `ى/ی <-> ي`, `ك <-> ک`, tatweel,
+/// and Arabic combining marks match identically to Native search.
+/// Returns `(expanded_query, arabic_expanded)`. Leaves `filters.regex`, explicit `regex:` queries
+/// (including `(regex:...)` and `content:regex:...`), quoted scope paths, and Everything operators
+/// (`ext:`, `size:`, `dm:`, `folder:`, `file:`, etc.) untouched.
 pub fn expand_arabic_query_for_everything_ipc(
     formatted_query: &str,
     filters: &SearchFilters,
@@ -2974,45 +3066,34 @@ pub fn expand_arabic_query_for_everything_ipc(
         return (formatted_query.to_string(), false);
     }
     let tokens = split_query_tokens(formatted_query);
-    if tokens.iter().any(|t| {
-        let lower = t.to_ascii_lowercase();
-        lower.starts_with("regex:") || lower.starts_with("path:regex:")
-    }) {
+    if tokens.iter().any(|t| token_has_explicit_regex(t)) {
         return (formatted_query.to_string(), false);
     }
     let mut expanded_any = false;
     let mut out_tokens: Vec<String> = Vec::with_capacity(tokens.len());
     for token in tokens {
-        // Keep quoted scope roots and quoted phrases verbatim.
-        if token.contains('"') || matches!(token, "|" | "!" | "<" | ">" | "(" | ")") {
-            out_tokens.push(token.to_string());
-            continue;
-        }
-        let (neg, rest) = match token.strip_prefix('!') {
-            Some(r) => ("!", r),
-            None => ("", token),
-        };
-        if let Some(colon) = rest.find(':') {
-            let op = &rest[..colon];
-            let op_lower = op.to_ascii_lowercase();
-            let val = &rest[colon + 1..];
-            if op_lower == "path" && has_arabic_codepoint(val) {
-                if let Some(rx) = expand_arabic_token_to_regex(val) {
-                    out_tokens.push(format!("{neg}path:{rx}"));
-                    expanded_any = true;
-                    continue;
+        if token.contains('"') {
+            // Expand quoted Arabic phrases (e.g. `"تقرير الامان"`), never quoted scope paths.
+            if token.starts_with('"') && token.ends_with('"') && token.len() >= 2 {
+                let inner = &token[1..token.len() - 1];
+                if !looks_like_scope_path(inner) && has_arabic_codepoint(inner) {
+                    if let Some(rx) = expand_arabic_chars_to_regex(inner, true) {
+                        out_tokens.push(rx);
+                        expanded_any = true;
+                        continue;
+                    }
                 }
             }
-            // Preserve all other operators (`ext:`, `size:`, `dm:`, `folder:`, `file:`, etc.).
             out_tokens.push(token.to_string());
             continue;
         }
-        if let Some(rx) = expand_arabic_token_to_regex(rest) {
-            out_tokens.push(format!("{neg}{rx}"));
-            expanded_any = true;
-        } else {
+        if matches!(token, "|" | "!" | "<" | ">" | "(" | ")") {
             out_tokens.push(token.to_string());
+            continue;
         }
+        let (expanded, exp) = expand_token_with_grouping(token);
+        out_tokens.push(expanded);
+        expanded_any |= exp;
     }
     if expanded_any {
         (out_tokens.join(" "), true)
@@ -5712,7 +5793,7 @@ mod tests {
         assert!(!exp);
         assert_eq!(q, r#""C:\Work\" ext:pdf report"#);
 
-        // Explicit regex filter or `regex:` token stays unchanged.
+        // Explicit regex filter or `regex:` token anywhere in operator prefix stays unchanged.
         let regex_filter = SearchFilters {
             regex: true,
             ..defaults.clone()
@@ -5720,9 +5801,46 @@ mod tests {
         let (q, exp) = expand_arabic_query_for_everything_ipc("تقرير", &regex_filter);
         assert!(!exp);
         assert_eq!(q, "تقرير");
-        let (q, exp) = expand_arabic_query_for_everything_ipc(r#"regex:"تقرير""#, &defaults);
-        assert!(!exp);
-        assert_eq!(q, r#"regex:"تقرير""#);
+        for explicit in [
+            r#"regex:"تقرير""#,
+            r#"(regex:تقرير)"#,
+            r#"content:regex:تقرير"#,
+        ] {
+            let (q, exp) = expand_arabic_query_for_everything_ipc(explicit, &defaults);
+            assert!(!exp, "must not expand explicit regex query: {explicit}");
+            assert_eq!(q, explicit);
+        }
+
+        // Attached grouping/boolean operators expand each Arabic term while preserving `(`, `|`, `)`.
+        let (q, exp) = expand_arabic_query_for_everything_ipc("(تقرير|خطة)", &defaults);
+        assert!(exp);
+        assert!(q.starts_with(r#"(regex:""#), "must keep leading '(': {q}");
+        assert!(q.ends_with(r#"")"#), "must keep trailing ')': {q}");
+        assert!(
+            q.contains(r#""|regex:""#),
+            "must split and preserve '|': {q}"
+        );
+        assert!(
+            q.contains("[ةه]"),
+            "must normalize ta marbuta inside group: {q}"
+        );
+
+        // Quoted Arabic phrases expand into a single regex matching whitespace runs, while scope paths stay untouched.
+        let (q, exp) =
+            expand_arabic_query_for_everything_ipc(r#""C:\تقارير\" "تقرير الامان""#, &defaults);
+        assert!(exp);
+        assert!(
+            q.starts_with(r#""C:\تقارير\" "#),
+            "must preserve quoted Arabic scope path verbatim: {q}"
+        );
+        assert!(
+            q.contains(r#"\s+"#),
+            "must expand phrase whitespace to \\s+: {q}"
+        );
+        assert!(
+            q.contains("[اأإآ\u{0671}]"),
+            "must normalize alif variants inside phrase: {q}"
+        );
 
         // Quoted scope root, operators, and plain Arabic tokens expand cleanly.
         let raw = r#""C:\SandboxLiveBench\" ext:pdf;docx size:>=100 folder: تقرير_2026+v1* !ملخص path:دراسه"#;

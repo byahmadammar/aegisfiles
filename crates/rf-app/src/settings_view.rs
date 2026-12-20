@@ -2550,14 +2550,30 @@ fn portable_health_doctor_card(p: &Palette) -> AnyElement {
                 p,
                 t!("Sağlık raporunu kopyala"),
                 move |window, cx| {
-                    let report = crate::ce_doctor::collect_health_report(false);
-                    cx.write_to_clipboard(ClipboardItem::new_string(report.to_json_pretty()));
-                    let msg = format!(
-                        "{}\n\n{}",
-                        t!("Sağlık raporu panoya kopyalandı."),
-                        report.to_text_summary()
-                    );
-                    crate::prompt::notice(t!("Taşınabilir sağlık doktoru"), msg, window, cx);
+                    window
+                        .spawn(cx, async move |cx| {
+                            let report = cx
+                                .background_executor()
+                                .spawn(async move { crate::ce_doctor::collect_health_report(false) })
+                                .await;
+                            let _ = cx.update(|window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    report.to_json_pretty(),
+                                ));
+                                let msg = format!(
+                                    "{}\n\n{}",
+                                    t!("Sağlık raporu panoya kopyalandı."),
+                                    report.to_text_summary()
+                                );
+                                crate::prompt::notice(
+                                    t!("Taşınabilir sağlık doktoru"),
+                                    msg,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                        .detach();
                 },
             ))
             .child(button(
@@ -2565,24 +2581,51 @@ fn portable_health_doctor_card(p: &Palette) -> AnyElement {
                 p,
                 t!("Geçici önbellekleri temizle"),
                 move |window, cx| {
-                    let report = crate::ce_doctor::collect_health_report(true);
-                    let tc = &report.transient_cache;
-                    let summary = format!(
-                        "{}: {} bytes ({})\n{}: {}\n{}: {}",
-                        t!("Boşaltılan alan"),
-                        tc.freed_bytes,
-                        tc.removed_files,
-                        t!("Recovery klasörü çözümlenmemiş kurtarma kayıtları nedeniyle korundu."),
-                        tc.preserved_recovery,
-                        t!("Hata sayısı"),
-                        tc.errors.len()
-                    );
-                    crate::prompt::notice(
-                        t!("Geçici önbellek temizliği tamamlandı"),
-                        summary,
-                        window,
-                        cx,
-                    );
+                    let is_rtl = crate::i18n::active().is_rtl();
+                    window
+                        .spawn(cx, async move |cx| {
+                            let report = cx
+                                .background_executor()
+                                .spawn(async move { crate::ce_doctor::collect_health_report(true) })
+                                .await;
+                            let _ = cx.update(|window, cx| {
+                                let tc = &report.transient_cache;
+                                let rec_line = if report.recovery.total_unresolved > 0 {
+                                    format!(
+                                        "{}: {} ({})",
+                                        t!("Recovery klasörü çözümlenmemiş kurtarma kayıtları nedeniyle korundu."),
+                                        tc.preserved_recovery,
+                                        report.recovery.total_unresolved
+                                    )
+                                } else if is_rtl {
+                                    format!(
+                                        "مجلد الاسترداد (Recovery) سليم ولا توجد سجلات معلقة (محفوظ: {}).",
+                                        tc.preserved_recovery
+                                    )
+                                } else {
+                                    format!(
+                                        "Recovery folder is clean with 0 unresolved records (preserved: {}).",
+                                        tc.preserved_recovery
+                                    )
+                                };
+                                let summary = format!(
+                                    "{}: {} bytes ({})\n{}\n{}: {}",
+                                    t!("Boşaltılan alan"),
+                                    tc.freed_bytes,
+                                    tc.removed_files,
+                                    rec_line,
+                                    t!("Hata sayısı"),
+                                    tc.errors.len()
+                                );
+                                crate::prompt::notice(
+                                    t!("Geçici önbellek temizliği tamamlandı"),
+                                    summary,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                        .detach();
                 },
             ))
             .into_any_element(),

@@ -1599,7 +1599,7 @@ pub fn main() {
             };
             println!("{output}");
             let _ = std::io::stdout().flush();
-            std::process::exit(if report.isolation_ok { 0 } else { 1 });
+            std::process::exit(if report.overall_healthy { 0 } else { 1 });
         }
         Some(arg) if arg.starts_with("--ce-write-sha256=") => {
             use std::io::Write;
