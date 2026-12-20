@@ -553,6 +553,7 @@ mod tests {
 
     fn store() -> TagStore {
         let mut s = TagStore::default();
+        s.defs.clear();
         s.next_id = 10;
         // the user's list: blue first, red second (ids are not positions)
         s.defs.push(TagDef {

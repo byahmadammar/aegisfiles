@@ -2931,10 +2931,13 @@ mod tests {
     /// The add-ons' search: every typed word has to be in what the page says about the add-on, in any case; nothing typed shows all.
     #[test]
     fn the_add_on_search_finds_by_name_maker_and_what_it_does() {
-        let list: crate::addons::Manifest = serde_json::from_slice(
-            &std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../addons.json")).unwrap(),
-        )
-        .unwrap();
+        let path = std::env::var_os("RUSTYFILES_TEST_REPO_ROOT")
+            .map(|r| std::path::PathBuf::from(r).join("addons.json"))
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../addons.json"))
+            });
+        let list: crate::addons::Manifest =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let words = |a: &crate::addons::AddonInfo| {
             format!(
                 "{} {} {} {}",
