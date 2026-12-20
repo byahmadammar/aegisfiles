@@ -72,6 +72,12 @@ Paste this single command into PowerShell to download the latest Portable ZIP + 
 $d="$HOME\Tools\AegisFiles"; New-Item -ItemType Directory $d -Force|Out-Null; $u="https://github.com/byahmadammar/aegisfiles/releases/latest/download/AegisFiles-v1.3.1-win-x64-Portable.zip"; curl.exe -fL "$u" -o "$d\af.zip"; curl.exe -fL "$u.sha256" -o "$d\af.zip.sha256"; $exp=(Get-Content "$d\af.zip.sha256").Split(' ')[0].Trim().ToLower(); $act=(Get-FileHash "$d\af.zip" -Algorithm SHA256).Hash.ToLower(); if($act -ne $exp){throw "SHA-256 MISMATCH: $act != $exp"}; Expand-Archive "$d\af.zip" -DestinationPath $d -Force; Push-Location "$d\AegisFiles-v1.3.1-Portable"; Get-Content .\SHA256.txt|ForEach-Object{if($_ -match '^([0-9a-fA-F]{64})\s+(.+)$'){if((Get-FileHash -LiteralPath $Matches[2] -Algorithm SHA256).Hash -ine $Matches[1]){throw "MISMATCH: $($Matches[2])"}}}; Pop-Location; Write-Host "Verified 34/34 files (ZIP SHA-256: $act)" -ForegroundColor Green; Start-Process "$d\AegisFiles-v1.3.1-Portable\Launch_AegisFiles_Portable.cmd"
 ```
 
+### Or Install via Scoop (Automatic SHA-256 Verification & Persistent `data\`)
+
+```powershell
+scoop install https://raw.githubusercontent.com/byahmadammar/aegisfiles/main/packaging/scoop/aegisfiles.json
+```
+
 > **Unsigned Binary Notice (`Authenticode: NotSigned`):**  
 > AegisFiles is an independent open-source release without a commercial Authenticode code-signing certificate. Windows SmartScreen may show an unknown-publisher prompt on first run. **HTTPS + `SHA-256` verifies archive integrity against the published checksum manifest, not cryptographic publisher identity.** Always verify the `.sha256` digest above (or build from `--locked` source) rather than disabling Microsoft Defender or SmartScreen.
 
