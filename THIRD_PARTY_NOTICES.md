@@ -1,4 +1,4 @@
-# Third-Party Notices (`RustyFiles Community Enhanced v1.3.1-ce.1`)
+# Third-Party Notices (`AegisFiles v1.3.1` — Hardened Portable Distribution of `rustyfiles`)
 
 > Generated offline from locked `Cargo.lock` (base upstream `v1.3.1` `sha256:4b8382d63b79f6a6a7de2b1d22c0c006e50922b552462dc5dd75c678ae1930e9`; exact packaged `cargo_lock_sha256` and dynamic counts recorded in `BUILD_MANIFEST.json`) for `x86_64-pc-windows-msvc`.
 
@@ -39,13 +39,13 @@ SOFTWARE.
 
 ## MPL-2.0 Section 3.2 Source Code Availability (`14` Shipped Unmodified Crates)
 
-Pursuant to **Section 3.2 of the Mozilla Public License, v. 2.0 (`MPL-2.0`)**, the Executable Form of **RustyFiles Community Enhanced** links unmodified compiled object code from the `14` `MPL-2.0`-licensed Rust crates listed below (`0` locally modified covered files across all `224` source files; verified byte-for-byte against `Cargo.lock` SHA-256 digests).
+Pursuant to **Section 3.2 of the Mozilla Public License, v. 2.0 (`MPL-2.0`)**, the Executable Form of **AegisFiles** links unmodified compiled object code from the `14` `MPL-2.0`-licensed Rust crates listed below (`0` locally modified covered files across all `224` source files; verified byte-for-byte against `Cargo.lock` SHA-256 digests).
 
 *(Note: Two additional `MPL-2.0` entries exist in `Cargo.lock` for non-shipped/other-platform graph edges—`dwrote@0.11.5` [`sha256:ef9153be5fa3be5bbe0fb3ffebcb2fbbe648be423a98ff1eb4fb67b35d27b4b7`, unused on shipped Windows targets] and `cbindgen@0.29.4` [`sha256:4a3ef48be128735b7fb7cbeb37d4bc6c993db88ca9fb711a847b96ef2ad6f73e`, Apple Metal build-only]—neither is compiled into or distributed in the Windows `x86_64-pc-windows-msvc` executables.)*
 
 You may obtain the exact corresponding **Source Code Form** of every shipped `MPL-2.0` component at no charge in any of three ways:
 
-1. **Directly Inside the Portable `.zip` Bundle (Offline, Zero Network Required)**: Every exact `.crate` source tarball (`gzip`-compressed POSIX `tar`) is included inside `RustyFiles-CE-v1.3.1-ce.1-Portable/third_party_source/mpl-2.0/<crate>-<version>.crate` and listed in `SHA256.txt` (extract with `tar -xzf third_party_source/mpl-2.0/<crate>-<version>.crate`).
+1. **Directly Inside the Portable `.zip` Bundle (Offline, Zero Network Required)**: Every exact `.crate` source tarball (`gzip`-compressed POSIX `tar`) is included inside `AegisFiles-v1.3.1-Portable/third_party_source/mpl-2.0/<crate>-<version>.crate` and listed in `SHA256.txt` (extract with `tar -xzf third_party_source/mpl-2.0/<crate>-<version>.crate`).
 2. **Via Cargo Locked Fetch**: From this repository's source tree (Cargo.lock base upstream `v1.3.1` `sha256:4b8382d63b79f6a6a7de2b1d22c0c006e50922b552462dc5dd75c678ae1930e9`), run `cargo fetch --locked`, which downloads and cryptographically verifies each crate's exact SHA-256 digest into `$CARGO_HOME/registry/cache/`.
 3. **Direct Canonical Archive & Upstream Repository URLs**:
 

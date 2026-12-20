@@ -1,6 +1,6 @@
-# Contributing to RustyFiles Community Enhanced
+# Contributing to AegisFiles
 
-Thank you for your interest in reviewing or contributing to **RustyFiles Community Enhanced (`rustyfiles-ce`)**, an independent, unofficial community fork of [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) under the [MIT License](LICENSE).
+Thank you for your interest in reviewing or contributing to **AegisFiles** ([`byahmadammar/aegisfiles`](https://github.com/byahmadammar/aegisfiles)), an independent, unofficial crash-hardened Portable distribution built on the MIT-licensed [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) engine under the [MIT License](LICENSE).
 
 ---
 
@@ -17,14 +17,14 @@ Thank you for your interest in reviewing or contributing to **RustyFiles Communi
    - Every dependency change must preserve permissive license compatibility with `MIT`, update `THIRD_PARTY_NOTICES.md` verbatim notices, and build cleanly with `--locked`.
    - Never bundle `Everything.exe`, `Everything*.dll`, `Everything.db`, or non-MIT artifacts into the repository or release packages.
 4. **Upstream Respect & Attribution**
-   - Preserve original MIT copyright headers attributing **Özer Güzel (`gelenmedya`)**.
-   - Keep general bug fixes small, atomic, and well-tested so broadly applicable fixes can also be proposed upstream cleanly.
+   - Preserve original MIT copyright headers attributing **Özer Güzel (`gelenmedya`)** alongside **Ahmed Ammar (`@byahmadammar`)**.
+   - Keep general bug fixes small, atomic, and well-tested so broadly applicable fixes can also be contributed upstream cleanly.
 
 ---
 
 ## Pull Request Checklist
 
-- [ ] Code compiles cleanly with `cargo check --locked` and `cargo clippy --locked` with zero broken tests.
+- [ ] Code compiles cleanly with `cargo check --workspace --tests --locked` with zero broken tests.
 - [ ] Focused regression test added for every bug fix or security boundary change.
 - [ ] Verified inside an isolated **Windows Sandbox** session with synthetic English, Arabic/RTL, and Unicode filenames.
 - [ ] Zero personal host paths, usernames, machine names, tokens, or secrets committed in source, tests, or documentation.

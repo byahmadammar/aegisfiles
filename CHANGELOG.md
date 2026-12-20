@@ -1,10 +1,16 @@
-# Changelog — RustyFiles Community Enhanced
+# Changelog — AegisFiles
 
-All notable security, data-integrity, privacy, search, localization, and usability changes in **RustyFiles Community Enhanced** relative to upstream [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) are documented in this file.
+All notable security, data-integrity, privacy, search, localization, and usability changes in **AegisFiles** (standalone hardened Portable distribution built on [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles)) are documented in this file.
 
 ---
 
-## [v1.3.1-ce.1] — 2026-12-19 — GitHub Stable Release (Hardened Portable Edition — v1.3.1-ce.1)
+## [v1.3.1] — 2026-12-21 — AegisFiles v1.3.1 (Standalone Hardened Portable Release)
+
+- **Standalone Flagship Launch (`byahmadammar/aegisfiles`)**: Packaged the verified `df0f81d00c74e5818a016da920c8628f7d57911c` (`tree 3f5a4363225a8a40bf05c7b2a4778b5d27d2bacd`) release binaries byte-for-byte as **`AegisFiles-v1.3.1-win-x64-Portable.zip`** with `Launch_AegisFiles_Portable.cmd`, dual-copyright MIT `LICENSE` (`Özer Güzel / gelenmedya` & `Ahmed Ammar / @byahmadammar`), `14/14` bundled MPL-2.0 `.crate` corresponding sources, `34/34` `SHA256.txt` verification, `0` PII, and Microsoft Defender `exit 0`.
+
+---
+
+## [v1.3.1-ce.1] — 2026-12-19 — Hardened Stable Portable Baseline (`df0f81d0`)
 
 Unsigned Windows x64 **Hardened Stable Portable Edition** rebased directly onto official upstream **`gelenmedya/rustyfiles` `v1.3.1`** (`cf1e6f4d2c095ae1126db73103535cc452da8bcd`). Exact tested commit/tree SHA, binary digests, `rustc` version, `Cargo.lock` SHA-256, and dynamic license inventory counts are recorded in `BUILD_MANIFEST.json` and `SHA256.txt`.
 
