@@ -75,7 +75,8 @@ $d="$HOME\Tools\AegisFiles"; New-Item -ItemType Directory $d -Force|Out-Null; $u
 ### Or Install via Scoop (Automatic SHA-256 Verification & Persistent `data\`)
 
 ```powershell
-scoop install https://raw.githubusercontent.com/byahmadammar/aegisfiles/main/packaging/scoop/aegisfiles.json
+scoop bucket add byahmadammar https://github.com/byahmadammar/scoop-bucket
+scoop install aegisfiles
 ```
 
 > **Unsigned Binary Notice (`Authenticode: NotSigned`):**  
