@@ -44,15 +44,16 @@ fn kinds_of(word: &str) -> &'static [Category] {
         | "изображение"
         | "фото"
         | "صورة"
+        | "صوره"
         | "صور" => &[Image],
         "video" | "videos" | "movie" | "movies" | "film" | "filme" | "vídeo" | "видео"
         | "wideo" | "فيديو" | "أفلام" | "افلام" => &[Video],
         "music" | "audio" | "song" | "songs" | "sound" | "müzik" | "muzik" | "ses" | "şarkı"
         | "musik" | "música" | "musica" | "musique" | "muziek" | "muzyka" | "музыка" | "صوت"
-        | "صوتيات" | "موسيقى" => &[Audio],
+        | "صوتيات" | "موسيقى" | "موسيقي" => &[Audio],
         "document" | "documents" | "doc" | "docs" | "belge" | "belgeler" | "doküman"
         | "dokument" | "dokumente" | "documento" | "documentos" | "документ" | "مستند"
-        | "مستندات" | "وثيقة" | "وثائق" => &[Document, Spreadsheet, Pdf, Text],
+        | "مستندات" | "وثيقة" | "وثيقه" | "وثائق" => &[Document, Spreadsheet, Pdf, Text],
         "archive" | "archives" | "zip" | "compressed" | "arşiv" | "arsiv" | "archiv"
         | "archivo" | "arquivo" | "архив" | "أرشيف" | "ارشيف" | "مضغوط" => {
             &[Archive]
@@ -61,7 +62,8 @@ fn kinds_of(word: &str) -> &'static [Category] {
         | "programa" | "программа" | "تطبيق" | "تطبيقات" | "برنامج" | "برامج" => {
             &[Executable]
         }
-        "code" | "kod" | "código" | "codigo" | "код" | "كود" | "برمجة" | "شفرة" => {
+        "code" | "kod" | "código" | "codigo" | "код" | "كود" | "برمجة" | "برمجه" | "شفرة"
+        | "شفره" => {
             &[Code]
         }
         "text" | "txt" | "metin" | "texto" | "texte" | "текст" | "نص" | "نصوص" => {
@@ -76,13 +78,19 @@ fn kinds_of(word: &str) -> &'static [Category] {
 
 /// `key:value` or `key:=value` with a key of [`KEYS`] and a value that names a kind: its extensions.
 fn kind_word(word: &str) -> Option<Vec<&'static str>> {
-    let (key, value) = word.split_once(':')?;
-    let key = key.to_lowercase();
-    if !KEYS.contains(&key.as_str()) {
+    let (raw_key, raw_value) = word.split_once(':')?;
+    let key = raw_key.to_lowercase();
+    let key_norm = rf_core::entry::normalize_arabic_search(raw_key);
+    if !KEYS.contains(&key.as_str()) && !KEYS.contains(&key_norm.as_str()) {
         return None;
     }
-    let value = value.trim_start_matches('=').to_lowercase();
-    let kinds = kinds_of(&value);
+    let val_raw = raw_value.trim_start_matches('=');
+    let value = val_raw.to_lowercase();
+    let mut kinds = kinds_of(&value);
+    if kinds.is_empty() {
+        let value_norm = rf_core::entry::normalize_arabic_search(val_raw);
+        kinds = kinds_of(&value_norm);
+    }
     if kinds.is_empty() {
         return None;
     }
@@ -168,6 +176,20 @@ mod tests {
             ev.starts_with("ext:mp4;mov;") && ev.contains(";mkv") && ev.ends_with(" تقرير"),
             "{ev}"
         );
+        // Arabic spelling variants (taa marbuta/heh, alef maksura/yeh, diacritics on key/value).
+        for (q, sample_ext) in [
+            ("نوع:صوره", "a.jpg"),
+            ("نوع:وثيقه", "a.pdf"),
+            ("نوع:موسيقي", "a.mp3"),
+            ("نَوع:فيديو", "a.mp4"),
+            ("نوع:=أرشيف", "a.zip"),
+        ] {
+            let f = rf_core::namefilter::parse(&expand(q));
+            assert!(
+                f.name.is_empty() && f.ext_ok(sample_ext),
+                "expected Arabic kind query {q:?} to match {sample_ext}"
+            );
+        }
     }
 
     #[test]

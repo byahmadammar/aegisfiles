@@ -14,10 +14,11 @@ pub fn has_bidi_override(text: &str) -> bool {
     text.chars().any(|c| matches!(c, '\u{202A}'..='\u{202E}'))
 }
 
-/// Detects potentially deceptive BiDi override/embedding characters (including `U+202E` RLO)
-/// or unbalanced BiDi isolate controls (`U+2066`..=`U+2069`) in a raw filename on disk.
+/// Detects potentially deceptive BiDi override/embedding characters (including `U+202E` RLO),
+/// invisible Arabic Letter Mark (`U+061C`), or unbalanced BiDi isolate controls (`U+2066`..=`U+2069`)
+/// in a raw filename on disk.
 pub fn has_bidi_override_spoof(text: &str) -> bool {
-    if has_bidi_override(text) {
+    if has_bidi_override(text) || text.contains('\u{061C}') {
         return true;
     }
     let mut depth = 0i32;
@@ -41,7 +42,16 @@ pub fn has_bidi_override_spoof(text: &str) -> bool {
 pub fn bidi_spoof_warning_text(name: &str, rtl_ui: bool) -> String {
     let real: String = name
         .chars()
-        .filter(|c| !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+            )
+        })
         .collect();
     if rtl_ui {
         format!(
@@ -237,11 +247,30 @@ fn split_filename_ext(name: &str) -> (&str, &str) {
 ///    multi-word Arabic stems in true RTL order while locking `_2026.txt` / `_v1.2.2_Final.pdf`
 ///    and the `.ext` dot at the trailing end without dot-flipping (`txt.2026`) or buried `.pdf_`.
 pub fn display_filename(name: &str) -> String {
-    let clean = sanitize_bidi_overrides(name);
+    let needs_strip = name.chars().any(|c| {
+        matches!(
+            c,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}'
+        )
+    });
+    let clean: std::borrow::Cow<'_, str> = if needs_strip {
+        std::borrow::Cow::Owned(
+            name.chars()
+                .filter(|c| {
+                    !matches!(
+                        *c,
+                        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}'
+                    )
+                })
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    };
     if !has_rtl(&clean) {
         return clean.into_owned();
     }
-    let trimmed = clean.trim_matches(['\u{200E}', '\u{200F}', '\u{2066}', '\u{2067}', '\u{2069}']);
+    let trimmed = clean.trim_matches(['\u{200E}', '\u{200F}']);
     if !has_rtl(trimmed) {
         return trimmed.to_string();
     }
@@ -1139,5 +1168,14 @@ mod tests {
             vis_split.ends_with(".7z.001"),
             "split archive extension must stay LTR at end: {vis_split:?}"
         );
+
+        // Interior BiDi isolates and ALM (U+061C) must be stripped from displayed filenames and warnings.
+        let iso_spoof = "invoice_\u{2067}fdp.exe\u{2069}";
+        assert_eq!(display_filename(iso_spoof), "invoice_fdp.exe");
+        let alm_spoof = "report\u{061C}fdp.exe";
+        assert!(has_bidi_override_spoof(alm_spoof));
+        assert_eq!(display_filename(alm_spoof), "reportfdp.exe");
+        assert!(bidi_spoof_warning_text(alm_spoof, false).contains("reportfdp.exe"));
+        assert!(!bidi_spoof_warning_text("a\u{200F}\u{200E}b.exe", false).contains('\u{200F}'));
     }
 }

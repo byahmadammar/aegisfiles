@@ -1352,6 +1352,17 @@ unsafe extern "system" {
         cchfilepath: u32,
         dwflags: u32,
     ) -> u32;
+    fn GetLongPathNameW(
+        lpszshortpath: *const u16,
+        lpszlongpath: *mut u16,
+        cchbuffer: u32,
+    ) -> u32;
+    #[cfg(test)]
+    fn GetShortPathNameW(
+        lpszlongpath: *const u16,
+        lpszshortpath: *mut u16,
+        cchbuffer: u32,
+    ) -> u32;
     fn QueryDosDeviceW(lpdevicename: *const u16, lptargetpath: *mut u16, ucchmax: u32) -> u32;
 }
 
@@ -1766,7 +1777,65 @@ fn final_dos_path_of_handle(file: &std::fs::File) -> Option<PathBuf> {
     normalize_strict_local_path(Path::new(&s))
 }
 
+/// Expands Windows 8.3 short path components (such as `C:\Users\RUNNER~1\...` on Windows CI
+/// runners) into their on-disk long names WITHOUT resolving symlinks or NTFS junctions, so
+/// comparing against [`final_dos_path_of_handle`] still rejects any reparse redirect while
+/// accepting legitimate 8.3 scope roots.
+fn long_dos_path_of(p: &Path) -> Option<PathBuf> {
+    let probe = to_long_path_aware(p);
+    let wide_in = wide(&probe);
+    let mut buf = vec![0u16; 512];
+    note_fs_probe();
+    let mut len = unsafe {
+        GetLongPathNameW(wide_in.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
+    };
+    if len == 0 {
+        return None;
+    }
+    if (len as usize) >= buf.len() {
+        buf.resize(len as usize + 2, 0);
+        len = unsafe {
+            GetLongPathNameW(wide_in.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
+        };
+        if len == 0 || (len as usize) >= buf.len() {
+            return None;
+        }
+    }
+    let s = String::from_utf16(&buf[..len as usize]).ok()?;
+    normalize_strict_local_path(Path::new(&s))
+}
+
 const MAX_REPARSE_DEPTH: u8 = 8;
+
+/// Resolves and verifies a non-reparse, caller-listable `clean_scope_root` handle once per page
+/// (avoiding repeating 3 kernel syscalls per hit while keeping per-page ACL/reparse freshness).
+fn resolve_verified_scope_root(clean_sr: &Path) -> Option<PathBuf> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let sr_probe = to_long_path_aware(clean_sr);
+    note_fs_probe();
+    let sr_handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&sr_probe)
+        .ok()?;
+    let sr_meta = sr_handle.metadata().ok()?;
+    if !sr_meta.is_dir() || (sr_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return None;
+    }
+    let resolved_sr = final_dos_path_of_handle(&sr_handle)?;
+    let expected_sr = long_dos_path_of(clean_sr)?;
+    if dir_key_lower(&resolved_sr) != dir_key_lower(&expected_sr) {
+        return None;
+    }
+    Some(resolved_sr)
+}
 
 /// Validates non-reparse visible ancestor enumeration (`FILE_LIST_DIRECTORY`) and intended object
 /// access (`FILE_READ_DATA` for files, `FILE_LIST_DIRECTORY` for folders) under the caller's token,
@@ -1776,12 +1845,13 @@ fn authorize_and_stat_candidate(
     clean_scope_root: Option<&Path>,
     dir_cache: Option<&Mutex<HashMap<String, bool>>>,
 ) -> Option<(PathBuf, String, std::fs::Metadata)> {
-    authorize_and_stat_candidate_bounded(clean_candidate, clean_scope_root, dir_cache, 0)
+    authorize_and_stat_candidate_bounded(clean_candidate, clean_scope_root, None, dir_cache, 0)
 }
 
 fn authorize_and_stat_candidate_bounded(
     clean_candidate: &Path,
     clean_scope_root: Option<&Path>,
+    pre_resolved_scope: Option<&Path>,
     dir_cache: Option<&Mutex<HashMap<String, bool>>>,
     depth: u8,
 ) -> Option<(PathBuf, String, std::fs::Metadata)> {
@@ -1826,24 +1896,10 @@ fn authorize_and_stat_candidate_bounded(
     // Resolve canonical scope root (safe because every ancestor from `X:\` to `sr.parent()` just
     // passed non-reparse `FILE_LIST_DIRECTORY` checks, and `sr` itself is opened with
     // `FILE_FLAG_OPEN_REPARSE_POINT` and verified non-reparse + identity-consistent).
-    let canonical_scope = if let Some(sr) = clean_scope_root {
-        let sr_probe = to_long_path_aware(sr);
-        note_fs_probe();
-        let sr_handle = std::fs::OpenOptions::new()
-            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
-            .share_mode(7)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&sr_probe)
-            .ok()?;
-        let sr_meta = sr_handle.metadata().ok()?;
-        if !sr_meta.is_dir() || (sr_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return None;
-        }
-        let resolved_sr = final_dos_path_of_handle(&sr_handle)?;
-        if dir_key_lower(&resolved_sr) != dir_key_lower(sr) {
-            return None;
-        }
-        resolved_sr
+    let canonical_scope = if let Some(resolved) = pre_resolved_scope {
+        resolved.to_path_buf()
+    } else if let Some(sr) = clean_scope_root {
+        resolve_verified_scope_root(sr)?
     } else {
         drive_anchor
     };
@@ -1861,7 +1917,9 @@ fn authorize_and_stat_candidate_bounded(
         note_fs_probe();
         let link_target = std::fs::read_link(&probe).ok()?;
         let resolved_target = if link_target.is_relative() {
-            clean_candidate.parent()?.join(link_target)
+            let parent = clean_candidate.parent()?;
+            let long_parent = long_dos_path_of(parent).unwrap_or_else(|| parent.to_path_buf());
+            long_parent.join(link_target)
         } else {
             link_target
         };
@@ -1870,6 +1928,7 @@ fn authorize_and_stat_candidate_bounded(
         // Recursively authorize the target itself with bounded `MAX_REPARSE_DEPTH` (preventing reparse cycles and chained escapes)
         let (final_target, _, target_meta) = authorize_and_stat_candidate_bounded(
             &clean_target,
+            Some(&canonical_scope),
             Some(&canonical_scope),
             dir_cache,
             depth + 1,
@@ -2083,9 +2142,30 @@ pub fn revalidate_path_for_action(
 /// 3. Caller-token intended object access (`FILE_READ_DATA` for files, `FILE_LIST_DIRECTORY` for folders).
 /// 4. Consistency with filesystem filename and directory/file kind, building `Entry` strictly from
 ///    filesystem-verified metadata (never leaking unverified IPC sizes, names, or flags).
+#[cfg(test)]
 fn validate_and_build_hit_scoped(
     item: RawItem,
     scope_root: Option<&Path>,
+    include_hidden: bool,
+    dir_cache: Option<&Mutex<HashMap<String, bool>>>,
+) -> Option<SearchHit> {
+    let clean_scope = match scope_root.filter(|p| !p.as_os_str().is_empty()) {
+        Some(sr) => Some(normalize_strict_local_path(sr)?),
+        None => None,
+    };
+    validate_and_build_hit_pre_resolved(
+        item,
+        clean_scope.as_deref(),
+        None,
+        include_hidden,
+        dir_cache,
+    )
+}
+
+fn validate_and_build_hit_pre_resolved(
+    item: RawItem,
+    clean_scope: Option<&Path>,
+    pre_resolved_scope: Option<&Path>,
     include_hidden: bool,
     dir_cache: Option<&Mutex<HashMap<String, bool>>>,
 ) -> Option<SearchHit> {
@@ -2112,14 +2192,20 @@ fn validate_and_build_hit_scoped(
     };
 
     // Pre-I/O lexical & scope policy check — zero filesystem/network calls occur if this returns None!
-    let clean_candidate = validate_candidate_path_policy(&full, scope_root)?;
-    let clean_scope = match scope_root.filter(|p| !p.as_os_str().is_empty()) {
-        Some(sr) => Some(normalize_strict_local_path(sr)?),
-        None => None,
-    };
+    let clean_candidate = normalize_strict_local_path(&full)?;
+    if let Some(sr) = clean_scope
+        && !lexical_within_scope(&clean_candidate, sr)
+    {
+        return None;
+    }
 
-    let (verified_path, actual_name, meta) =
-        authorize_and_stat_candidate(&clean_candidate, clean_scope.as_deref(), dir_cache)?;
+    let (verified_path, actual_name, meta) = authorize_and_stat_candidate_bounded(
+        &clean_candidate,
+        clean_scope,
+        pre_resolved_scope,
+        dir_cache,
+        0,
+    )?;
 
     // Reject stale or mismatched IPC filename (including 8.3 short-name mismatch against actual disk entry)
     if !item.name.is_empty() && actual_name.to_lowercase() != item.name.to_lowercase() {
@@ -2752,8 +2838,9 @@ where
     BatchValidation::Hits(out)
 }
 
-/// Validates a single IPC page with a fresh per-page directory visibility cache so no cached
-/// `allow` decision can ever outlive a permission or reparse-point change between pages (`B02-04`).
+/// Validates a single IPC page with a fresh per-page directory visibility cache and per-page
+/// verified scope root so no cached `allow` decision can ever outlive a permission or
+/// reparse-point change between pages (`B02-04`).
 fn validate_page_batch(
     items: Vec<RawItem>,
     scope_root: Option<&Path>,
@@ -2761,10 +2848,25 @@ fn validate_page_batch(
     cancel: &(dyn Fn() -> bool + Sync),
 ) -> BatchValidation {
     let page_dir_cache: Mutex<HashMap<String, bool>> = Mutex::new(HashMap::new());
+    let clean_scope = match scope_root.filter(|p| !p.as_os_str().is_empty()) {
+        Some(sr) => match normalize_strict_local_path(sr) {
+            Some(c) => Some(c),
+            None => return BatchValidation::Hits(Vec::new()),
+        },
+        None => None,
+    };
+    let resolved_scope = match clean_scope.as_deref() {
+        Some(sr) => match resolve_verified_scope_root(sr) {
+            Some(r) => Some(r),
+            None => return BatchValidation::Hits(Vec::new()),
+        },
+        None => None,
+    };
     validate_items_parallel(items, cancel, |it| {
-        Ok(validate_and_build_hit_scoped(
+        Ok(validate_and_build_hit_pre_resolved(
             it,
-            scope_root,
+            clean_scope.as_deref(),
+            resolved_scope.as_deref(),
             include_hidden,
             Some(&page_dir_cache),
         ))
@@ -2920,7 +3022,7 @@ fn token_has_explicit_regex(token: &str) -> bool {
     }
     for i in 0..=(bytes.len() - needle.len()) {
         if &bytes[i..i + needle.len()] == needle
-            && (i == 0 || matches!(bytes[i - 1], b':' | b'(' | b'!' | b'|'))
+            && (i == 0 || matches!(bytes[i - 1], b':' | b'(' | b'<' | b'!' | b'|'))
         {
             return true;
         }
@@ -2938,13 +3040,16 @@ fn looks_like_scope_path(inner: &str) -> bool {
 fn expand_arabic_chars_to_regex(input: &str, collapse_ws_to_regex: bool) -> Option<String> {
     const MARK_CLASS: &str =
         "[\u{0640}\u{0610}-\u{061A}\u{064B}-\u{065F}\u{0670}\u{06D6}-\u{06ED}]*";
-    if !has_arabic_codepoint(input) {
+    const MAX_ARABIC_REGEX_BYTES: usize = 8192;
+    let normalized = rf_core::entry::nfc_cow(input);
+    if !has_arabic_codepoint(&normalized) {
         return None;
     }
-    let mut out = String::with_capacity(input.len() * 4);
+    let mut out = String::with_capacity(normalized.len() * 4);
     let mut emitted = false;
     let mut prev_ws = false;
-    for ch in input.chars() {
+    let mut prev_star = false;
+    for ch in normalized.chars() {
         if is_arabic_diacritic_or_tatweel(ch) || ch == '"' {
             continue;
         }
@@ -2952,14 +3057,35 @@ fn expand_arabic_chars_to_regex(input: &str, collapse_ws_to_regex: bool) -> Opti
             if emitted && !prev_ws {
                 out.push_str(r"\s+");
                 prev_ws = true;
+                prev_star = false;
             }
             continue;
         }
         prev_ws = false;
+        if ch == '*' {
+            if !prev_star {
+                out.push_str(".*");
+                prev_star = true;
+                emitted = true;
+            }
+            if out.len() > MAX_ARABIC_REGEX_BYTES {
+                return None;
+            }
+            continue;
+        }
+        prev_star = false;
         emitted = true;
         match ch {
             'ا' | 'أ' | 'إ' | 'آ' | '\u{0671}' => {
                 out.push_str("[اأإآ\u{0671}]");
+                out.push_str(MARK_CLASS);
+            }
+            'ؤ' => {
+                out.push_str("(?:ؤ|و\u{0654})");
+                out.push_str(MARK_CLASS);
+            }
+            'ئ' => {
+                out.push_str("(?:ئ|ي\u{0654})");
                 out.push_str(MARK_CLASS);
             }
             'ة' | 'ه' => {
@@ -2978,13 +3104,15 @@ fn expand_arabic_chars_to_regex(input: &str, collapse_ws_to_regex: bool) -> Opti
                 out.push(c);
                 out.push_str(MARK_CLASS);
             }
-            '*' => out.push_str(".*"),
             '?' => out.push('.'),
             '.' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '\\' | '|' => {
                 out.push('\\');
                 out.push(ch);
             }
             c => out.push(c),
+        }
+        if out.len() > MAX_ARABIC_REGEX_BYTES {
+            return None;
         }
     }
     if prev_ws && out.ends_with(r"\s+") {
@@ -3006,30 +3134,52 @@ fn expand_plain_segment(segment: &str) -> (String, bool) {
         None => ("", segment),
     };
     if let Some(colon) = rest.find(':') {
-        let op_lower = rest[..colon].to_ascii_lowercase();
+        let op_raw = &rest[..colon];
+        let op_lower = op_raw.to_ascii_lowercase();
         let val = &rest[colon + 1..];
-        if op_lower == "path" && has_arabic_codepoint(val) {
-            if let Some(rx) = expand_arabic_token_to_regex(val) {
-                return (format!("{neg}path:{rx}"), true);
-            }
+        if !val.is_empty()
+            && matches!(
+                op_lower.as_str(),
+                "path"
+                    | "nopath"
+                    | "folder"
+                    | "file"
+                    | "stem"
+                    | "startwith"
+                    | "endwith"
+                    | "exact"
+            )
+            && has_arabic_codepoint(val)
+            && let Some(rx) = expand_arabic_token_to_regex(val)
+        {
+            return (format!("{neg}{op_raw}:{rx}"), true);
         }
-        // Preserve all other operators (`ext:`, `size:`, `dm:`, `folder:`, `file:`, etc.).
+        // Preserve all other operators (`ext:`, `size:`, `dm:`, empty `folder:`/`file:`, etc.).
         return (segment.to_string(), false);
     }
     if let Some(rx) = expand_arabic_token_to_regex(rest) {
-        (format!("{neg}{rx}"), true)
+        if rest.contains(['\\', '/']) {
+            // Unquoted Arabic path segments need `path:` so Everything matches across directory separators.
+            (format!("{neg}path:{rx}"), true)
+        } else {
+            (format!("{neg}{rx}"), true)
+        }
     } else {
         (segment.to_string(), false)
     }
 }
 
 fn expand_token_with_grouping(token: &str) -> (String, bool) {
-    // Split on grouping/boolean delimiters `(`, `)`, `|` outside quotes while preserving them verbatim.
+    // Everything 1.4/1.5 uses `< ... >` for grouping and `|` for OR; only treat `(` / `)` as
+    // grouping delimiters when paired with `|` so literal filename parentheses like `تقرير(2).pdf`
+    // remain escaped inside the single regex instead of being split.
+    let split_parens = token.contains('|');
     let mut out = String::with_capacity(token.len() * 2);
     let mut expanded_any = false;
     let mut seg_start = 0;
     for (idx, ch) in token.char_indices() {
-        if matches!(ch, '(' | ')' | '|') {
+        let is_delim = matches!(ch, '<' | '>' | '|') || (split_parens && matches!(ch, '(' | ')'));
+        if is_delim {
             if idx > seg_start {
                 let (seg, exp) = expand_plain_segment(&token[seg_start..idx]);
                 out.push_str(&seg);
@@ -3115,6 +3265,33 @@ pub fn search_stream(
     cancel: &(dyn Fn() -> bool + Sync),
     on_batch: &mut dyn FnMut(Vec<SearchHit>),
 ) -> SearchOutcome {
+    search_stream_with_extra_flags(
+        raw_query,
+        scope_root,
+        filters,
+        0,
+        sort_key,
+        sort_desc,
+        include_hidden,
+        max_results,
+        cancel,
+        on_batch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_stream_with_extra_flags(
+    raw_query: &str,
+    scope_root: Option<&Path>,
+    filters: &SearchFilters,
+    extra_flags: u32,
+    sort_key: SortKey,
+    sort_desc: bool,
+    include_hidden: bool,
+    max_results: usize,
+    cancel: &(dyn Fn() -> bool + Sync),
+    on_batch: &mut dyn FnMut(Vec<SearchHit>),
+) -> SearchOutcome {
     if let Some(reason) = detect_unsupported_everything_syntax(raw_query, filters) {
         return SearchOutcome::UnsupportedSyntax(reason);
     }
@@ -3135,7 +3312,7 @@ pub fn search_stream(
     }
     let formatted = build_query(raw_query, scope_root, filters);
     let (formatted, arabic_expanded) = expand_arabic_query_for_everything_ipc(&formatted, filters);
-    let mut search_flags = if arabic_expanded { 0 } else { MATCHDIACRITICS };
+    let mut search_flags = (if arabic_expanded { 0 } else { MATCHDIACRITICS }) | extra_flags;
     if filters.match_case {
         search_flags |= MATCHCASE;
     }
@@ -3241,12 +3418,13 @@ pub fn search_with_hidden(
         return Vec::new();
     }
     let cap = max.min(500);
-    let (expr, _flags) = build_search_expr(trimmed, dirs_only);
+    let (expr, flags) = build_search_expr(trimmed, dirs_only);
     let mut hits: Vec<(PathBuf, bool)> = Vec::new();
-    let _ = search_stream(
+    let _ = search_stream_with_extra_flags(
         &expr,
         None,
         &SearchFilters::default(),
+        flags & MATCHPATH,
         SortKey::Path,
         false,
         include_hidden,
@@ -5864,11 +6042,139 @@ mod tests {
         assert!(!exp);
         assert_eq!(q, "\u{0640}\u{064E}");
 
+        // Everything 1.4/1.5 `< | >` grouping, literal filename parens, NFD/hamza, operators, and `*` collapse.
+        let (q_angle, exp_angle) =
+            expand_arabic_query_for_everything_ipc("<تقرير|خطة>", &defaults);
+        assert!(exp_angle && q_angle.starts_with(r#"<regex:""#) && q_angle.ends_with(r#"">"#), "{q_angle}");
+        let (q_parens, exp_parens) =
+            expand_arabic_query_for_everything_ipc("تقرير(2).pdf", &defaults);
+        assert!(exp_parens && q_parens.contains(r#"\(2\)\.pdf"#), "literal parens must stay escaped: {q_parens}");
+        let (q_nfd, exp_nfd) =
+            expand_arabic_query_for_everything_ipc("ت\u{0627}\u{0654}مين مسؤول رئيس", &defaults);
+        assert!(
+            exp_nfd && q_nfd.contains("[اأإآ\u{0671}]") && q_nfd.contains("(?:ؤ|و\u{0654})") && q_nfd.contains("(?:ئ|ي\u{0654})"),
+            "{q_nfd}"
+        );
+        let (q_op, exp_op) =
+            expand_arabic_query_for_everything_ipc(r#"folder:دراسه مجلد\تقرير****"#, &defaults);
+        assert!(
+            exp_op && q_op.contains(r#"folder:regex:""#) && q_op.contains(r#"path:regex:""#) && !q_op.contains(".*.*"),
+            "{q_op}"
+        );
+
         // `probe_ipc_health()` must never panic or spawn.
         let (avail, lat, detail) = probe_ipc_health();
         assert!(!detail.is_empty());
         if avail {
             assert!(lat.is_some());
         }
+    }
+
+    #[test]
+    fn short_8dot3_scope_path_authorizes_files_while_blocking_reparse_and_short_leaf_spoof() {
+        fn short_dos_path_of(p: &Path) -> Option<PathBuf> {
+            let wide_in = wide(p);
+            let mut buf = vec![0u16; 512];
+            let len = unsafe {
+                GetShortPathNameW(wide_in.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
+            };
+            if len == 0 || (len as usize) >= buf.len() {
+                return None;
+            }
+            Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "rf_ev_short_scope_long_dir_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_backing = base.join("long_real_backing_folder");
+        let scope = real_backing.join("scope_root_long_name");
+        let arabic_sub = scope.join("مجلد_عربي_مصرح");
+        std::fs::create_dir_all(&arabic_sub).unwrap();
+        let long_file = arabic_sub.join("document_with_long_name_2026.txt");
+        std::fs::write(&long_file, b"8DOT3-SAFE-OK").unwrap();
+
+        let short_scope = short_dos_path_of(&scope).expect("GetShortPathNameW scope");
+        let short_sub = short_dos_path_of(&arabic_sub).expect("GetShortPathNameW sub");
+        let short_file_under_short_scope = short_sub.join("document_with_long_name_2026.txt");
+
+        // 1. Authorized file reached through a legitimate 8.3 short scope root (like `C:\Users\RUNNER~1\...`) MUST pass.
+        assert!(
+            revalidate_path_for_action(&short_file_under_short_scope, Some(&short_scope)).is_ok(),
+            "legitimate 8.3 scope root must authorize file: scope={} file={}",
+            short_scope.display(),
+            short_file_under_short_scope.display()
+        );
+        let hit = validate_and_build_hit_scoped(
+            RawItem {
+                is_folder: false,
+                name: "document_with_long_name_2026.txt".into(),
+                path: short_sub.to_string_lossy().into_owned(),
+                full_path: String::new(),
+                size: Some(999),
+                created_ft: None,
+                modified_ft: None,
+                attributes: Some(0x20),
+            },
+            Some(&short_scope),
+            false,
+            None,
+        )
+        .expect("authorized file under 8.3 short scope must pass");
+        assert_eq!(hit.entry.size, 13);
+        assert_eq!(&*hit.entry.name, "document_with_long_name_2026.txt");
+
+        // 2. Spoofed 8.3 short LEAF filename in `item.name` MUST STILL be rejected when 8.3 aliases exist.
+        if let Some(short_full) = short_dos_path_of(&long_file)
+            && let Some(short_leaf) = short_full.file_name().and_then(|n| n.to_str())
+            && !short_leaf.eq_ignore_ascii_case("document_with_long_name_2026.txt")
+        {
+            assert!(
+                validate_and_build_hit_scoped(
+                    RawItem {
+                        is_folder: false,
+                        name: short_leaf.to_string(),
+                        path: short_sub.to_string_lossy().into_owned(),
+                        full_path: String::new(),
+                        size: Some(13),
+                        created_ft: None,
+                        modified_ft: None,
+                        attributes: Some(0x20),
+                    },
+                    Some(&short_scope),
+                    true,
+                    None,
+                )
+                .is_none(),
+                "spoofed 8.3 short leaf name ({short_leaf}) must still be rejected"
+            );
+        }
+
+        // 3. Intermediate NTFS junction under an 8.3 short ancestor MUST STILL be rejected.
+        let junc = base.join("long_above_redirect_junction");
+        let mk = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&real_backing)
+            .output()
+            .unwrap();
+        assert!(mk.status.success(), "mklink /J failed");
+        let junc_scope = short_dos_path_of(&junc.join("scope_root_long_name"))
+            .unwrap_or_else(|| junc.join("scope_root_long_name"));
+        let junc_file = junc_scope
+            .join("مجلد_عربي_مصرح")
+            .join("document_with_long_name_2026.txt");
+        assert!(
+            revalidate_path_for_action(&junc_file, Some(&junc_scope)).is_err(),
+            "NTFS junction under 8.3 short path must still be rejected"
+        );
+
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "rmdir"])
+            .arg(&junc)
+            .output();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

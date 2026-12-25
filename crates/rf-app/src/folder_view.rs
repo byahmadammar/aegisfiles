@@ -8461,12 +8461,19 @@ impl FolderView {
                     )
                     .into_iter()
                     .map(|line| {
+                        // Preserve trailing `…\u{200F}` produced by `cut_to_width` so the RTL
+                        // ellipsis stays on the visual left while still stripping spoof controls.
+                        let rendered = if let Some(prefix) = line.strip_suffix("…\u{200F}") {
+                            format!("\u{200F}{}…\u{200F}", crate::rtl::display_filename(prefix))
+                        } else {
+                            crate::rtl::display_filename(&line)
+                        };
                         div()
                             .w_full()
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .child(crate::rtl::display_filename(&line))
+                            .child(rendered)
                     }),
                 )
                 .into_any_element(),
@@ -8763,9 +8770,13 @@ impl FolderView {
                                     .child(crate::rtl::display_filename(stem)),
                             )
                             .when(!ext.is_empty(), |d| {
-                                d.child(div().flex_shrink_0().child(ext.to_string()))
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(crate::rtl::display_filename(ext)),
+                                )
                             })
-                            .when(crate::rtl::has_bidi_override(&e.name), |d| {
+                            .when(crate::rtl::has_bidi_override_spoof(&e.name), |d| {
                                 d.child(
                                     div()
                                         .ml_1()
@@ -11903,6 +11914,10 @@ impl FolderView {
                 cx.emit(FolderEvent::Picked(files));
             }
         } else {
+            let search_root = match self.location() {
+                Location::Search { root, .. } => Some(root.clone()),
+                _ => None,
+            };
             let mut in_archive = Vec::new();
             // plain files go to their programs together, as File Explorer hands a selection over (issue 1363: of several songs a
             // player that keeps one copy running took one or two, each having been started on its own)
@@ -11910,23 +11925,46 @@ impl FolderView {
             // several folders open in tabs of their own, behind this one (discussion 1869: Enter on them did nothing)
             let mut folders = Vec::new();
             for i in sel {
-                if self.entries[i as usize].is_dir() {
-                    folders.extend(self.path_of(i));
+                let Some(p) = self.path_of(i) else { continue };
+                if let Some(ref root) = search_root {
+                    let origin = self.search_origin_of_entry(i);
+                    if let Err(err) = authorize_folder_search_target(origin, &p, root) {
+                        log::warn!(
+                            "{}",
+                            format_redacted_search_warning("open_selected", origin, &err)
+                        );
+                        self.show_error(err.to_string(), cx);
+                        continue;
+                    }
+                }
+                let e = &self.entries[i as usize];
+                if e.is_dir() {
+                    folders.push(p);
                 } else {
-                    if let Some(p) = self.path_of(i) {
-                        if crate::nav_touch::may_hold_archive(&p)
-                            && !p.exists()
-                            && crate::archive_view::split(&p).is_some()
-                        {
-                            // extracted together, one Status Center entry
-                            in_archive.push(p);
-                        } else if rf_win::ftp::is_remote(&p) {
-                            // (an SFTP item is refused there with the read-only notice; given to the shell, its address would open
-                            // whatever program claims sftp:// links)
-                            open_in_background(p, cx);
+                    if crate::rtl::has_bidi_override_spoof(&e.name) {
+                        let rtl_ui = crate::i18n::is_rtl_active();
+                        let title = if rtl_ui {
+                            "تحذير أمني - BiDi/RLO"
                         } else {
-                            plain.push(p);
+                            "Security Warning - BiDi/RLO"
+                        };
+                        let body = crate::rtl::bidi_spoof_warning_text(&e.name, rtl_ui);
+                        if !rf_win::dialogs::confirm_warning_default_no(title, &body) {
+                            continue;
                         }
+                    }
+                    if crate::nav_touch::may_hold_archive(&p)
+                        && !p.exists()
+                        && crate::archive_view::split(&p).is_some()
+                    {
+                        // extracted together, one Status Center entry
+                        in_archive.push(p);
+                    } else if rf_win::ftp::is_remote(&p) {
+                        // (an SFTP item is refused there with the read-only notice; given to the shell, its address would open
+                        // whatever program claims sftp:// links)
+                        open_in_background(p, cx);
+                    } else {
+                        plain.push(p);
                     }
                 }
             }
@@ -13113,7 +13151,7 @@ impl FolderView {
                     && self
                         .path_of(ei)
                         .is_some_and(|p| crate::cut_marks::is_cut(&p)));
-            let has_bidi_spoof = crate::rtl::has_bidi_override(&e.name);
+            let has_bidi_spoof = crate::rtl::has_bidi_override_spoof(&e.name);
             let name: SharedString =
                 crate::rtl::display_filename(&self.row_label(e, ext, renamed.as_ref())).into();
             // a folder's row shows what is in it (Settings › "Show thumbnails"), a file's its icon
