@@ -8,6 +8,8 @@
 //! Nothing is shown and no window is touched (windows are only read): no window is created, no picker, no consent prompt. The border-free
 //! permission is only READ; when it is not Allowed the example says so and captures nothing.
 
+#[cfg(windows)]
+mod win_example {
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::BufWriter;
@@ -149,7 +151,7 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-fn main() {
+pub(super) fn main() {
     let Some(out) = std::env::args().nth(1) else {
         eprintln!("usage: glass_capture_check OUT.png");
         std::process::exit(2);
@@ -297,3 +299,12 @@ fn main() {
     }
     println!("RESULT: done, sessions closed");
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

@@ -72,9 +72,25 @@ fn unix_secs(t: Option<SystemTime>) -> Option<u32> {
         .and_then(|d| u32::try_from(d.as_secs()).ok())
 }
 
+/// Opens a regular source file without following symlinks or blocking on FIFOs (Unix).
+fn open_source_regular(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        crate::posix_fs::open_regular_nofollow_read(path)
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path)
+    }
+}
+
 /// Reads and compresses one file in memory (stored when Deflate doesn't help).
 fn pack(path: &Path, level: u32) -> Result<Packed> {
-    let raw = std::fs::read(path).with_context(|| {
+    let mut f = open_source_regular(path).with_context(|| {
+        crate::tr::tr("Dosya okunamadı: {path}").replace("{path}", &path.display().to_string())
+    })?;
+    let mut raw = Vec::new();
+    f.read_to_end(&mut raw).with_context(|| {
         crate::tr::tr("Dosya okunamadı: {path}").replace("{path}", &path.display().to_string())
     })?;
     pack_bytes(raw, level)
@@ -406,7 +422,7 @@ pub(crate) fn write(
                     pool.release(i);
                     ctx.done += w.size;
                 } else {
-                    let mut src = File::open(&item.path).with_context(|| {
+                    let mut src = open_source_regular(&item.path).with_context(|| {
                         crate::tr::tr("Dosya açılamadı: {path}")
                             .replace("{path}", &item.path.display().to_string())
                     })?;
@@ -739,7 +755,7 @@ pub(crate) fn write_aes(
 
 /// One file as a one-entry archive in memory, with a salt of its own; and the bytes read.
 fn seal(item: &Item, level: u32, password: &str) -> Result<(Vec<u8>, u64)> {
-    let src = File::open(&item.path).with_context(|| {
+    let src = open_source_regular(&item.path).with_context(|| {
         crate::tr::tr("Dosya açılamadı: {path}").replace("{path}", &item.path.display().to_string())
     })?;
     let mut zw = zip::ZipWriter::new(io::Cursor::new(Vec::new()));

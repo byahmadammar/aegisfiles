@@ -2562,7 +2562,7 @@ fn menu_tooltip(tip: impl Into<SharedString>, window: &mut Window, cx: &mut App)
 
 fn lucide_menu_icon(
     icon: L,
-    explorer_context: bool,
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] explorer_context: bool,
     original_icons: bool,
     tint: Option<Hsla>,
 ) -> AnyElement {

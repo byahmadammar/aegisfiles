@@ -3,13 +3,15 @@
 //! and prints the primary process' private bytes / working set / handles after every close.
 //! `cargo run --release -p rf-win --example window_leak -- <rustyfiles.exe> <folder> <windows>`
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use rf_win::bench::{post_close, process_memory, windows_of};
 
-fn main() -> anyhow::Result<()> {
+pub(super) fn main() -> anyhow::Result<()> {
     let mut a = std::env::args().skip(1);
     let exe = PathBuf::from(a.next().expect("rustyfiles.exe"));
     let folder = PathBuf::from(a.next().expect("folder"));
@@ -81,3 +83,12 @@ fn main() -> anyhow::Result<()> {
     let _ = primary.kill();
     Ok(())
 }
+}
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

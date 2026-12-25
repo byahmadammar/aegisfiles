@@ -13,6 +13,8 @@
 //!    makes the three formats from the made-up one, timing each (the real pixels never go to an encoder);
 //! 5. runs the clipboard writer's call order against a fake that only counts bytes: the real clipboard is not touched.
 
+#[cfg(windows)]
+mod win_example {
 use std::time::Instant;
 
 use rf_core::desktop::geom::Rect;
@@ -44,7 +46,7 @@ impl ClipApi for Counting {
     }
 }
 
-fn main() {
+pub(super) fn main() {
     let aware = rf_win::desktop::monitors::make_process_per_monitor_aware();
     println!("per-monitor aware: {aware}");
     let monitors = capture::monitors();
@@ -197,3 +199,12 @@ fn main() {
     );
     std::process::exit(if all_ok { 0 } else { 2 });
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

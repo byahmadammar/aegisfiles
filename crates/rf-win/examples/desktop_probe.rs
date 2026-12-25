@@ -7,6 +7,8 @@
 //!   cargo run -p rf-win --example desktop_probe              (about a second)
 //!   cargo run -p rf-win --example desktop_probe -- --render  (also decodes the wallpaper in memory and times it; writes nothing)
 
+#[cfg(windows)]
+mod win_example {
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -33,7 +35,7 @@ fn r(x: &Rect) -> String {
     format!("({}, {}, {}, {})", x.left, x.top, x.right, x.bottom)
 }
 
-fn main() {
+pub(super) fn main() {
     let render = std::env::args().any(|a| a == "--render");
     let aware = monitors::make_process_per_monitor_aware();
     let ms = monitors::list();
@@ -417,3 +419,12 @@ fn main() {
         Err(e) => println!("  could not import: {e} (after {:?})", t.elapsed()),
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

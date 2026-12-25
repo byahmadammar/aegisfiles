@@ -1866,6 +1866,7 @@ mod tests {
     }
 
     /// Issue 3765: Delete in the tree takes the folder the keyboard is on, and a drive's root is never taken.
+    #[cfg(windows)]
     #[test]
     fn tree_delete_takes_a_folder_and_never_a_drive_root() {
         use super::delete_target;
@@ -2101,6 +2102,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_watcher_names_become_folders_or_nothing() {
         let d = scratch("changes");

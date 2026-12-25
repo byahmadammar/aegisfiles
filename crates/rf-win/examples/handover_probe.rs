@@ -17,6 +17,8 @@
 //! What this does NOT show: GPUI itself. The quit's timing is a model (the numbers are arguments); that GPUI's quit is a queued
 //! task is read from its source (`quit` spawns a foreground task that calls PostQuitMessage).
 
+#[cfg(windows)]
+mod win_example {
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
@@ -378,7 +380,7 @@ fn run_scenario(
     row
 }
 
-fn main() {
+pub(super) fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // the private group: nothing of the user's (or of another test's) is in it
     // SAFETY: first thing in main, before any thread exists
@@ -542,3 +544,12 @@ fn main() {
         );
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

@@ -8,6 +8,8 @@
 //! frameless, the picture has the round corners and the shadow starts at its edge.
 //! The numbers it prints are the same facts without a screenshot.
 
+#[cfg(windows)]
+mod win_example {
 use std::time::{Duration, Instant};
 
 use rf_win::dock::layout::Rect;
@@ -36,7 +38,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-fn main() {
+pub(super) fn main() {
     let args: Vec<String> = std::env::args().collect();
     let frameless = match args.get(1).map(String::as_str) {
         Some("framed") => false,
@@ -124,3 +126,12 @@ fn main() {
         let _ = DestroyWindow(h);
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

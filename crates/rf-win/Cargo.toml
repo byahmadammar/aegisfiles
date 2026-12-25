@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 # (the portable copy takes the installed copy's settings without its tabs: portable.rs)
 toml.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "exr", "hdr", "dds", "pnm"] }
@@ -51,6 +51,6 @@ russh = { version = "0.66", default-features = false, features = ["ring", "ciphe
 russh-sftp = "4"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 # the glass_shot example reads and writes pictures
 png = "0.18"

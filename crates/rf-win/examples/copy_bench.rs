@@ -12,6 +12,8 @@
 //!
 //! Also prints what `rf_win::drives::disk_info` says about each drive (bus, model, seek penalty, NVMe host memory buffer).
 
+#[cfg(windows)]
+mod win_example {
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -192,7 +194,7 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
     v.get(v.len() / 2).copied()
 }
 
-fn main() {
+pub(super) fn main() {
     rf_win::shell::ensure_com();
     let runs: usize = arg("--runs").and_then(|s| s.parse().ok()).unwrap_or(3);
     let sets: Vec<String> = arg("--sets")
@@ -316,3 +318,12 @@ fn main() {
     .unwrap();
     println!("\nwritten: {}", path.display());
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

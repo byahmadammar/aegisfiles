@@ -119,16 +119,27 @@ pub struct VolumeReader {
     pos: u64,
 }
 
+fn open_archive_file(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        crate::posix_fs::open_regular_nonblock_read(path)
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path)
+    }
+}
+
 impl VolumeReader {
     pub fn open(paths: &[PathBuf]) -> io::Result<Self> {
         let mut parts = Vec::with_capacity(paths.len());
         let mut starts = Vec::with_capacity(paths.len());
         let mut total = 0u64;
         for p in paths {
-            let f = File::open(p)?;
+            let f = open_archive_file(p)?;
             let len = f.metadata()?.len();
             starts.push(total);
-            total += len;
+            total = total.saturating_add(len);
             parts.push((f, len));
         }
         Ok(VolumeReader {
@@ -181,15 +192,15 @@ pub fn open_source(path: &Path) -> io::Result<Box<dyn ReadSeek>> {
         let set = volume_set(path);
         return Ok(Box::new(VolumeReader::open(&set)?));
     }
-    Ok(Box::new(File::open(path)?))
+    Ok(Box::new(open_archive_file(path)?))
 }
 
 /// Total size of the archive on disk (sum of all parts for a split set).
 pub fn source_len(path: &Path) -> io::Result<u64> {
     if is_first_part(path) {
-        let mut t = 0;
+        let mut t = 0u64;
         for p in volume_set(path) {
-            t += std::fs::metadata(p)?.len();
+            t = t.saturating_add(std::fs::metadata(p)?.len());
         }
         return Ok(t);
     }
@@ -278,11 +289,21 @@ impl VolumeWriter {
                     id,
                 });
             } else {
-                // only the file made for the part: another file, or a link, may have been put at its name since
-                let file = File::options()
-                    .write(true)
-                    .open(&path)
-                    .map_err(|e| at_path(e, &path))?;
+                // only the file made for the part: another file, or a link/FIFO, may have been put at its name since
+                #[cfg(unix)]
+                let open_res = crate::posix_fs::open_regular_nofollow_write_existing(&path);
+                #[cfg(windows)]
+                let open_res = {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    const FILE_FLAG_OPEN_REPARSE_POINT_RAW: u32 = 0x0020_0000;
+                    File::options()
+                        .write(true)
+                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT_RAW)
+                        .open(&path)
+                };
+                #[cfg(not(any(windows, unix)))]
+                let open_res = File::options().write(true).open(&path);
+                let file = open_res.map_err(|e| at_path(e, &path))?;
                 if file_id(&file)? != self.parts[i].id {
                     return Err(io::Error::other(cannot_save(&path)));
                 }
@@ -314,7 +335,9 @@ impl VolumeWriter {
     /// meanwhile is not written over: that is an error, and the parts are removed.
     pub(crate) fn finish(mut self) -> io::Result<PathBuf> {
         for p in &mut self.parts {
-            p.file = None;
+            if let Some(f) = p.file.take() {
+                f.sync_all()?;
+            }
         }
         let names: Vec<(PathBuf, PathBuf)> = match self.parts.len() {
             1 => vec![(part_name(&self.path, 0, true), self.path.clone())],
@@ -329,7 +352,6 @@ impl VolumeWriter {
         };
         let mut renamed = 0;
         let mut rename_all = || -> io::Result<()> {
-            // a single part takes the archive's own name, found free at the start
             if names.len() > 1 {
                 if let Some((_, taken)) = names
                     .iter()
@@ -342,7 +364,7 @@ impl VolumeWriter {
                 }
             }
             for (from, to) in &names {
-                fs::rename(from, to).map_err(|e| at_path(e, to))?;
+                crate::rename_new(from, to).map_err(|e| at_path(e, to))?;
                 renamed += 1;
             }
             Ok(())
@@ -353,6 +375,8 @@ impl VolumeWriter {
             }
             return Err(e);
         }
+        #[cfg(unix)]
+        crate::posix_fs::fsync_parent_dir(&names[0].1);
         Ok(names[0].1.clone())
     }
 
@@ -603,6 +627,41 @@ mod tests {
             names_in(&dir),
             ["a.tar.001", "a.tar.004.part", "b.tar.001.part"]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redteam_part_reopen_rejects_symlink_and_fifo() {
+        let dir = tmp("reopen-redteam");
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"UNTOUCHED").unwrap();
+        let path = dir.join("a.zip");
+        let mut w = VolumeWriter::with_open_max(&path, 10, 1).unwrap();
+        w.write_all(&[1; 25]).unwrap();
+        let first = dir.join("a.zip.001.part");
+        fs::remove_file(&first).unwrap();
+        std::os::unix::fs::symlink(&victim, &first).unwrap();
+        w.seek(SeekFrom::Start(0)).unwrap();
+        assert!(w.write_all(b"PK").is_err(), "symlink swap must be rejected");
+        assert_eq!(fs::read(&victim).unwrap(), b"UNTOUCHED");
+
+        // Swap to FIFO -> must fail immediately via O_NONBLOCK without hanging!
+        fs::remove_file(&first).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&first)
+                .status()
+                .unwrap()
+                .success()
+        );
+        w.seek(SeekFrom::Start(0)).unwrap();
+        assert!(w.write_all(b"PK").is_err(), "FIFO swap must fail immediately");
+        assert!(
+            open_source(&first).is_err(),
+            "open_source must reject FIFO immediately without hanging"
+        );
+        w.discard();
         let _ = fs::remove_dir_all(&dir);
     }
 }

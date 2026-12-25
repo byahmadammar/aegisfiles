@@ -8,6 +8,7 @@
 //! and the entries of the volume's top folder. It reads only; it can be stopped with Ctrl+C at any time (the helper notices the closed
 //! pipe and stops reading). A bad letter, a network drive or a drive that is not NTFS gets an error from the helper, not a table.
 
+#[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(i) = args.iter().position(|a| a == "mft") {
@@ -48,6 +49,7 @@ fn main() {
 }
 
 /// `mft <letter>`: one request for a file table, with the numbers printed.
+#[cfg(windows)]
 fn probe_mft(letter: Option<&str>) {
     // the same strict reading the helper does: one capital letter, nothing else
     let Some(rf_elevate::Request::Mft(letter)) =
@@ -118,3 +120,6 @@ fn probe_mft(letter: Option<&str>) {
         ),
     }
 }
+
+#[cfg(not(windows))]
+fn main() {}

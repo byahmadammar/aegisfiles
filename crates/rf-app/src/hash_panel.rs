@@ -230,8 +230,16 @@ fn normalize(s: &str) -> String {
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
-        .to_lowercase();
+        .to_ascii_lowercase();
     t.strip_prefix("0x").map(str::to_string).unwrap_or(t)
+}
+
+/// Constant-time comparison between a computed lowercase hex digest and a normalized pasted digest.
+fn hashes_match(computed_lower_hex: &str, normalized_pasted: &str) -> bool {
+    !computed_lower_hex.is_empty()
+        && !normalized_pasted.is_empty()
+        && normalized_pasted.bytes().all(|b| b.is_ascii_hexdigit())
+        && rf_core::sec::ct_eq_bytes(computed_lower_hex.as_bytes(), normalized_pasted.as_bytes())
 }
 
 impl Render for HashPanel {
@@ -339,7 +347,7 @@ impl Render for HashPanel {
             let value = values.map(|v| v[i].to_string());
             let typed = normalize(&self.compare[i].read(cx).value());
             let verdict: Option<bool> = match (&value, typed.is_empty()) {
-                (Some(v), false) => Some(*v == typed),
+                (Some(v), false) => Some(hashes_match(v, &typed)),
                 _ => None,
             };
             let copied = self.copied == Some(i);
@@ -483,5 +491,27 @@ mod diff_tests {
             long,
             vec![(Some('a'), false), (Some('b'), false), (Some('z'), true)]
         );
+    }
+
+    #[test]
+    fn redteam_hash_panel_constant_time_compare_and_hex_validation() {
+        let sha = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+        assert!(super::hashes_match(sha, &super::normalize(sha)));
+        assert!(super::hashes_match(
+            sha,
+            &super::normalize(&format!("  0X{} \n", sha.to_ascii_uppercase()))
+        ));
+        assert!(!super::hashes_match(sha, ""));
+        assert!(!super::hashes_match("", ""));
+        assert!(!super::hashes_match(sha, &sha[..63]));
+        assert!(!super::hashes_match(sha, &format!("{sha}0")));
+        assert!(!super::hashes_match(
+            sha,
+            &format!("{}8", &sha[..63])
+        ));
+        assert!(!super::hashes_match(
+            sha,
+            &format!("{}g", &sha[..63])
+        ));
     }
 }

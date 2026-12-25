@@ -39,25 +39,137 @@ pub fn is_partial_download(name: &str) -> bool {
     PARTIAL_EXTS.contains(&ext)
 }
 
-/// A path as text for comparing: backslashes, no `\\?\` prefix, no trailing separator (except
-/// of a drive root), case and Turkish i-letters folded.
+/// A path as text for comparing: backslashes, no `\\?\` or `\\.\` prefix, lexical `.`/`..` and
+/// duplicate separators collapsed, trailing Win32 dots/spaces trimmed on segments, no trailing
+/// separator (except of a root), case and Turkish i-letters folded.
 pub fn norm(p: &Path) -> String {
-    let mut s = p.to_string_lossy().replace('/', "\\");
-    if let Some(r) = s.strip_prefix(r"\\?\UNC\") {
-        s = format!(r"\\{r}");
-    } else if let Some(r) = s.strip_prefix(r"\\?\") {
-        s = r.to_string();
+    let raw = p.to_string_lossy().replace('/', "\\");
+    let stripped: String = if let Some(rest) = strip_prefix_ascii_ci(&raw, r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = strip_prefix_ascii_ci(&raw, r"\\.\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = strip_prefix_ascii_ci(&raw, r"\??\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else if let Some(rest) = raw.strip_prefix(r"\\.\") {
+        rest.to_string()
+    } else if let Some(rest) = raw.strip_prefix(r"\??\") {
+        rest.to_string()
+    } else {
+        raw
+    };
+
+    enum Root {
+        DriveAbs(char),
+        DriveRel(char),
+        UnixRoot,
+        Relative,
     }
-    while s.len() > 3 && s.ends_with('\\') {
-        s.pop();
+
+    let b = stripped.as_bytes();
+    let (root, rest) = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let drive = b[0] as char;
+        if b.len() >= 3 && b[2] == b'\\' {
+            (Root::DriveAbs(drive), &stripped[3..])
+        } else {
+            (Root::DriveRel(drive), &stripped[2..])
+        }
+    } else if let Some(after) = stripped.strip_prefix(r"\\") {
+        let mut parts = after.split('\\').filter(|s| !s.is_empty());
+        let srv = parts.next().map(clean_seg).unwrap_or_default();
+        let share = parts.next().map(clean_seg);
+        let tail: Vec<&str> = parts.collect();
+        let normalized_tail = collapse_segments(tail.into_iter(), true);
+        let mut out = String::from(r"\\");
+        out.push_str(&srv);
+        if let Some(sh) = share {
+            out.push('\\');
+            out.push_str(&sh);
+        }
+        for seg in normalized_tail {
+            out.push('\\');
+            out.push_str(&seg);
+        }
+        return fold_case(&out);
+    } else if let Some(after) = stripped.strip_prefix('\\') {
+        (Root::UnixRoot, after)
+    } else {
+        (Root::Relative, stripped.as_str())
+    };
+
+    let rooted = matches!(root, Root::DriveAbs(_) | Root::UnixRoot);
+    let stack = collapse_segments(rest.split('\\').filter(|s| !s.is_empty()), rooted);
+
+    let mut out = String::with_capacity(stripped.len());
+    match root {
+        Root::DriveAbs(d) => {
+            out.push(d);
+            out.push_str(":\\");
+            out.push_str(&stack.join("\\"));
+        }
+        Root::DriveRel(d) => {
+            out.push(d);
+            out.push(':');
+            out.push_str(&stack.join("\\"));
+        }
+        Root::UnixRoot => {
+            out.push('\\');
+            out.push_str(&stack.join("\\"));
+        }
+        Root::Relative => {
+            out.push_str(&stack.join("\\"));
+        }
     }
-    fold_case(&s)
+    fold_case(&out)
+}
+
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) {
+        if s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            return Some(&s[prefix.len()..]);
+        }
+    }
+    None
+}
+
+fn clean_seg(seg: &str) -> String {
+    let trimmed = seg.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        seg.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn collapse_segments<'a>(parts: impl Iterator<Item = &'a str>, rooted: bool) -> Vec<String> {
+    let mut stack: Vec<String> = Vec::new();
+    for part in parts {
+        match part.trim_end_matches(' ') {
+            "" | "." => {}
+            ".." => {
+                if stack.last().is_some_and(|last| last != "..") {
+                    stack.pop();
+                } else if !rooted {
+                    stack.push("..".to_string());
+                }
+            }
+            seg => stack.push(clean_seg(seg)),
+        }
+    }
+    stack
 }
 
 /// Is `child` the same place as `parent` or somewhere below it? Both from [`norm`].
 pub fn is_inside(child: &str, parent: &str) -> bool {
+    if child.is_empty() || parent.is_empty() {
+        return false;
+    }
     if child == parent {
         return true;
+    }
+    if parent == r"\" {
+        return child.starts_with('\\') && !child.starts_with(r"\\");
     }
     if parent.ends_with('\\') {
         return child.starts_with(parent);
@@ -67,8 +179,11 @@ pub fn is_inside(child: &str, parent: &str) -> bool {
         && child.as_bytes()[parent.len()] == b'\\'
 }
 
-/// "C:\", "C:" or the root of a share (`\\server\share`).
+/// "C:\", "C:", Unix "/", or the root of a share (`\\server\share`).
 fn is_root(n: &str) -> bool {
+    if n == r"\" {
+        return true;
+    }
     let b = n.as_bytes();
     if (b.len() == 2 || (b.len() == 3 && b[2] == b'\\'))
         && b[1] == b':'
@@ -172,7 +287,8 @@ impl ProtectedPaths {
     /// May `folder` be watched? `subfolders`: the rule also takes the folders below it, so a
     /// folder that has a protected place somewhere below it is refused too.
     pub fn refuse(&self, folder: &Path, subfolders: bool) -> Option<Refusal> {
-        if !folder.is_absolute() {
+        let raw = folder.to_string_lossy();
+        if !folder.is_absolute() || raw.contains('\0') {
             return Some(Refusal::NotAbsolute);
         }
         let f = norm(folder);
@@ -241,6 +357,49 @@ impl ProtectedPaths {
             .or_else(|| hit(&self.app_data, Refusal::AppData))
             .or_else(|| hit(&self.app_dirs, Refusal::AppOwn))
     }
+
+    /// Checks `refuse_dest` against both the lexical path and (when on disk) the canonicalized
+    /// deepest existing ancestor joined with the remaining tail, defeating symlink escapes into
+    /// protected directories.
+    pub fn refuse_dest_resolved(&self, dir: &Path) -> Option<Refusal> {
+        if let Some(r) = self.refuse_dest(dir) {
+            return Some(r);
+        }
+        if let Some(resolved) = resolve_existing_prefix(dir) {
+            return self.refuse_dest(&resolved);
+        }
+        None
+    }
+}
+
+/// Resolves symlinks along the longest existing prefix of `path` and reattaches the non-existent
+/// suffix. Returns `None` if no ancestor exists on disk.
+pub fn resolve_existing_prefix(path: &Path) -> Option<PathBuf> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return Some(out);
+        }
+        let name = cur.file_name()?;
+        tail.push(name.to_os_string());
+        cur = cur.parent()?;
+    }
+}
+
+/// Verifies on disk that `candidate` (resolving symlinks along its existing prefix) stays strictly
+/// inside the canonicalized `root`, defeating symlink escapes and `/tmp/foo` vs `/tmp/foobar`
+/// prefix confusion.
+pub fn is_confined_real(root: &Path, candidate: &Path) -> std::io::Result<bool> {
+    let canon_root = std::fs::canonicalize(root)?;
+    let Some(resolved_cand) = resolve_existing_prefix(candidate) else {
+        return Ok(false);
+    };
+    Ok(is_inside(&norm(&resolved_cand), &norm(&canon_root)))
 }
 
 #[cfg(test)]
@@ -436,5 +595,130 @@ mod tests {
         let p = ProtectedPaths::from_env();
         assert!(p.windows.is_some());
         assert!(!p.program_files.is_empty());
+    }
+
+    #[test]
+    fn adversarial_protected_dest_obfuscation_and_traversal_caught() {
+        let p = prot();
+        for bypass in [
+            r"C:\Users\Özge\Downloads\..\..\..\Windows\System32",
+            r"C:\Windows\.\System32",
+            r"C:\.\Windows",
+            r"C:\\Windows\\System32",
+            r"\\.\C:\Windows\System32",
+            r"\\?\C:\Windows\System32",
+            r"C:\Windows.\System32",
+            r"C:\Windows \System32",
+            r"C:\Users\Özge\Downloads\..\AppData\Roaming\evil",
+            r"D:\portable\other\..\rustyfiles\sub",
+        ] {
+            assert!(
+                p.refuse_dest(Path::new(bypass)).is_some(),
+                "must refuse obfuscated protected dest {bypass:?}"
+            );
+        }
+        // Case-insensitive \\?\unc\ normalization
+        assert_eq!(
+            norm(Path::new(r"\\?\unc\srv\share\a\..\b")),
+            norm(Path::new(r"\\srv\share\b"))
+        );
+        // Empty parent must never match; prefix confusion (/tmp/foo vs /tmp/foobar) must not match
+        assert!(!is_inside(&norm(Path::new("/tmp/foo")), ""));
+        assert!(!is_inside("", &norm(Path::new("/tmp/foo"))));
+        assert!(!is_inside(
+            &norm(Path::new("/tmp/foobar")),
+            &norm(Path::new("/tmp/foo"))
+        ));
+        assert!(is_inside(
+            &norm(Path::new("/tmp/foo/bar")),
+            &norm(Path::new("/tmp/foo/"))
+        ));
+        // Unix root is a root and cannot be watched; UNC is not inside Unix root
+        assert_eq!(p.refuse(Path::new("/"), false), Some(Refusal::DriveRoot));
+        assert!(!is_inside(
+            &norm(Path::new(r"\\srv\share\x")),
+            &norm(Path::new("/"))
+        ));
+        // NUL byte rejected
+        assert_eq!(
+            p.refuse(Path::new("/tmp/ok\0evil"), false),
+            Some(Refusal::NotAbsolute)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adversarial_symlink_escape_caught_by_resolved_checks() {
+        let base = std::env::temp_dir().join(format!(
+            "rf-org-safety-sym-{}-{}",
+            std::process::id(),
+            crate::sec::next_entropy_u64()
+        ));
+        let watched = base.join("watched");
+        let secret = base.join("protected");
+        let sibling = base.join("watched_evil");
+        std::fs::create_dir_all(&watched).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        let escape_link = watched.join("escape");
+        std::os::unix::fs::symlink(&secret, &escape_link).unwrap();
+
+        let prot = ProtectedPaths {
+            app_dirs: vec![secret.clone()],
+            ..ProtectedPaths::default()
+        };
+        assert_eq!(
+            prot.refuse_dest_resolved(&escape_link.join("nested")),
+            Some(Refusal::AppOwn)
+        );
+        assert!(!is_confined_real(&watched, &escape_link.join("nested")).unwrap());
+        assert!(!is_confined_real(&watched, &sibling.join("f.txt")).unwrap());
+        assert!(is_confined_real(&watched, &watched.join("ok/f.txt")).unwrap());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn adversarial_nt_prefix_and_win32_trailing_space_traversal_caught() {
+        let p = prot();
+        for bypass in [
+            r"\??\C:\Windows\System32",
+            r"\??\C:\Windows",
+            r"\??\C:\Program Files\Evil",
+            r"\??\D:\portable\rustyfiles\sub",
+            r"C:\Users\Özge\Downloads\.. \.. \.. \Windows\System32",
+            r"C:\Users\Özge\Downloads\..   \.. \.. \Windows",
+            r"C:\. \Windows",
+            r"C:\. \Windows\System32",
+            r"C:\Users\Özge\Downloads\.. \AppData\Roaming\evil",
+            r"D:\portable\other\.. \rustyfiles\sub",
+        ] {
+            assert!(
+                p.refuse_dest(Path::new(bypass)).is_some(),
+                "must refuse NT-prefixed or trailing-space traversal dest {bypass:?} (norm={:?})",
+                norm(Path::new(bypass))
+            );
+        }
+        assert_eq!(
+            norm(Path::new(r"\??\C:\Windows\System32")),
+            norm(Path::new(r"C:\Windows\System32"))
+        );
+        assert_eq!(
+            norm(Path::new(r"\??\UNC\srv\share\a\.. \b")),
+            norm(Path::new(r"\\srv\share\b"))
+        );
+        assert_eq!(
+            norm(Path::new(r"\??\unc\srv\share\. \b")),
+            norm(Path::new(r"\\srv\share\b"))
+        );
+        assert_eq!(
+            norm(Path::new(r"C:\Users\Özge\Downloads\.. \.. \.. \Windows\System32")),
+            norm(Path::new(r"C:\Windows\System32"))
+        );
+        assert_eq!(
+            norm(Path::new(r"C:\. \Windows")),
+            norm(Path::new(r"C:\Windows"))
+        );
     }
 }

@@ -2648,6 +2648,7 @@ mod tests {
         assert!(super::hold_between_same_kind(&video, &file("other.mkv")));
     }
 
+    #[cfg(windows)]
     #[test]
     fn ts_preview_distinguishes_typescript_from_mpeg_stream() {
         let code = Entry::new("app.ts", EntryKind::File, 64, 0, 0, 0);
@@ -2680,6 +2681,7 @@ mod tests {
 
     /// Issue 3290: a program's, a shortcut's or a `.url`'s icon is its own picture, so the pane asks for it as it asks for a photo's —
     /// at 256 px at most, Windows' largest icon — while a type whose icon is only its type's keeps the glyph.
+    #[cfg(windows)]
     #[test]
     fn the_pane_asks_for_a_programs_and_shortcuts_own_icon_at_256_px() {
         use super::{has_picture_to_ask, pane_ask_px};

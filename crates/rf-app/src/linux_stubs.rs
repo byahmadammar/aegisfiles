@@ -156,7 +156,10 @@ pub mod dock {
         }
     }
     pub mod weather_card {
-        pub fn cards() -> Vec<String> {
+        pub fn cards(
+            _p: &crate::theme::Palette,
+            _s: &crate::settings::Settings,
+        ) -> Vec<String> {
             Vec::new()
         }
     }
@@ -293,7 +296,12 @@ pub mod snip {
 
 pub mod desktop_page {
     use gpui_kit::*;
-    pub fn entries() -> Vec<()> {
+    #[allow(dead_code)]
+    pub(crate) struct Entry {
+        pub field: &'static str,
+        pub title: &'static str,
+    }
+    pub(crate) fn entries() -> Vec<Entry> {
         Vec::new()
     }
     pub fn page(_p: &crate::theme::Palette, _s: &crate::settings::Settings) -> Vec<AnyElement> {
@@ -303,7 +311,41 @@ pub mod desktop_page {
 
 pub mod dock_page {
     use gpui_kit::*;
-    pub fn entries() -> Vec<()> {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[allow(dead_code)]
+    pub(crate) enum Section {
+        General,
+        Left,
+        Middle,
+        Right,
+    }
+    impl Section {
+        #[allow(dead_code)]
+        pub(crate) const ALL: [Section; 4] = [
+            Section::General,
+            Section::Left,
+            Section::Middle,
+            Section::Right,
+        ];
+        #[allow(dead_code)]
+        pub(crate) fn sub(self) -> crate::settings_nav::Sub {
+            use crate::settings_nav::Sub;
+            match self {
+                Section::General => Sub::DockGeneral,
+                Section::Left => Sub::DockLeft,
+                Section::Middle => Sub::DockMiddle,
+                Section::Right => Sub::DockRight,
+            }
+        }
+    }
+    #[allow(dead_code)]
+    pub(crate) struct Entry {
+        pub field: &'static str,
+        pub section: Section,
+        pub title: &'static str,
+        pub desc: Option<&'static str>,
+    }
+    pub(crate) fn entries() -> Vec<Entry> {
         Vec::new()
     }
     pub fn while_turkish(_body: impl Fn()) {}
@@ -562,6 +604,7 @@ pub mod installer {
     use gpui_kit::*;
     pub const APP_ID: &str = "com.rustyfiles.linux";
     pub const CE_APP_VERSION: &str = "1.3.2";
+    pub const CE_RELEASES_PAGE_URL: &str = "https://github.com/byahmadammar/aegisfiles/releases";
     pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
     pub const DONATE: &str = "https://www.buymeacoffee.com/ozerguzel";
     pub const IMPORTANT_MARK: &str = "<!-- rustyfiles: important -->";
@@ -613,6 +656,7 @@ pub mod installer {
     pub async fn redraw_while_busy(_cx: &mut AsyncApp) {}
     pub fn spawn_checks(_cx: &mut App, _on_change: impl Fn(&mut App) + 'static) {}
     pub fn check(_download: bool) {}
+    pub fn run_manual_release_check() {}
     pub fn download_available() {}
     pub fn restart_to_update() {}
     pub fn restart_to_update_saving(_cx: &mut App) {}

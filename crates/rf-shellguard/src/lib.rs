@@ -14,6 +14,7 @@
 //!
 //! Plan: notes/design/2026-11-12-kabuk-plan.md, sections 4.1, 4.2, 5 (A3, E1) and 6.
 
+#![cfg(windows)]
 #![deny(clippy::unwrap_used)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 

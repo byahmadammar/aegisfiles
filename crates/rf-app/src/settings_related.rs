@@ -98,6 +98,7 @@ mod tests {
         None
     }
 
+    #[cfg(windows)]
     #[test]
     fn every_related_setting_exists_where_it_points() {
         for info in &SUBS {

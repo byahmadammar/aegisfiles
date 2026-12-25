@@ -464,6 +464,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn rows_follow_a_folder_renamed_or_deleted() {
         let groups = vec![

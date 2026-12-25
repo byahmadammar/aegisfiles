@@ -216,6 +216,7 @@ mod tests {
         assert!(looks_like_text(b"col1\tcol2\r\nx\ty\r\n\x1b[31mred\x1b[0m"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn picks_by_priority() {
         assert_eq!(pick(&probe("a.svg", b"<svg")).name(), "image");

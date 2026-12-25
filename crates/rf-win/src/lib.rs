@@ -2,6 +2,8 @@
 //!
 //! Every function here may block (disk, network, shell extensions). Never call them on the UI thread.
 
+#![cfg(windows)]
+
 pub mod accent;
 pub mod activate;
 pub mod apppkg;

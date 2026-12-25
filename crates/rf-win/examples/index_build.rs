@@ -2,6 +2,8 @@
 //! and how fast it searches then. Only lists folders; it reads and changes no file.
 //! `cargo run --release -p rf-win --example index_build -- C:\ [pattern]`
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -12,7 +14,7 @@ fn private_mb() -> f64 {
     rf_win::bench::process_memory(std::process::id()).map_or(0.0, |m| m.1 as f64 / 1048576.0)
 }
 
-fn main() {
+pub(super) fn main() {
     let mut a = std::env::args().skip(1);
     let root = PathBuf::from(a.next().expect("folder or drive"));
     let pattern = a.next().unwrap_or_else(|| "notepad".into());
@@ -40,3 +42,12 @@ fn main() {
         );
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

@@ -6,6 +6,8 @@
 //! 2. `render` is run in-process against inputs built by hand and against a temp folder, and the
 //!    folder is shown to be byte-for-byte unchanged afterwards (a corrupt state file stays where it is).
 
+#![cfg(windows)]
+
 use std::path::{Path, PathBuf};
 
 use rf_shellguard::cli::{Args, Mode, Simulation};

@@ -27,21 +27,50 @@ impl Bookmark {
     }
 
     /// The bookmark of a folder or file of this PC, under its own name.
+    /// Redacts any embedded remote credentials before extracting the leaf name or storing `target`.
     pub fn for_path(path: &Path) -> Self {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_string_lossy().into_owned());
-        Bookmark::Link {
-            name,
-            target: path.to_string_lossy().into_owned(),
+        let raw = path.to_string_lossy();
+        let target = rf_core::history::redact_credentials(&raw);
+        let name = rf_core::history::display_name(path);
+        Bookmark::Link { name, target }
+    }
+
+    fn redacted_at(&self, depth: usize) -> Self {
+        if depth > MAX_HTML_DEPTH + 2 {
+            return match self {
+                Bookmark::Link { name, target } => Bookmark::Link {
+                    name: rf_core::history::redact_credentials(name),
+                    target: rf_core::history::redact_credentials(target),
+                },
+                Bookmark::Folder { name, .. } => Bookmark::Folder {
+                    name: rf_core::history::redact_credentials(name),
+                    children: Vec::new(),
+                },
+            };
+        }
+        match self {
+            Bookmark::Link { name, target } => Bookmark::Link {
+                name: rf_core::history::redact_credentials(name),
+                target: rf_core::history::redact_credentials(target),
+            },
+            Bookmark::Folder { name, children } => Bookmark::Folder {
+                name: rf_core::history::redact_credentials(name),
+                children: children.iter().map(|c| c.redacted_at(depth + 1)).collect(),
+            },
         }
     }
+}
+
+fn redact_list(list: &[Bookmark]) -> Vec<Bookmark> {
+    list.iter().map(|b| b.redacted_at(0)).collect()
 }
 
 /// Where a link leads: a path of this PC, or (`None`) a web address for the browser.
 pub fn local_path(target: &str) -> Option<PathBuf> {
     let t = target.trim();
+    if t.contains('\0') {
+        return None;
+    }
     let b = t.as_bytes();
     let is_path =
         (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()) || t.starts_with("\\\\");
@@ -66,15 +95,77 @@ pub fn items(cx: &mut App) -> Vec<Bookmark> {
     cx.global::<Bookmarks>().0.clone()
 }
 
+/// Maximum size accepted when loading `bookmarks.json` (16 MiB).
+const MAX_BOOKMARKS_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum folder nesting depth in Netscape HTML import/export (guards against stack overflow).
+const MAX_HTML_DEPTH: usize = 64;
+
 static UNREADABLE_BOOKMARKS_PATHS: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashSet<PathBuf>>,
 > = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashSet::new()));
+
+fn check_existing_regular(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || rf_core::sec::is_symlink_or_reparse(path)?
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to access symlink or non-regular bookmarks file",
+                ));
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn read_regular_nofollow_retry(path: &Path) -> std::io::Result<String> {
+    let mut last = None;
+    for attempt in 0..3 {
+        match rf_core::sec::read_regular_to_string_nofollow(path, Some(MAX_BOOKMARKS_BYTES)) {
+            Ok(t) => return Ok(t),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::InvalidInput
+                ) =>
+            {
+                return Err(e);
+            }
+            Err(e) => {
+                last = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("read failed")))
+}
 
 /// Reads bookmarks from `path`, distinguishing `NotFound`, corrupt data (`InvalidData`/bad JSON),
 /// and transient/access failures (`PermissionDenied`, sharing violation, I/O error).
 /// Never treats an unreadable existing file as a clean empty configuration (A11).
 pub(crate) fn load_from(path: &Path) -> Vec<Bookmark> {
-    let text = match rf_core::read_config(path) {
+    match check_existing_regular(path) {
+        Ok(false) => {
+            UNREADABLE_BOOKMARKS_PATHS.lock().remove(path);
+            return Vec::new();
+        }
+        Ok(true) => {}
+        Err(e) => {
+            log::warn!("bookmarks load refused {}: {e}", path.display());
+            UNREADABLE_BOOKMARKS_PATHS.lock().insert(path.to_path_buf());
+            return Vec::new();
+        }
+    }
+    let text = match read_regular_nofollow_retry(path) {
         Ok(t) => {
             UNREADABLE_BOOKMARKS_PATHS.lock().remove(path);
             t
@@ -109,13 +200,13 @@ pub(crate) fn load_from(path: &Path) -> Vec<Bookmark> {
     }
 }
 
-/// Atomically writes bookmarks to `path` via a unique temp file + rename.
+/// Atomically writes bookmarks to `path` via an unpredictable `create_new(true)` temp file,
+/// `sync_all()`, atomic rename, and parent-directory sync.
 /// Fail-closed (A11):
-/// - Probes `symlink_metadata(path)` instead of `path.is_file()`.
+/// - Probes `symlink_metadata(path)` and refuses symlinks, reparse points, FIFOs, and directories.
 /// - Refuses to overwrite existing unreadable/locked/access-denied files.
 /// - Backs up corrupt files via `backup_corrupt_checked` and aborts if backup fails.
 pub(crate) fn save_to(path: &Path, list: &[Bookmark]) -> std::io::Result<()> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if UNREADABLE_BOOKMARKS_PATHS.lock().contains(path) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -125,10 +216,8 @@ pub(crate) fn save_to(path: &Path, list: &[Bookmark]) -> std::io::Result<()> {
             ),
         ));
     }
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-        Ok(_) => match rf_core::read_config(path) {
+    if check_existing_regular(path)? {
+        match read_regular_nofollow_retry(path) {
             Ok(txt) => {
                 if serde_json::from_str::<Vec<Bookmark>>(txt.trim_start_matches('\u{feff}'))
                     .is_err()
@@ -140,24 +229,17 @@ pub(crate) fn save_to(path: &Path, list: &[Bookmark]) -> std::io::Result<()> {
                 rf_core::backup_corrupt_checked(path)?;
             }
             Err(e) => return Err(e),
-        },
+        }
     }
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let text = serde_json::to_string_pretty(list).map_err(std::io::Error::other)?;
-    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
-    let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
+    let safe = redact_list(list);
+    let text = serde_json::to_string_pretty(&safe).map_err(std::io::Error::other)?;
+    rf_core::sec::atomic_write_bytes_nofollow(path, text.as_bytes())
 }
 /// Changes the bar's bookmarks, writes them to the file (off this thread) and draws the windows again.
 pub fn update(cx: &mut App, f: impl FnOnce(&mut Vec<Bookmark>)) {
     let mut list = items(cx);
     f(&mut list);
+    let list = redact_list(&list);
     cx.set_global(Bookmarks(list.clone()));
     if let Some(path) = file() {
         // writes take turns, and a write that a newer change has already passed is skipped:
@@ -262,7 +344,7 @@ fn percent_encode_path(s: &str) -> String {
 /// A bookmark file's address as a link's target: `file:///E:/Juegos/Mi%20carpeta` is the path `E:\Juegos\Mi carpeta`.
 fn target_of(href: &str) -> String {
     let h = href.trim();
-    match h
+    let raw = match h
         .strip_prefix("file:///")
         .or_else(|| h.strip_prefix("FILE:///"))
     {
@@ -272,7 +354,8 @@ fn target_of(href: &str) -> String {
             Some(rest) => format!("\\\\{}", percent_decode(rest).replace('/', "\\")),
             None => h.to_string(),
         },
-    }
+    };
+    rf_core::history::redact_credentials(&raw.replace('\0', ""))
 }
 
 fn href_of(target: &str) -> String {
@@ -309,7 +392,7 @@ pub fn parse_html(text: &str) -> Vec<Bookmark> {
         if tag.starts_with("h3") {
             let close = lower[i..].find("</h3>").map_or(i, |o| i + o);
             header = Some((
-                unescape(&text[i..close]),
+                rf_core::history::redact_credentials(&unescape(&text[i..close])),
                 tag.contains("personal_toolbar_folder=\"true\""),
             ));
             i = close;
@@ -322,7 +405,7 @@ pub fn parse_html(text: &str) -> Vec<Bookmark> {
                 let name = if name.is_empty() {
                     target.clone()
                 } else {
-                    name
+                    rf_core::history::redact_credentials(&name)
                 };
                 if let Some(top) = stack.last_mut() {
                     top.1.push(Bookmark::Link { name, target });
@@ -332,7 +415,9 @@ pub fn parse_html(text: &str) -> Vec<Bookmark> {
         } else if tag.starts_with("dl") {
             // a folder's list; the file's own outer list has no header
             let (name, is_toolbar) = header.take().unwrap_or_default();
-            stack.push((name, Vec::new(), is_toolbar));
+            if stack.len() < MAX_HTML_DEPTH {
+                stack.push((name, Vec::new(), is_toolbar));
+            }
         } else if tag.starts_with("/dl") && stack.len() > 1 {
             let (name, children, is_toolbar) = stack.pop().unwrap_or_default();
             if is_toolbar && toolbar.is_none() {
@@ -369,6 +454,9 @@ pub fn parse_html(text: &str) -> Vec<Bookmark> {
 /// The bar as a Netscape bookmark file, its bookmarks in the toolbar's folder: browsers (and Clover) read it back as their bar.
 pub fn to_html(items: &[Bookmark]) -> String {
     fn write(out: &mut String, items: &[Bookmark], depth: usize) {
+        if depth > MAX_HTML_DEPTH + 2 {
+            return;
+        }
         let pad = "    ".repeat(depth);
         for b in items {
             match b {
@@ -398,7 +486,8 @@ pub fn to_html(items: &[Bookmark]) -> String {
         "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<!-- This is an automatically generated file.\n     It will be read and overwritten.\n     DO NOT EDIT! -->\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n",
     );
     out.push_str(&format!("    <DT><H3 ADD_DATE=\"{now}\" LAST_MODIFIED=\"{now}\" PERSONAL_TOOLBAR_FOLDER=\"true\">Bookmarks</H3>\n    <DL><p>\n"));
-    write(&mut out, items, 2);
+    let safe = redact_list(items);
+    write(&mut out, &safe, 2);
     out.push_str("    </DL><p>\n</DL><p>\n");
     out
 }
@@ -406,7 +495,7 @@ pub fn to_html(items: &[Bookmark]) -> String {
 #[cfg(test)]
 mod tests {
     // (not `super::*`: GPUI's own `test` attribute would come with it and stand for the standard one)
-    use super::{Bookmark, load_from, parse_html, save_to, to_html};
+    use super::{Bookmark, load_from, local_path, parse_html, save_to, to_html};
 
     const SAMPLE: &str = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
 <META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
@@ -555,6 +644,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a11_save_aborts_if_corrupt_bookmarks_backup_fails() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -579,6 +669,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a11_v3_locked_bookmarks_preserved_and_recovered_after_unlock() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -626,6 +717,136 @@ mod tests {
         assert_eq!(recovered, original);
         // Subsequent save succeeds after clean recovery.
         super::save_to(&path, &original).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bookmarks_html_rejects_nul_and_deep_nesting_without_stack_overflow() {
+        assert_eq!(local_path("C:\\Tools\0evil"), None);
+        let nul_html = r#"<DL><A HREF="file:///C:/Tools%00evil">T</A></DL>"#;
+        let parsed = parse_html(nul_html);
+        assert_eq!(parsed.len(), 1);
+        match &parsed[0] {
+            Bookmark::Link { target, .. } => assert!(!target.contains('\0')),
+            _ => panic!("expected link"),
+        }
+
+        // 5000 nested <DL> tags must not stack overflow in parse_html or to_html.
+        let mut deep = String::new();
+        for i in 0..5000 {
+            deep.push_str(&format!("<DT><H3>F{i}</H3><DL>"));
+        }
+        deep.push_str(r#"<DT><A HREF="https://example.com">leaf</A>"#);
+        let parsed_deep = parse_html(&deep);
+        let rendered = to_html(&parsed_deep);
+        assert!(rendered.contains("leaf"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bookmarks_rejects_symlink_fifo_dir_and_predictable_tmp_clobber() {
+        let dir = std::env::temp_dir().join(format!("rf-bookmarks-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.json");
+        std::fs::write(&victim, b"[{\"kind\":\"link\",\"name\":\"Secret\",\"target\":\"C:\\\\S\"}]").unwrap();
+
+        // 1. Symlink at target path must be refused on both load_from and save_to without touching victim.
+        let link = dir.join("bookmarks_link.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(load_from(&link).is_empty(), "load_from must not follow symlinks");
+        assert!(save_to(&link, &[]).is_err(), "save_to must refuse symlinks");
+        assert!(std::fs::read_to_string(&victim).unwrap().contains("Secret"));
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+
+        // 2. Directory at target path must be refused.
+        assert!(save_to(&dir, &[]).is_err());
+
+        // 3. Pre-placed legacy predictable `.json.<pid>.<n>.tmp` symlinks must not be clobbered.
+        let target = dir.join("bookmarks.json");
+        for n in 0..=2 {
+            let legacy_tmp = target.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
+            std::os::unix::fs::symlink(&victim, &legacy_tmp).unwrap();
+        }
+        let sample = vec![Bookmark::Link {
+            name: "Safe".into(),
+            target: r"C:\Safe".into(),
+        }];
+        save_to(&target, &sample).unwrap();
+        assert!(std::fs::read_to_string(&victim).unwrap().contains("Secret"));
+        assert_eq!(load_from(&target), sample);
+
+        // 4. FIFO at target path must be rejected without hanging.
+        let fifo = dir.join("trap.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success());
+        assert!(load_from(&fifo).is_empty());
+        assert!(save_to(&fifo, &sample).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bookmark_for_path_and_save_redact_remote_credentials() {
+        for raw in [
+            "sftp://alice:TOP_SECRET_1@host.example/work/docs",
+            "ftp://bob:pa/ss@host.example/share",
+            "ftps://carol:SECR3T_2@host.example:990/drop",
+            "ftpes://dave:SECR3T_3@host.example/in?password=QUERY_SECRET#FRAG_SECRET",
+        ] {
+            let b = Bookmark::for_path(std::path::Path::new(raw));
+            match b {
+                Bookmark::Link { name, target } => {
+                    for secret in [
+                        "TOP_SECRET_1",
+                        "pa/ss",
+                        "SECR3T_2",
+                        "SECR3T_3",
+                        "QUERY_SECRET",
+                        "FRAG_SECRET",
+                    ] {
+                        assert!(!name.contains(secret), "name leaked {secret}: {name:?}");
+                        assert!(
+                            !target.contains(secret),
+                            "target leaked {secret}: {target:?}"
+                        );
+                    }
+                }
+                _ => panic!("expected Bookmark::Link"),
+            }
+        }
+
+        // `save_to` and `to_html` must also strip plaintext passwords even if constructed directly.
+        let dir = std::env::temp_dir().join(format!("rf-bookmarks-redact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bookmarks.json");
+        let raw_list = vec![Bookmark::Folder {
+            name: "sftp://u:FOLDER_PASS@srv/team".into(),
+            children: vec![Bookmark::Link {
+                name: "ftp://u:LABEL_PASS@srv/files".into(),
+                target: "sftp://u:LINK_PASS@srv/files".into(),
+            }],
+        }];
+        save_to(&path, &raw_list).unwrap();
+        let disk = std::fs::read_to_string(&path).unwrap();
+        for secret in ["FOLDER_PASS", "LABEL_PASS", "LINK_PASS"] {
+            assert!(!disk.contains(secret), "bookmarks.json leaked {secret}: {disk}");
+        }
+        let html = to_html(&raw_list);
+        for secret in ["FOLDER_PASS", "LABEL_PASS", "LINK_PASS"] {
+            assert!(!html.contains(secret), "to_html leaked {secret}: {html}");
+        }
+        let parsed = parse_html(
+            r#"<DL><DT><H3>sftp://alice:HTML_H3_PASS@host/folder</H3><DL><DT><A HREF="sftp://alice:HTML_PASS@host/dir">sftp://alice:HTML_NAME_PASS@host/dir</A></DL></DL>"#,
+        );
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized.contains("HTML_H3_PASS"));
+        assert!(!serialized.contains("HTML_PASS"));
+        assert!(!serialized.contains("HTML_NAME_PASS"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

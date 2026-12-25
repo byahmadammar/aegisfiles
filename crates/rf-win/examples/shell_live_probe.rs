@@ -13,6 +13,8 @@
 //!
 //!   cargo run -p rf-win --example shell_live_probe
 
+#[cfg(windows)]
+mod win_example {
 use rf_core::desktop::cover::bare;
 use rf_win::dock::layout::reserved_thickness;
 use rf_win::shellhost::appcmd::{self, AppCommand, Shell};
@@ -21,7 +23,7 @@ use rf_win::shellhost::watch::{Cause, ModeWatch, SystemLook};
 use rf_win::shellhost::workarea;
 use serde_json::json;
 
-fn main() {
+pub(super) fn main() {
     let shell = appcmd::shell_now();
     let shell_name = match shell {
         Shell::Explorer => "explorer",
@@ -73,3 +75,12 @@ fn main() {
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap());
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

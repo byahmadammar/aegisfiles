@@ -89,6 +89,35 @@ pub fn path() -> Option<PathBuf> {
     crate::settings::app_dir().map(|d| d.join("directlook.toml"))
 }
 
+/// Maximum size accepted when loading `directlook.toml` (2 MiB).
+const MAX_LOOK_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_look_config_nofollow(path: &Path) -> std::io::Result<String> {
+    let mut last = None;
+    for attempt in 0..3 {
+        match rf_core::sec::read_regular_to_string_nofollow(path, Some(MAX_LOOK_CONFIG_BYTES)) {
+            Ok(t) => return Ok(t),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::InvalidInput
+                ) =>
+            {
+                return Err(e);
+            }
+            Err(e) => {
+                last = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("read failed")))
+}
+
 impl LookSettings {
     /// DirectLook has work of its own without rustyfiles: the Space key in Explorer and on the desktop. Without it, it leaves when
     /// rustyfiles does (issue 440: it stayed, idle, holding 200 MB). Its tray icon is no reason to stay: it is on by default, and
@@ -107,7 +136,10 @@ impl LookSettings {
         if !s.look_topmost_settled {
             s.look_topmost = false;
             s.look_topmost_settled = true;
-            if p.exists() {
+            let is_plain_file = std::fs::symlink_metadata(&p)
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                && !rf_core::sec::is_symlink_or_reparse(&p).unwrap_or(true);
+            if is_plain_file {
                 // (a settings file that cannot be written is logged by `save_to`; the settings in memory are right either way)
                 let _ = s.save_to(&p);
             }
@@ -116,8 +148,8 @@ impl LookSettings {
     }
 
     pub fn load_from(p: &Path) -> LookSettings {
-        match rf_core::read_config(p) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
+        match read_look_config_nofollow(p) {
+            Ok(text) => toml::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_else(|e| {
                 log::warn!("directlook.toml: {e}");
                 LookSettings::default()
             }),
@@ -134,19 +166,26 @@ impl LookSettings {
     /// Yaz-sonra-yeniden-adlandır (yarım dosya kalmaz). A failure is logged with the file and given back (issue 1857: a portable copy
     /// under Program Files could not write here, and every switch of the page went back without a word).
     pub fn save_to(&self, p: &Path) -> std::io::Result<()> {
-        static LOCK: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
-        let mut n = LOCK.lock();
-        *n += 1;
+        static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _guard = LOCK.lock();
         let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let tmp = p.with_extension(format!("toml.{}.{}.tmp", std::process::id(), *n));
         let r = (|| {
-            if let Some(dir) = p.parent() {
-                std::fs::create_dir_all(dir)?;
+            match std::fs::symlink_metadata(p) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink()
+                        || !meta.is_file()
+                        || rf_core::sec::is_symlink_or_reparse(p)?
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "refusing to overwrite symlink or non-regular file",
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
-            std::fs::write(&tmp, text)?;
-            std::fs::rename(&tmp, p).inspect_err(|_| {
-                let _ = std::fs::remove_file(&tmp);
-            })
+            rf_core::sec::atomic_write_bytes_nofollow(p, text.as_bytes())
         })();
         if let Err(e) = &r {
             log::warn!("directlook settings: cannot write {}: {e}", p.display());
@@ -209,6 +248,7 @@ mod tests {
     #[test]
     fn round_trip_and_unknown_or_missing_keys() {
         let dir = std::env::temp_dir().join(format!("rf-lookcfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("directlook.toml");
         let mut s = LookSettings::default();
@@ -216,6 +256,7 @@ mod tests {
         s.look_volume = 0.5;
         s.save_to(&p).unwrap();
         assert_eq!(LookSettings::load_from(&p), s);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         // eski/eksik/bilinmeyen alanlar: varsayılanla doldurulur, dosya bozuk sayılmaz
         std::fs::write(&p, "look_topmost = false\nbilinmeyen = 3\n").unwrap();
         let l = LookSettings::load_from(&p);
@@ -225,6 +266,55 @@ mod tests {
             LookSettings::load_from(&dir.join("yok.toml")),
             LookSettings::default()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn look_config_rejects_symlink_fifo_dir_and_predictable_tmp_clobber() {
+        let dir = std::env::temp_dir().join(format!("rf-lookcfg-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.toml");
+        std::fs::write(&victim, "look_volume = 0.25\n").unwrap();
+
+        let mut s = LookSettings::default();
+        s.look_volume = 0.75;
+
+        // 1. Symlink at target path must be refused on both load_from and save_to.
+        let link = dir.join("directlook_link.toml");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert_eq!(
+            LookSettings::load_from(&link),
+            LookSettings::default(),
+            "load_from must refuse symlinks"
+        );
+        assert!(s.save_to(&link).is_err(), "save_to must refuse symlinks");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "look_volume = 0.25\n");
+
+        // 2. Directory at target path must be refused.
+        assert!(s.save_to(&dir).is_err());
+
+        // 3. Pre-placed predictable `.toml.<pid>.<n>.tmp` symlinks must not be clobbered.
+        let p = dir.join("directlook.toml");
+        for n in 1..=3 {
+            let legacy_tmp = p.with_extension(format!("toml.{}.{n}.tmp", std::process::id()));
+            std::os::unix::fs::symlink(&victim, &legacy_tmp).unwrap();
+        }
+        s.save_to(&p).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "look_volume = 0.25\n");
+        assert_eq!(LookSettings::load_from(&p).look_volume, 0.75);
+
+        // 4. FIFO must be rejected without blocking on both load_from and save_to.
+        let fifo = dir.join("trap.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success());
+        assert_eq!(LookSettings::load_from(&fifo), LookSettings::default());
+        assert!(s.save_to(&fifo).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

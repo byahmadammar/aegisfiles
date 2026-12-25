@@ -7,6 +7,8 @@
 //!
 //!   cargo run --offline -p rf-win --example desktop_icons_probe
 
+#[cfg(windows)]
+mod win_example {
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -17,7 +19,7 @@ use rf_win::desktop::items::{
 };
 use rf_win::desktop::registry::SystemRegistry;
 
-fn main() {
+pub(super) fn main() {
     rf_win::shell::ensure_com();
     let reg = SystemRegistry;
     let windows = virtuals::read(&reg);
@@ -164,3 +166,12 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
     println!("\nDone. Nothing was written.");
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

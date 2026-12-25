@@ -60,6 +60,7 @@
 //! `RUSTYFILES_GLASS_STATS=1` makes the engine log, every 5 s per window, how many frames it acquired, how many carried an image, how
 //! many draws it presented and how many the loop guard skipped, and the average time of the prep and of the glass pass.
 
+#![cfg(windows)]
 // All the D3D / DXGI / DirectComposition calls are `unsafe`; a block around every single one inside the `unsafe fn`s adds noise, not safety.
 #![allow(unsafe_op_in_unsafe_fn)]
 

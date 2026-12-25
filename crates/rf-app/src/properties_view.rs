@@ -3644,6 +3644,7 @@ mod tests {
         assert_eq!(acc[6], None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn kinds_of_files() {
         assert!(

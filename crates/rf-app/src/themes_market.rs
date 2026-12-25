@@ -70,11 +70,73 @@ fn valid_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !crate::addons::is_reserved_windows_name(id)
+}
+
+fn ensure_not_symlink_or_reparse(path: &Path, label: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || rf_core::sec::is_symlink_or_reparse(path).unwrap_or(true)
+            {
+                return Err(format!(
+                    "refusing symlink/reparse point at {label} '{}'",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn ensure_tree_has_no_symlinks(root: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    if !meta.is_dir()
+        || meta.file_type().is_symlink()
+        || rf_core::sec::is_symlink_or_reparse(root).unwrap_or(true)
+    {
+        return Err(format!(
+            "refusing non-directory or symlink/reparse point '{}'",
+            root.display()
+        ));
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in rd {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let p = entry.path();
+            let em = std::fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            if em.file_type().is_symlink()
+                || rf_core::sec::is_symlink_or_reparse(&p).unwrap_or(true)
+            {
+                return Err(format!(
+                    "refusing symlink/reparse point inside theme folder '{}'",
+                    p.display()
+                ));
+            }
+            if em.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether the theme `id` is in the themes folder `root`.
 pub fn installed_in(root: &Path, id: &str) -> bool {
-    valid_id(id) && root.join(id).join("theme.toml").is_file()
+    if !valid_id(id) {
+        return false;
+    }
+    let folder = root.join(id);
+    let toml = folder.join("theme.toml");
+    std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        && !rf_core::sec::is_symlink_or_reparse(&folder).unwrap_or(true)
+        && std::fs::symlink_metadata(&toml)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        && !rf_core::sec::is_symlink_or_reparse(&toml).unwrap_or(true)
 }
 
 /// [`installed_in`] for the user's themes folder.
@@ -82,63 +144,96 @@ pub fn installed(id: &str) -> bool {
     crate::themes::dir().is_some_and(|d| installed_in(&d, id))
 }
 
-/// Brings `info`'s `theme.toml` into `<root>\<id>\`: downloaded, checked against the list's SHA-256, read as a theme (a file that
-/// holds no colour is not one) and only then written. Blocking.
+/// Brings `info`'s `theme.toml` into `<root>\<id>\`: downloaded into an unpredictable `create_new`
+/// temp file, verified in constant time against the list's strict 64-hex SHA-256 (and re-verified
+/// on the exact bytes read via `O_NOFOLLOW`), parsed as a theme, and atomically written. Blocking.
 pub fn install_in(
     root: &Path,
     info: &ThemeInfo,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<PathBuf, String> {
+    use sha2::{Digest, Sha256};
+
     if !valid_id(&info.id) {
         return Err(format!(
             "the list names a theme id that is no plain name: {:?}",
             info.id
         ));
     }
+    let Some(expected_sha) = rf_core::sec::decode_sha256_hex(&info.file.sha256) else {
+        return Err(
+            "the list carries an invalid SHA-256 digest for the theme: it was not installed".into(),
+        );
+    };
+    ensure_not_symlink_or_reparse(root, "themes root")?;
     std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let tmp = root.join(format!(".{}.download", info.id));
+    ensure_not_symlink_or_reparse(root, "themes root")?;
+
     let seen = std::cell::Cell::new(0u64);
-    let got = crate::addons::download(&info.file.url, &tmp, 0, &|n| seen.set(n), &|| {
-        cancelled() || seen.get() > MAX_FILE
-    });
-    let result = got.and_then(|sha| {
+    let got = crate::addons::download_to_unique_temp(
+        root,
+        &format!("theme-{}", info.id),
+        &info.file.url,
+        0,
+        &|n| seen.set(n),
+        &|| cancelled() || seen.get() > MAX_FILE,
+    );
+    let (tmp, stream_sha) = match got {
+        Ok(res) => res,
+        Err(e) => {
+            return Err(if e == "cancelled" && seen.get() > MAX_FILE {
+                "the file is far larger than a theme file: it was not installed".to_string()
+            } else {
+                e
+            });
+        }
+    };
+    let result = (|| -> Result<PathBuf, String> {
         if seen.get() > MAX_FILE {
             return Err("the file is far larger than a theme file: it was not installed".to_string());
         }
-        if !sha.eq_ignore_ascii_case(info.file.sha256.trim()) {
+        if !rf_core::sec::ct_eq_bytes(&stream_sha, &expected_sha) {
             return Err("the download is not the file the list names (its SHA-256 differs): it was not installed".to_string());
         }
-        let bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
+        let bytes = rf_core::sec::read_regular_to_vec_nofollow(&tmp, Some(MAX_FILE))
+            .map_err(|e| e.to_string())?;
+        // Re-verify the exact bytes loaded into memory so no TOCTOU swap between download and read can slip through.
+        let mem_sha: [u8; 32] = Sha256::digest(&bytes).into();
+        if !rf_core::sec::ct_eq_bytes(&mem_sha, &expected_sha) {
+            return Err("the download is not the file the list names (its SHA-256 differs): it was not installed".to_string());
+        }
         let text = crate::themes::toml_text(&bytes).ok_or("theme.toml is not text")?;
         let (dark, light) = crate::themes::parse_colors(&text)?;
         if dark.is_empty() && light.is_empty() {
             return Err("theme.toml has no colour of the palette".to_string());
         }
         let folder = root.join(&info.id);
+        ensure_not_symlink_or_reparse(&folder, "theme folder")?;
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-        std::fs::write(folder.join("theme.toml"), &bytes).map_err(|e| e.to_string())?;
+        ensure_not_symlink_or_reparse(&folder, "theme folder")?;
+        rf_core::sec::atomic_write_bytes_nofollow(&folder.join("theme.toml"), &bytes)
+            .map_err(|e| e.to_string())?;
         Ok(folder)
-    });
+    })();
     let _ = std::fs::remove_file(&tmp);
-    result.map_err(|e| {
-        if e == "cancelled" && seen.get() > MAX_FILE {
-            "the file is far larger than a theme file: it was not installed".to_string()
-        } else {
-            e
-        }
-    })
+    result
 }
 
-/// Removes the theme folder `id` from `root`. Blocking.
+/// Removes the theme folder `id` from `root`, refusing symlinks/reparse points. Blocking.
 pub fn remove_in(root: &Path, id: &str) -> Result<(), String> {
     if !valid_id(id) {
         return Err("no such theme".into());
     }
     let folder = root.join(id);
-    if !folder.exists() {
-        return Ok(());
+    match std::fs::symlink_metadata(&folder) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", folder.display())),
     }
-    std::fs::remove_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))
+    ensure_tree_has_no_symlinks(&folder)?;
+    std::fs::remove_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let _ = rf_core::sec::sync_parent_dir(&folder);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -313,6 +408,93 @@ mod tests {
         info.id = "..".into();
         assert!(install_in(&root, &info, &|| false).is_err());
         assert!(remove_in(&root, r"..\x").is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redteam_themes_market_rejects_reserved_ids_and_malformed_sha256() {
+        for bad in ["", ".", "..", "CON", "NUL", "com1", "lpt9", "a/b", "a\0b"] {
+            assert!(!valid_id(bad), "must reject theme id {bad:?}");
+        }
+        let base = scratch("redteam-sha");
+        let src = base.join("src.toml");
+        std::fs::write(&src, "[dark]\naccent = \"#3DD6C6\"\n").unwrap();
+        let good_sha = sha_of(&std::fs::read(&src).unwrap());
+        let root = base.join("themes");
+
+        for bad_sha in [
+            String::new(),
+            " ".repeat(64),
+            format!(" {good_sha}"),
+            format!("{good_sha}\n"),
+            good_sha[..63].to_string(),
+        ] {
+            let info = ThemeInfo {
+                id: "demo".into(),
+                name: "Demo".into(),
+                author: None,
+                by: None,
+                appearance: None,
+                version: "1".into(),
+                description: String::new(),
+                colors: vec![],
+                file: FileRef {
+                    url: src.display().to_string(),
+                    sha256: bad_sha,
+                    size: 0,
+                },
+            };
+            assert!(install_in(&root, &info, &|| false).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redteam_themes_market_resists_symlink_download_trap_and_remove_escape() {
+        let base = scratch("redteam-sym");
+        let outside = base.join("outside");
+        let root = base.join("themes");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, b"UNTOUCHED").unwrap();
+
+        let src = base.join("src.toml");
+        std::fs::write(&src, "[dark]\naccent = \"#3DD6C6\"\n").unwrap();
+        let good_sha = sha_of(&std::fs::read(&src).unwrap());
+
+        // 1. Pre-planted predictable `.demo.download` symlink must NOT be followed or clobber victim.
+        std::os::unix::fs::symlink(&victim, root.join(".demo.download")).unwrap();
+        let info = ThemeInfo {
+            id: "demo".into(),
+            name: "Demo".into(),
+            author: None,
+            by: None,
+            appearance: None,
+            version: "1".into(),
+            description: String::new(),
+            colors: vec![],
+            file: FileRef {
+                url: src.display().to_string(),
+                sha256: good_sha,
+                size: 0,
+            },
+        };
+        assert!(install_in(&root, &info, &|| false).is_ok());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"UNTOUCHED");
+
+        // 2. Symlink at destination theme.toml must be refused without overwriting victim.
+        std::fs::remove_file(root.join("demo").join("theme.toml")).unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("demo").join("theme.toml")).unwrap();
+        assert!(install_in(&root, &info, &|| false).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"UNTOUCHED");
+
+        // 3. Symlinked theme folder must be refused by remove_in (outside dir untouched).
+        std::os::unix::fs::symlink(&outside, root.join("escaped")).unwrap();
+        assert!(remove_in(&root, "escaped").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"UNTOUCHED");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

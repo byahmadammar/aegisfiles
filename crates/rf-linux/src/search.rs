@@ -354,4 +354,49 @@ mod tests {
         };
         assert!(search(&q, &|| false, &mut |_| {}).is_err());
     }
+
+    #[test]
+    fn arabic_variants_presentation_forms_and_bidi_spoofed_names_found_on_disk() {
+        let root = std::env::temp_dir().join(format!("rf-search-ar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let files = [
+            "تقرير_الأمان_٢٠٢٦.pdf",
+            "ت\u{0627}\u{0654}مين_المشروع.docx",
+            "إس\u{FEFB}م_كتاب.txt",
+            "invoice_\u{202E}fdp.exe",
+            "الوثائق_الرسمية.pdf",
+            "*literal_star.pdf",
+        ];
+        for f in files {
+            std::fs::write(root.join(f), b"x").unwrap();
+        }
+        assert_eq!(
+            run(&root, "تقرير_الامان_2026", 100, false).0,
+            vec!["تقرير_الأمان_٢٠٢٦.pdf"]
+        );
+        assert_eq!(
+            run(&root, "*الامان*2026*", 100, false).0,
+            vec!["تقرير_الأمان_٢٠٢٦.pdf"]
+        );
+        assert_eq!(
+            run(&root, "تامين", 100, false).0,
+            vec!["ت\u{0627}\u{0654}مين_المشروع.docx"]
+        );
+        assert_eq!(run(&root, "اسلام", 100, false).0, vec!["إس\u{FEFB}م_كتاب.txt"]);
+        assert_eq!(
+            run(&root, "invoice_fdp", 100, false).0,
+            vec!["invoice_\u{202E}fdp.exe"]
+        );
+        assert_eq!(
+            run(&root, "الوثايق", 100, false).0,
+            vec!["الوثائق_الرسمية.pdf"]
+        );
+        assert!(
+            run(&root, "*.pdf", 100, false)
+                .0
+                .contains(&"*literal_star.pdf".to_string())
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

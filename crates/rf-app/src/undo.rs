@@ -37,6 +37,7 @@ pub struct CopiedItemStamp {
 }
 
 /// Converts exact publication-time copy worker artifacts into [`CopiedItemStamp`] entries.
+#[cfg(windows)]
 pub fn stamps_from_artifacts(
     artifacts: &[rf_win::fileops::CommittedCopyArtifact],
 ) -> Vec<CopiedItemStamp> {
@@ -88,12 +89,162 @@ pub fn stamps_from_artifacts(
         .collect()
 }
 
+/// Non-Windows counterpart of [`stamps_from_artifacts`] (keeps `rf-app` compiling cleanly where
+/// `rf-linux` does not yet emit Windows `CommittedCopyArtifact` records).
+#[cfg(not(windows))]
+pub fn stamps_from_artifacts<T>(_artifacts: &[T]) -> Vec<CopiedItemStamp> {
+    Vec::new()
+}
+
 /// Result of verifying copied destination items prior to recycling them during Copy Undo.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CopyUndoPlan {
     pub recycle_files: Vec<PathBuf>,
     pub candidate_dirs_bottom_up: Vec<(PathBuf, (u32, u32, u32))>,
     pub skipped_modified: Vec<PathBuf>,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))
+))]
+const UNIX_O_NONBLOCK: i32 = 0o4000;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "mips", target_arch = "mips64")
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0080;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+const UNIX_O_NONBLOCK: i32 = 0x4000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0004;
+
+/// Constant-time comparison of two raw 32-byte SHA-256 digests.
+#[allow(dead_code)]
+pub fn verify_sha256_bytes_ct(actual: &[u8; 32], expected: &[u8; 32]) -> bool {
+    rf_core::sec::ct_eq_bytes(actual, expected)
+}
+
+/// Handle-bound SHA-256 verification against a strictly formatted 64-char ASCII hex digest:
+/// - Rejects invalid hex (wrong length, whitespace, non-hex, NUL) with `InvalidInput`.
+/// - Opens `path` with `O_NOFOLLOW | O_NONBLOCK` / `FILE_FLAG_OPEN_REPARSE_POINT` and verifies
+///   on the opened handle (`fstat`) that it is a plain regular file (never hangs on FIFOs or
+///   follows symlinks/reparse points).
+/// - Compares the computed digest in constant time via [`rf_core::sec::ct_eq_bytes`].
+#[allow(dead_code)]
+pub fn verify_file_sha256_hex_nofollow(path: &Path, expected_hex: &str) -> std::io::Result<bool> {
+    let expected = rf_core::sec::decode_sha256_hex(expected_hex).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid SHA-256 hex digest (expected exactly 64 ASCII hex characters)",
+        )
+    })?;
+    let mut file = rf_core::sec::open_regular_read_nofollow(path)?;
+    let actual = hash_open_handle(&mut file)?;
+    Ok(verify_sha256_bytes_ct(&actual, &expected))
+}
+
+fn hash_reader<R: Read>(reader: &mut R) -> std::io::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn hash_open_handle(file: &mut std::fs::File) -> std::io::Result<[u8; 32]> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    hash_reader(file)
+}
+
+fn is_valid_undo_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty() && !path.as_os_str().as_encoded_bytes().contains(&0)
+}
+
+fn validated_rename_leaf(from: &Path, to: &Path) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        is_valid_undo_path(from) && is_valid_undo_path(to),
+        "invalid rename undo path"
+    );
+    let from_parent = from
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing parent directory for rename undo source"))?;
+    let to_parent = to
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing parent directory for rename undo target"))?;
+    anyhow::ensure!(
+        from_parent == to_parent,
+        "rename undo source and target must share the same parent directory"
+    );
+    let name = to
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("invalid target filename for rename undo"))?;
+    anyhow::ensure!(
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains(['/', '\\', '\0']),
+        "unsafe target filename for rename undo: {name:?}"
+    );
+    Ok(name.to_string())
 }
 
 #[cfg(windows)]
@@ -118,6 +269,26 @@ fn open_handle_for_stamp(path: &Path, is_dir: bool) -> std::io::Result<std::fs::
         .share_mode(1 | 2 | 4)
         .custom_flags(flags)
         .open(path)
+}
+
+#[cfg(unix)]
+fn open_handle_for_stamp(path: &Path, is_dir: bool) -> std::io::Result<std::fs::File> {
+    if !is_dir {
+        return rf_core::sec::open_regular_read_nofollow(path);
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a plain directory",
+        ));
+    }
+    Ok(file)
 }
 
 #[cfg(windows)]
@@ -157,20 +328,178 @@ fn file_info_and_optional_hash(
     let mtime_100ns = ((info.ftLastWriteTime.dwHighDateTime as u64) << 32)
         | (info.ftLastWriteTime.dwLowDateTime as u64);
     let digest = if !is_dir && hash_content {
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        hasher.finalize().into()
+        hash_open_handle(file)?
     } else {
         [0u8; 32]
     };
     Ok((id, byte_len, mtime_100ns, digest))
+}
+
+#[cfg(unix)]
+fn file_info_and_optional_hash(
+    file: &mut std::fs::File,
+    expect_dir: bool,
+    hash_content: bool,
+) -> std::io::Result<((u32, u32, u32), u64, u64, [u8; 32])> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "symlink rejected",
+        ));
+    }
+    let is_dir = meta.is_dir();
+    if is_dir != expect_dir {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "entry kind changed",
+        ));
+    }
+    if !expect_dir && !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "non-regular file rejected",
+        ));
+    }
+    let dev = meta.dev();
+    let ino = meta.ino();
+    let id = (
+        (dev as u32) ^ ((dev >> 32) as u32),
+        (ino >> 32) as u32,
+        ino as u32,
+    );
+    let byte_len = if is_dir { 0 } else { meta.len() };
+    let secs = meta.mtime().max(0) as u64;
+    let nsecs = meta.mtime_nsec().clamp(0, 999_999_999) as u64;
+    let mtime_100ns = secs.saturating_mul(10_000_000).saturating_add(nsecs / 100);
+    let digest = if !is_dir && hash_content {
+        hash_open_handle(file)?
+    } else {
+        [0u8; 32]
+    };
+    Ok((id, byte_len, mtime_100ns, digest))
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedCopyFileSpec {
+    pub dst: PathBuf,
+    pub volume_serial: u32,
+    pub file_index_high: u32,
+    pub file_index_low: u32,
+    pub byte_len: u64,
+    pub mtime_100ns: u64,
+    pub sha256: Option<[u8; 32]>,
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone)]
+pub(crate) enum VerifiedRecycleOutcome {
+    Recycled {
+        #[allow(dead_code)]
+        original: PathBuf,
+        #[allow(dead_code)]
+        bin_path: PathBuf,
+    },
+    NotFound,
+    PreservedConflict {
+        path: PathBuf,
+        reason: String,
+    },
+    FailedNoFallback {
+        path: PathBuf,
+        reason: String,
+    },
+}
+
+#[cfg(windows)]
+type CopyUndoFileSpec = rf_win::fastrecycle::VerifiedCopyFileSpec;
+#[cfg(not(windows))]
+type CopyUndoFileSpec = VerifiedCopyFileSpec;
+
+#[cfg(windows)]
+type CopyUndoRecycleOutcome = rf_win::fastrecycle::VerifiedRecycleOutcome;
+#[cfg(not(windows))]
+type CopyUndoRecycleOutcome = VerifiedRecycleOutcome;
+
+#[cfg(unix)]
+fn verify_and_recycle_file_unix(spec: &VerifiedCopyFileSpec) -> VerifiedRecycleOutcome {
+    let Some(expected_sha) = spec.sha256 else {
+        return VerifiedRecycleOutcome::PreservedConflict {
+            path: spec.dst.clone(),
+            reason: "missing SHA-256 verification digest; preserved".to_string(),
+        };
+    };
+    let mut f = match open_handle_for_stamp(&spec.dst, false) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return VerifiedRecycleOutcome::NotFound;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            return VerifiedRecycleOutcome::PreservedConflict {
+                path: spec.dst.clone(),
+                reason: format!("destination is no longer a plain regular file ({e}); preserved"),
+            };
+        }
+        Err(e) => {
+            return VerifiedRecycleOutcome::FailedNoFallback {
+                path: spec.dst.clone(),
+                reason: format!("file is locked or inaccessible ({e}); preserved"),
+            };
+        }
+    };
+    let (id, byte_len, mtime_100ns, actual_sha) = match file_info_and_optional_hash(&mut f, false, true)
+    {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            return VerifiedRecycleOutcome::PreservedConflict {
+                path: spec.dst.clone(),
+                reason: format!("destination kind changed ({e}); preserved"),
+            };
+        }
+        Err(e) => {
+            return VerifiedRecycleOutcome::FailedNoFallback {
+                path: spec.dst.clone(),
+                reason: format!("failed verifying destination file ({e}); preserved"),
+            };
+        }
+    };
+    if id != (spec.volume_serial, spec.file_index_high, spec.file_index_low) {
+        return VerifiedRecycleOutcome::PreservedConflict {
+            path: spec.dst.clone(),
+            reason: "destination file identity changed after copy; preserved".to_string(),
+        };
+    }
+    if byte_len != spec.byte_len || mtime_100ns != spec.mtime_100ns {
+        return VerifiedRecycleOutcome::PreservedConflict {
+            path: spec.dst.clone(),
+            reason: "destination size or modification timestamp changed after copy; preserved"
+                .to_string(),
+        };
+    }
+    if !verify_sha256_bytes_ct(&actual_sha, &expected_sha) {
+        return VerifiedRecycleOutcome::PreservedConflict {
+            path: spec.dst.clone(),
+            reason: "destination content hash changed after copy; preserved".to_string(),
+        };
+    }
+    drop(f);
+    // Move to Trash ONLY (permanent = false; ZERO permanent-delete fallback).
+    match rf_win::fileops::delete(std::slice::from_ref(&spec.dst), false) {
+        Ok(true) => VerifiedRecycleOutcome::Recycled {
+            original: spec.dst.clone(),
+            bin_path: PathBuf::new(),
+        },
+        Ok(false) => VerifiedRecycleOutcome::FailedNoFallback {
+            path: spec.dst.clone(),
+            reason: "trash move did not complete; file preserved".to_string(),
+        },
+        Err(e) => VerifiedRecycleOutcome::FailedNoFallback {
+            path: spec.dst.clone(),
+            reason: format!("trash move failed ({e}); file preserved without permanent deletion"),
+        },
+    }
 }
 
 /// Executes a verified, handle-bound Copy Undo over `stamps` with ZERO permanent-delete fallback
@@ -178,11 +507,7 @@ fn file_info_and_optional_hash(
 pub(crate) fn execute_verified_copy_undo(
     stamps: &[CopiedItemStamp],
     cancel: &std::sync::atomic::AtomicBool,
-    recycle_override: Option<
-        &dyn Fn(
-            &rf_win::fastrecycle::VerifiedCopyFileSpec,
-        ) -> rf_win::fastrecycle::VerifiedRecycleOutcome,
-    >,
+    recycle_override: Option<&dyn Fn(&CopyUndoFileSpec) -> CopyUndoRecycleOutcome>,
 ) -> (usize, Vec<(PathBuf, String)>, Vec<CopiedItemStamp>, bool) {
     let mut file_stamps = Vec::new();
     let mut dir_stamps = Vec::new();
@@ -207,6 +532,13 @@ pub(crate) fn execute_verified_copy_undo(
             retryable.extend(dir_stamps.iter().cloned());
             return (recycled, preserved, retryable, cancelled);
         }
+        if !is_valid_undo_path(&s.dst) {
+            preserved.push((
+                s.dst.clone(),
+                "invalid destination path; preserved".to_string(),
+            ));
+            continue;
+        }
         // Overwritten destinations cannot be undone by recycling because the original file is gone.
         if s.overwrote_existing {
             preserved.push((
@@ -215,31 +547,50 @@ pub(crate) fn execute_verified_copy_undo(
             ));
             continue;
         }
+        // Fail closed if the copy stamp lacks a cryptographic SHA-256 content digest.
+        if s.sha256.is_none() {
+            preserved.push((
+                s.dst.clone(),
+                "missing SHA-256 verification digest; preserved".to_string(),
+            ));
+            continue;
+        }
+        let spec = CopyUndoFileSpec {
+            dst: s.dst.clone(),
+            volume_serial: s.volume_serial,
+            file_index_high: s.file_index_high,
+            file_index_low: s.file_index_low,
+            byte_len: s.byte_len,
+            mtime_100ns: s.mtime_100ns,
+            sha256: s.sha256,
+        };
         #[cfg(windows)]
-        {
-            let spec = rf_win::fastrecycle::VerifiedCopyFileSpec {
-                dst: s.dst.clone(),
-                volume_serial: s.volume_serial,
-                file_index_high: s.file_index_high,
-                file_index_low: s.file_index_low,
-                byte_len: s.byte_len,
-                mtime_100ns: s.mtime_100ns,
-                sha256: s.sha256,
-            };
-            let outcome = match recycle_override {
-                Some(f) => f(&spec),
-                None => rf_win::fastrecycle::recycle_verified_file_handle_bound(&spec),
-            };
-            match outcome {
-                rf_win::fastrecycle::VerifiedRecycleOutcome::Recycled { .. } => recycled += 1,
-                rf_win::fastrecycle::VerifiedRecycleOutcome::NotFound => {}
-                rf_win::fastrecycle::VerifiedRecycleOutcome::PreservedConflict { path, reason } => {
-                    preserved.push((path, reason));
-                }
-                rf_win::fastrecycle::VerifiedRecycleOutcome::FailedNoFallback { path, reason } => {
-                    preserved.push((path, reason));
-                    retryable.push(s.clone());
-                }
+        let outcome = match recycle_override {
+            Some(f) => f(&spec),
+            None => rf_win::fastrecycle::recycle_verified_file_handle_bound(&spec),
+        };
+        #[cfg(unix)]
+        let outcome = match recycle_override {
+            Some(f) => f(&spec),
+            None => verify_and_recycle_file_unix(&spec),
+        };
+        #[cfg(all(not(windows), not(unix)))]
+        let outcome = match recycle_override {
+            Some(f) => f(&spec),
+            None => CopyUndoRecycleOutcome::FailedNoFallback {
+                path: s.dst.clone(),
+                reason: "verified copy undo unsupported on this platform; preserved".to_string(),
+            },
+        };
+        match outcome {
+            CopyUndoRecycleOutcome::Recycled { .. } => recycled += 1,
+            CopyUndoRecycleOutcome::NotFound => {}
+            CopyUndoRecycleOutcome::PreservedConflict { path, reason } => {
+                preserved.push((path, reason));
+            }
+            CopyUndoRecycleOutcome::FailedNoFallback { path, reason } => {
+                preserved.push((path, reason));
+                retryable.push(s.clone());
             }
         }
     }
@@ -248,6 +599,13 @@ pub(crate) fn execute_verified_copy_undo(
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             cancelled = true;
             retryable.push(d.clone());
+            continue;
+        }
+        if !is_valid_undo_path(&d.dst) {
+            preserved.push((
+                d.dst.clone(),
+                "invalid directory path; preserved".to_string(),
+            ));
             continue;
         }
         #[cfg(windows)]
@@ -271,6 +629,56 @@ pub(crate) fn execute_verified_copy_undo(
                 retryable.push(d.clone());
             }
         }
+        #[cfg(unix)]
+        {
+            let mut f = match open_handle_for_stamp(&d.dst, true) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                    preserved.push((
+                        d.dst.clone(),
+                        format!("directory became a symlink or non-directory ({e}); preserved"),
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    preserved.push((d.dst.clone(), format!("{e}")));
+                    retryable.push(d.clone());
+                    continue;
+                }
+            };
+            let Ok((actual_id, _, _, _)) = file_info_and_optional_hash(&mut f, true, false) else {
+                preserved.push((
+                    d.dst.clone(),
+                    "failed verifying directory identity; preserved".to_string(),
+                ));
+                continue;
+            };
+            if actual_id != (d.volume_serial, d.file_index_high, d.file_index_low) {
+                preserved.push((
+                    d.dst.clone(),
+                    "directory identity changed after copy; preserved".to_string(),
+                ));
+                continue;
+            }
+            drop(f);
+            // Non-recursive kernel rmdir(2): fails atomically with DirectoryNotEmpty if populated.
+            match std::fs::remove_dir(&d.dst) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                    preserved.push((
+                        d.dst.clone(),
+                        "directory is not empty (contains unrelated or preserved files)"
+                            .to_string(),
+                    ));
+                }
+                Err(e) => {
+                    preserved.push((d.dst.clone(), format!("{e}")));
+                    retryable.push(d.clone());
+                }
+            }
+        }
     }
     (recycled, preserved, retryable, cancelled)
 }
@@ -287,11 +695,15 @@ pub fn partition_verified_copy_undo(stamps: &[CopiedItemStamp]) -> CopyUndoPlan 
             ));
             continue;
         }
-        if s.overwrote_existing {
+        if s.overwrote_existing || !is_valid_undo_path(&s.dst) {
             plan.skipped_modified.push(s.dst.clone());
             continue;
         }
-        #[cfg(windows)]
+        let Some(expected_sha) = s.sha256 else {
+            plan.skipped_modified.push(s.dst.clone());
+            continue;
+        };
+        #[cfg(any(windows, unix))]
         {
             let mut f = match open_handle_for_stamp(&s.dst, false) {
                 Ok(f) => f,
@@ -301,12 +713,12 @@ pub fn partition_verified_copy_undo(stamps: &[CopiedItemStamp]) -> CopyUndoPlan 
                     continue;
                 }
             };
-            match file_info_and_optional_hash(&mut f, false, s.sha256.is_some()) {
+            match file_info_and_optional_hash(&mut f, false, true) {
                 Ok((id, byte_len, mtime_100ns, sha256))
                     if id == (s.volume_serial, s.file_index_high, s.file_index_low)
                         && byte_len == s.byte_len
                         && mtime_100ns == s.mtime_100ns
-                        && s.sha256.is_none_or(|exp| exp == sha256) =>
+                        && verify_sha256_bytes_ct(&sha256, &expected_sha) =>
                 {
                     plan.recycle_files.push(s.dst.clone());
                 }
@@ -325,10 +737,13 @@ pub fn partition_verified_copy_undo(stamps: &[CopiedItemStamp]) -> CopyUndoPlan 
 #[cfg(test)]
 fn stamp_path_recursive(path: &Path, out: &mut Vec<CopiedItemStamp>) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || rf_core::sec::is_symlink_or_reparse(path)? {
         return Ok(());
     }
     let is_dir = meta.is_dir();
+    if !is_dir && !meta.is_file() {
+        return Ok(());
+    }
     let mut handle = open_handle_for_stamp(path, is_dir)?;
     let ((volume_serial, file_index_high, file_index_low), byte_len, mtime_100ns, sha256) =
         file_info_and_optional_hash(&mut handle, is_dir, !is_dir)?;
@@ -356,13 +771,13 @@ fn stamp_path_recursive(path: &Path, out: &mut Vec<CopiedItemStamp>) -> std::io:
 #[cfg(test)]
 pub fn stamp_copied_pairs(pairs: &[(PathBuf, PathBuf)]) -> Vec<CopiedItemStamp> {
     let mut stamps = Vec::new();
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     for (_, dst) in pairs {
         if let Err(e) = stamp_path_recursive(dst, &mut stamps) {
             log::warn!("undo stamp '{}': {e}", dst.display());
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(unix)))]
     let _ = pairs;
     stamps
 }
@@ -375,8 +790,12 @@ pub fn filter_empty_verified_dirs(
 ) -> Vec<PathBuf> {
     let mut safe_dirs = Vec::new();
     for (dir, expected_id) in dirs_bottom_up {
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         {
+            if !is_valid_undo_path(dir) {
+                skipped_modified.push(dir.clone());
+                continue;
+            }
             let mut f = match open_handle_for_stamp(dir, true) {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -393,12 +812,22 @@ pub fn filter_empty_verified_dirs(
                 skipped_modified.push(dir.clone());
                 continue;
             }
-            match std::fs::read_dir(dir) {
-                Ok(mut rd) => match rd.next() {
-                    None => safe_dirs.push(dir.clone()),
-                    Some(_) => skipped_modified.push(dir.clone()),
-                },
-                Err(_) => skipped_modified.push(dir.clone()),
+            let empty = match std::fs::read_dir(dir) {
+                Ok(mut rd) => rd.next().is_none(),
+                Err(_) => false,
+            };
+            if !empty {
+                skipped_modified.push(dir.clone());
+                continue;
+            }
+            // Re-verify identity after `read_dir` to narrow path-swap TOCTOU.
+            let still_same = open_handle_for_stamp(dir, true)
+                .and_then(|mut f2| file_info_and_optional_hash(&mut f2, true, false))
+                .is_ok_and(|(id2, _, _, _)| id2 == *expected_id);
+            if still_same {
+                safe_dirs.push(dir.clone());
+            } else {
+                skipped_modified.push(dir.clone());
             }
         }
     }
@@ -627,10 +1056,13 @@ fn undo_op(op: UndoOp, cx: &mut App) {
     };
     match op {
         UndoOp::Renamed { from, to } => {
-            let name = from
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let name = match validated_rename_leaf(&to, &from) {
+                Ok(n) => n,
+                Err(e) => {
+                    log::warn!("undo rename refused: {e}");
+                    return;
+                }
+            };
             crate::status_center::start_with(
                 cx,
                 format!("{} {name}", t!("Geri alınıyor: yeniden adlandırma →")),
@@ -686,6 +1118,31 @@ fn undo_op(op: UndoOp, cx: &mut App) {
             );
         }
         UndoOp::Copied { pairs, stamps } => {
+            // Fail closed: never claim success or delete blindly if copy verification stamps are absent.
+            if stamps.is_empty() && !pairs.is_empty() {
+                let msg = if crate::i18n::active().is_rtl() {
+                    format!(
+                        "تم تخطي التراجع التلقائي عن {} عنصر لأن بصمات التحقق غير متوفرة لحماية ملفاتك.",
+                        pairs.len()
+                    )
+                } else {
+                    format!(
+                        "Skipped automatic Copy Undo for {} item(s) because identity/SHA-256 verification stamps were unavailable.",
+                        pairs.len()
+                    )
+                };
+                if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+                    let _ = w.update(cx, |_, window, cx| {
+                        crate::prompt::notice(
+                            t!("Geri alma uyarısı").to_string(),
+                            msg,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+                return;
+            }
             let skipped_slot = std::sync::Arc::new(Mutex::new(Vec::<PathBuf>::new()));
             let skipped_ui = skipped_slot.clone();
             let title = format!(
@@ -884,10 +1341,13 @@ pub fn redo(cx: &mut App) {
     };
     match op {
         UndoOp::Renamed { from, to } => {
-            let name = to
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let name = match validated_rename_leaf(&from, &to) {
+                Ok(n) => n,
+                Err(e) => {
+                    log::warn!("redo rename refused: {e}");
+                    return;
+                }
+            };
             crate::status_center::start_with(
                 cx,
                 format!("{} {name}", t!("Yineleniyor: yeniden adlandırma →")),
@@ -1172,7 +1632,7 @@ mod tests {
 mod a07_a08_v3_tests {
     use super::*;
     use core::prelude::v1::test;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn a07_v3_multi_group_aggregator_preserves_retryable_on_second_group_failure() {
@@ -1203,6 +1663,7 @@ mod a07_a08_v3_tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn a08_v3_exact_ownership_no_permanent_fallback_cancel_lock_and_large_batch() {
         let root = std::env::temp_dir().join(format!("rf-a08-v3-{}", std::process::id()));
@@ -1377,5 +1838,159 @@ mod a07_a08_v3_tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_sha256_strict_hex_ct_eq_and_rename_leaf_validation() {
+        let root = std::env::temp_dir().join(format!("rf-undo-sec-hex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let f = root.join("payload.bin");
+        std::fs::write(&f, b"hello world").unwrap();
+        // SHA-256("hello world")
+        let good_lower = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+        let good_upper = good_lower.to_ascii_uppercase();
+        let wrong_hex = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde8";
+
+        assert!(verify_file_sha256_hex_nofollow(&f, good_lower).unwrap());
+        assert!(verify_file_sha256_hex_nofollow(&f, &good_upper).unwrap());
+        assert!(!verify_file_sha256_hex_nofollow(&f, wrong_hex).unwrap());
+
+        // Invalid hex formats must fail with InvalidInput, never silently pass or panic.
+        for bad in [
+            "",
+            "abc",
+            &format!(" {good_lower}"),
+            &format!("{good_lower}\n"),
+            &format!("{}g", "a".repeat(63)),
+            &format!("{}\0", "a".repeat(63)),
+        ] {
+            let err = verify_file_sha256_hex_nofollow(&f, bad).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "bad={bad:?}");
+        }
+
+        // validated_rename_leaf must reject traversal, cross-dir targets, empty, and NUL.
+        let p_a = root.join("a.txt");
+        let p_b = root.join("b.txt");
+        assert_eq!(validated_rename_leaf(&p_a, &p_b).unwrap(), "b.txt");
+        assert!(validated_rename_leaf(&p_a, &root.join("sub").join("b.txt")).is_err());
+        assert!(validated_rename_leaf(&p_a, &root.join("..")).is_err());
+        assert!(validated_rename_leaf(&p_a, Path::new("")).is_err());
+        assert!(validated_rename_leaf(&p_a, &root.join("bad\0name")).is_err());
+
+        // Missing SHA-256 on a file stamp MUST fail closed in both partition and execute!
+        let mut stamps = stamp_copied_pairs(&[(root.join("src"), f.clone())]);
+        assert_eq!(stamps.len(), 1);
+        stamps[0].sha256 = None;
+        let plan = partition_verified_copy_undo(&stamps);
+        assert!(plan.recycle_files.is_empty());
+        assert!(plan.skipped_modified.contains(&f));
+        let (recycled, preserved, _, _) =
+            execute_verified_copy_undo(&stamps, &AtomicBool::new(false), None);
+        assert_eq!(recycled, 0);
+        assert_eq!(preserved.len(), 1);
+        assert!(f.is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_unix_nofollow_rejects_symlink_fifo_and_preserves_swapped_or_modified_targets() {
+        let root = std::env::temp_dir().join(format!("rf-undo-sec-unix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let real = root.join("real.txt");
+        std::fs::write(&real, b"hello world").unwrap();
+        let good_hex = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+
+        // 1. Symlink and FIFO must be rejected without following or hanging.
+        let link = root.join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(verify_file_sha256_hex_nofollow(&link, good_hex).is_err());
+        assert!(open_handle_for_stamp(&link, false).is_err());
+
+        let fifo = root.join("trap.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success());
+        assert!(verify_file_sha256_hex_nofollow(&fifo, good_hex).is_err());
+        assert!(open_handle_for_stamp(&fifo, false).is_err());
+
+        // 2. Replacing a stamped copied file with a symlink pointing to a victim must preserve both!
+        let copied = dir.join("copied.txt");
+        let victim = root.join("victim.txt");
+        std::fs::write(&copied, b"ORIGINAL").unwrap();
+        std::fs::write(&victim, b"ORIGINAL").unwrap();
+        let stamps = stamp_copied_pairs(&[
+            (root.join("src"), copied.clone()),
+            (root.join("src_dir"), dir.clone()),
+        ]);
+        std::fs::remove_file(&copied).unwrap();
+        std::os::unix::fs::symlink(&victim, &copied).unwrap();
+
+        let (recycled, preserved, _, _) =
+            execute_verified_copy_undo(&stamps, &AtomicBool::new(false), None);
+        assert_eq!(recycled, 0, "symlink replacement must NOT be recycled");
+        assert!(!preserved.is_empty());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"ORIGINAL");
+        assert!(dir.is_dir(), "non-empty dir must be preserved");
+
+        // 3. Replacing a stamped directory with a symlink to a victim directory must NOT delete victim!
+        let victim_dir = root.join("victim_dir");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        let dir2 = root.join("copied_empty_dir");
+        std::fs::create_dir_all(&dir2).unwrap();
+        let dir_stamps = stamp_copied_pairs(&[(root.join("src_dir2"), dir2.clone())]);
+        std::fs::remove_dir(&dir2).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, &dir2).unwrap();
+
+        let (_, preserved_dirs, _, _) =
+            execute_verified_copy_undo(&dir_stamps, &AtomicBool::new(false), None);
+        assert_eq!(preserved_dirs.len(), 1);
+        assert!(victim_dir.is_dir(), "symlink target directory must remain intact");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_hash_reader_retries_eintr() {
+        struct EintrReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            interrupted: bool,
+        }
+        impl std::io::Read for EintrReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "simulated EINTR",
+                    ));
+                }
+                let rem = &self.data[self.pos..];
+                let n = rem.len().min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let mut r = EintrReader {
+            data: b"hello world",
+            pos: 0,
+            interrupted: false,
+        };
+        let got = hash_reader(&mut r).unwrap();
+        let expected = rf_core::sec::decode_sha256_hex(
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+        )
+        .unwrap();
+        assert!(verify_sha256_bytes_ct(&got, &expected));
     }
 }

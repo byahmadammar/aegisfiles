@@ -7,7 +7,9 @@
 //!
 //! (default: the middle of the primary monitor, 400 x 300). Window titles are not read.
 
-fn main() {
+#[cfg(windows)]
+mod win_example {
+pub(super) fn main() {
     let a: Vec<i32> = std::env::args()
         .skip(1)
         .filter_map(|s| s.parse().ok())
@@ -36,3 +38,12 @@ fn main() {
         if covered { "YES" } else { "no" }
     );
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

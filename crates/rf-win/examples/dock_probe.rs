@@ -5,6 +5,8 @@
 //!
 //!   cargo run -p rf-win --example dock_probe
 
+#[cfg(windows)]
+mod win_example {
 use std::path::Path;
 
 use rf_win::dock::identity;
@@ -17,7 +19,7 @@ fn name_of(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn main() {
+pub(super) fn main() {
     let reports = pins::inspect_pins(&RealDisk);
     println!("== PINS (the taskbar's order)");
     for r in &reports {
@@ -168,3 +170,12 @@ fn main() {
         }
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

@@ -167,6 +167,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_path_into_an_archive_still_splits() {
         let disk = SlowDisk::new(0).with_file(r"C:\data\x.zip");
@@ -189,6 +190,7 @@ mod tests {
         assert_eq!(archive_split(&disk, Path::new(r"C:\data\y.7z\in")), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_names_alone_tell_what_may_hold_an_archive() {
         assert!(!may_hold_archive(Path::new(
@@ -255,6 +257,7 @@ mod tests {
     /// A file called `x.001` that is locked against being opened: the first bytes of it cannot be read. What the UI thread asks
     /// (name only) must not depend on that: it did, while `may_hold_archive` and the tab icon went through `is_browsable`, which
     /// opens a `.001` file to see what it is. Reading the file on a WSL path is the first touch of it.
+    #[cfg(windows)]
     #[test]
     fn a_split_volume_name_is_never_opened_by_the_name_checks() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -294,6 +297,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_folders_a_breadcrumb_asks_for() {
         let got = label_paths(Path::new(r"C:\Users\demo"));

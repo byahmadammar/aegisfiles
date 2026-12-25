@@ -1,11 +1,13 @@
 //! Lists the "Open with" handlers Windows offers for an extension: `assoc_handlers .7z`.
+#[cfg(windows)]
+mod win_example {
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
     ASSOC_FILTER_NONE, ASSOC_FILTER_RECOMMENDED, IAssocHandler, SHAssocEnumHandlers,
 };
 use windows::core::HSTRING;
 
-fn main() -> windows::core::Result<()> {
+pub(super) fn main() -> windows::core::Result<()> {
     let ext = std::env::args().nth(1).unwrap_or_else(|| ".7z".into());
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -44,3 +46,12 @@ fn main() -> windows::core::Result<()> {
     }
     Ok(())
 }
+}
+
+#[cfg(windows)]
+fn main() -> windows::core::Result<()> {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

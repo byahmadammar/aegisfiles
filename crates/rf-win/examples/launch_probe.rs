@@ -1,5 +1,7 @@
 //! What a Start entry is and whether it can be started: `launch_probe <part of the name> [go]`. Without `go` nothing is started.
-fn main() -> anyhow::Result<()> {
+#[cfg(windows)]
+mod win_example {
+pub(super) fn main() -> anyhow::Result<()> {
     let want = std::env::args().nth(1).unwrap_or_default().to_lowercase();
     let go = std::env::args().nth(2).as_deref() == Some("go");
     let apps = rf_win::apps::list()?;
@@ -50,3 +52,12 @@ fn main() -> anyhow::Result<()> {
     }
     Ok(())
 }
+}
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

@@ -1028,6 +1028,7 @@ mod disk_tree_tests {
 
     /// A junction on disk, pointing back at the root it is in: the walk of the subfolders must see it as a link (the folder
     /// listing's `link`) and not enter it, or it would circle until the path is too long.
+    #[cfg(windows)]
     #[test]
     fn the_walk_on_disk_finds_differences_deep_down_and_does_not_enter_a_junction() {
         let base = std::env::temp_dir().join(format!("rf-treecompare-{}", std::process::id()));

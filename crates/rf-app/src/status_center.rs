@@ -4219,9 +4219,10 @@ mod tests {
         assert_eq!(bad.view().stage, Stage::Hidden);
     }
 
+    #[cfg(windows)]
     #[test]
     fn b02_11_product_undo_callback_propagates_occupied_denied_and_mixed_volume_cancel_to_ui() {
-        use rf_win::fastcopy::{PartialUndoError, Resolve, UndoIssueKind, Verify};
+        use rf_win::fastcopy::{PartialUndoError, UndoIssueKind, Verify};
         use rf_win::fileops::{Tracker, Transfer};
         use std::os::windows::fs::OpenOptionsExt;
         use std::path::{Path, PathBuf};

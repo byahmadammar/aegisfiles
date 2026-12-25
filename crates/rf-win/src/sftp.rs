@@ -46,8 +46,95 @@ pub fn is_sftp(p: &Path) -> bool {
         .is_some_and(|s| s.len() > 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"sftp://"))
 }
 
+fn find_userinfo_colon(userinfo: &str) -> Option<usize> {
+    let raw = userinfo.find(':');
+    let enc = {
+        let b = userinfo.as_bytes();
+        let mut found = None;
+        if b.len() >= 3 {
+            for i in 0..=b.len() - 3 {
+                if b[i] == b'%' && b[i + 1] == b'3' && matches!(b[i + 2], b'a' | b'A') {
+                    found = Some(i);
+                    break;
+                }
+            }
+        }
+        found
+    };
+    match (raw, enc) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn parse_host_port(hostport: &str, default_port: u16) -> Option<(String, u16)> {
+    if hostport.is_empty() {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = hostport.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        if addr.is_empty()
+            || !addr.contains(':')
+            || !addr
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%' | '_' | '-'))
+        {
+            return None;
+        }
+        let port = if after.is_empty() {
+            default_port
+        } else {
+            let p = after.strip_prefix(':')?;
+            if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let port: u16 = p.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            port
+        };
+        (addr, port)
+    } else {
+        if hostport.contains('[') || hostport.contains(']') {
+            return None;
+        }
+        match hostport.split_once(':') {
+            Some((h, p)) => {
+                if h.is_empty() || p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                let port: u16 = p.parse().ok()?;
+                if port == 0 {
+                    return None;
+                }
+                (h, port)
+            }
+            None => (hostport, default_port),
+        }
+    };
+    if host.is_empty()
+        || host.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || rf_core::history::is_bidi_control(c)
+                || matches!(c, '?' | '#' | '@' | '/' | '\\')
+        })
+    {
+        return None;
+    }
+    Some((host.to_string(), port))
+}
+
 impl SftpUrl {
     pub fn parse(s: &str) -> Option<SftpUrl> {
+        if s.chars()
+            .any(|c| c.is_control() || rf_core::history::is_bidi_control(c))
+        {
+            return None;
+        }
         let s = s.replace('\\', "/");
         let rest = s
             .get(..7)
@@ -59,26 +146,20 @@ impl SftpUrl {
         };
         let (user, hostport) = match authority.rfind('@') {
             // (a password in the address is left out: it would sit in the history and the tab's title)
-            Some(i) => (
-                authority[..i]
-                    .split(':')
-                    .next()
-                    .filter(|u| !u.is_empty())
-                    .map(str::to_string),
-                &authority[i + 1..],
-            ),
+            Some(i) => {
+                let userinfo = &authority[..i];
+                let raw_user = match find_userinfo_colon(userinfo) {
+                    Some(colon) => &userinfo[..colon],
+                    None => userinfo,
+                };
+                (
+                    (!raw_user.is_empty()).then(|| raw_user.to_string()),
+                    &authority[i + 1..],
+                )
+            }
             None => (None, authority),
         };
-        let (host, port) = match hostport.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-                (h, p.parse().ok()?)
-            }
-            _ => (hostport, 22),
-        };
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        if host.is_empty() {
-            return None;
-        }
+        let (host, port) = parse_host_port(hostport, 22)?;
         let mut path = path.to_string();
         while path.contains("//") {
             path = path.replace("//", "/");
@@ -86,8 +167,12 @@ impl SftpUrl {
         while path.len() > 1 && path.ends_with('/') {
             path.pop();
         }
+        // Reject lexical traversal segments in remote paths before any server command is issued.
+        if path.split('/').any(|seg| seg == "." || seg == "..") {
+            return None;
+        }
         Some(SftpUrl {
-            host: host.to_string(),
+            host,
             port,
             user,
             path,
@@ -102,9 +187,13 @@ impl SftpUrl {
             .unwrap_or_default()
     }
 
-    /// What one connection is kept and asked about under: `user@host:port`.
+    /// What one connection is kept and asked about under: `user@host:port` (or `user@[ipv6]:port`).
     pub fn target(&self) -> String {
-        format!("{}@{}:{}", self.user_name(), self.host, self.port)
+        if self.host.contains(':') {
+            format!("{}@[{}]:{}", self.user_name(), self.host, self.port)
+        } else {
+            format!("{}@{}:{}", self.user_name(), self.host, self.port)
+        }
     }
 }
 
@@ -129,6 +218,20 @@ pub enum Question {
 
 const MARK: &str = "\u{1}sftp:";
 
+fn sanitize_question_field(s: &str) -> String {
+    rf_core::history::redact_credentials(s)
+        .chars()
+        .filter(|c| !c.is_control() && !rf_core::history::is_bidi_control(*c))
+        .collect()
+}
+
+fn valid_question_field(s: &str) -> bool {
+    !s.is_empty()
+        && !s
+            .chars()
+            .any(|c| c.is_control() || rf_core::history::is_bidi_control(c))
+}
+
 impl Question {
     pub fn encode(&self) -> String {
         match self {
@@ -136,12 +239,22 @@ impl Question {
                 target,
                 algorithm,
                 fingerprint,
-            } => format!("{MARK}key\n{target}\n{algorithm}\n{fingerprint}"),
+            } => format!(
+                "{MARK}key\n{}\n{}\n{}",
+                sanitize_question_field(target),
+                sanitize_question_field(algorithm),
+                sanitize_question_field(fingerprint),
+            ),
             Question::Password {
                 target,
                 wrong,
                 keys,
-            } => format!("{MARK}pw{}{}\n{target}", u8::from(*wrong), u8::from(*keys)),
+            } => format!(
+                "{MARK}pw{}{}\n{}",
+                u8::from(*wrong),
+                u8::from(*keys),
+                sanitize_question_field(target),
+            ),
         }
     }
 
@@ -150,16 +263,34 @@ impl Question {
         let rest = error.strip_prefix(MARK)?;
         let mut lines = rest.split('\n');
         match lines.next()? {
-            "key" => Some(Question::UnknownKey {
-                target: lines.next()?.to_string(),
-                algorithm: lines.next()?.to_string(),
-                fingerprint: lines.next()?.to_string(),
-            }),
-            kind @ ("pw00" | "pw01" | "pw10" | "pw11") => Some(Question::Password {
-                target: lines.next()?.to_string(),
-                wrong: kind.as_bytes()[2] == b'1',
-                keys: kind.as_bytes()[3] == b'1',
-            }),
+            "key" => {
+                let target = lines.next()?;
+                let algorithm = lines.next()?;
+                let fingerprint = lines.next()?;
+                if lines.next().is_some()
+                    || !valid_question_field(target)
+                    || !valid_question_field(algorithm)
+                    || !valid_question_field(fingerprint)
+                {
+                    return None;
+                }
+                Some(Question::UnknownKey {
+                    target: target.to_string(),
+                    algorithm: algorithm.to_string(),
+                    fingerprint: fingerprint.to_string(),
+                })
+            }
+            kind @ ("pw00" | "pw01" | "pw10" | "pw11") => {
+                let target = lines.next()?;
+                if lines.next().is_some() || !valid_question_field(target) {
+                    return None;
+                }
+                Some(Question::Password {
+                    target: target.to_string(),
+                    wrong: kind.as_bytes()[2] == b'1',
+                    keys: kind.as_bytes()[3] == b'1',
+                })
+            }
             _ => None,
         }
     }
@@ -318,16 +449,16 @@ impl client::Handler for Client {
 
 fn fail(text: impl Into<String>) -> std::io::Error {
     let msg = text.into();
-    let redacted = if msg.contains("://") {
-        crate::remote::redact_remote_url(&msg)
-    } else {
-        msg
-    };
-    std::io::Error::other(redacted)
+    // Always pass error text through the canonical redactor & control/bidi sanitizer so
+    // embedded URLs, bare credentials, CRLF, BiDi overrides, and spoofed `\u{1}sftp:` markers
+    // can never reach logs or UI handlers.
+    std::io::Error::other(crate::remote::redact_remote_url(&msg))
 }
 
 fn asked(q: Question) -> std::io::Error {
-    fail(q.encode())
+    // `Question::encode` emits the intentional `\u{1}sftp:` wire marker with sanitized fields;
+    // bypass `fail()` so only trusted in-process prompts can emit `MARK`.
+    std::io::Error::other(q.encode())
 }
 
 async fn connect(u: &SftpUrl) -> std::io::Result<Conn> {
@@ -546,6 +677,17 @@ fn says(e: &russh_sftp::client::error::Error) -> String {
 
 /// `/~` and `/~/…` on the server's home folder.
 async fn real_path(sftp: &SftpSession, path: &str) -> std::io::Result<String> {
+    if !path.starts_with('/')
+        || path
+            .chars()
+            .any(|c| c.is_control() || rf_core::history::is_bidi_control(c))
+        || path.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            crate::tr::tr("invalid SFTP address"),
+        ));
+    }
     let Some(rest) = path
         .strip_prefix("/~")
         .filter(|r| r.is_empty() || r.starts_with('/'))
@@ -553,7 +695,20 @@ async fn real_path(sftp: &SftpSession, path: &str) -> std::io::Result<String> {
         return Ok(path.to_string());
     };
     let home = sftp.canonicalize(".").await.map_err(|e| fail(says(&e)))?;
-    Ok(format!("{}{rest}", home.trim_end_matches('/')))
+    if !home.starts_with('/')
+        || home
+            .chars()
+            .any(|c| c.is_control() || rf_core::history::is_bidi_control(c))
+        || home.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return Err(fail("invalid remote home path"));
+    }
+    let base = home.trim_end_matches('/');
+    if base.is_empty() && rest.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("{base}{rest}"))
+    }
 }
 
 async fn list_on(sftp: &SftpSession, path: &str) -> std::io::Result<Vec<Entry>> {
@@ -588,13 +743,43 @@ async fn list_on(sftp: &SftpSession, path: &str) -> std::io::Result<Vec<Entry>> 
 /// Whether a server's name can stand for one item of the folder. The app makes an item's location by joining its name to the
 /// folder's, and on Windows a name holding `\`, `/` or a drive (`C:\Windows`) would not stay under the `sftp://` folder: it could
 /// make a local path the read-only guards let through. A server may send any bytes, so such names are left out of the listing.
-fn safe_name(name: &str) -> bool {
+pub(crate) fn safe_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
+        && !name.chars().any(|c| {
+            c.is_control()
+                || rf_core::history::is_bidi_override_or_isolate(c)
+                || matches!(c, '/' | '\\' | ':')
+        })
+}
+
+/// Cross-platform check of whether `name` is a safe Windows filename (rejecting traversal,
+/// control/BiDi-override chars, illegal Windows chars, trailing dots/spaces, and DOS device names
+/// including `CONIN$`/`CONOUT$` and superscript `COM¹`/`LPT³`).
+pub fn windows_name_ok(name: &str) -> bool {
+    const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    // Use char iteration (NOT byte len == 4!) because superscripts `¹`, `²`, `³` are 2-byte UTF-8.
+    let numbered = (stem.starts_with("COM") || stem.starts_with("LPT")) && {
+        let mut rest = stem[3..].chars();
+        matches!(
+            (rest.next(), rest.next()),
+            (Some(c), None) if c.is_ascii_digit() || matches!(c, '¹' | '²' | '³')
+        )
+    };
+    safe_name(name)
+        && !name.ends_with(['.', ' '])
         && !name
             .chars()
-            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+            .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+        && !DEVICES.contains(&stem.as_str())
+        && !numbered
 }
 
 /// An entry as the folder view shows it; names starting with a dot are hidden, as Unix keeps them.
@@ -608,25 +793,7 @@ pub fn local_name_ok(name: &str) -> bool {
 
 #[cfg(windows)]
 pub fn local_name_ok(name: &str) -> bool {
-    const DEVICES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .to_ascii_uppercase();
-    let numbered = (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && stem.len() == 4
-        && stem[3..]
-            .chars()
-            .all(|c| c.is_ascii_digit() || "¹²³".contains(c));
-    safe_name(name)
-        && !name.ends_with(['.', ' '])
-        && !name
-            .chars()
-            .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
-        && !DEVICES.contains(&stem.as_str())
-        && !numbered
+    windows_name_ok(name)
 }
 
 fn entry(name: &str, dir: bool, size: u64, mtime: Option<u32>) -> Entry {
@@ -704,7 +871,25 @@ fn sftp_error(what: &'static str, path: &str, e: impl std::fmt::Display) -> std:
 /// Deletes `url`: a file, or a folder with all it holds. A link is deleted itself, never what it points to, and only what the
 /// listing said is a folder is emptied.
 pub fn delete(url: &str, is_dir: bool) -> std::io::Result<()> {
+    let u = SftpUrl::parse(url).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            crate::tr::tr("invalid SFTP address"),
+        )
+    })?;
+    if u.path == "/" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to delete SFTP root '/'",
+        ));
+    }
     on_server(url, async |sftp, path| {
+        if path == "/" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to delete SFTP root '/'",
+            ));
+        }
         delete_on(sftp, path, is_dir, 0).await
     })
 }
@@ -756,7 +941,25 @@ pub fn rename(url: &str, new_name: &str) -> std::io::Result<()> {
             crate::tr::tr("invalid name"),
         ));
     }
+    let u = SftpUrl::parse(url).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            crate::tr::tr("invalid SFTP address"),
+        )
+    })?;
+    if u.path == "/" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot rename SFTP root '/'",
+        ));
+    }
     on_server(url, async |sftp, path| {
+        if path == "/" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot rename SFTP root '/'",
+            ));
+        }
         let parent = path
             .rsplit_once('/')
             .map_or("/", |(p, _)| if p.is_empty() { "/" } else { p })
@@ -883,10 +1086,34 @@ pub fn new_file(dir_url: &str, name: &str) -> std::io::Result<()> {
     })
 }
 
-/// Downloads the file `url` to `dest`.
+fn reject_non_regular_dest(dest: &Path) -> std::io::Result<()> {
+    match rf_core::sec::is_symlink_or_reparse(dest) {
+        Ok(true) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to overwrite symlink or reparse point",
+        )),
+        Ok(false) => {
+            let meta = std::fs::symlink_metadata(dest)?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to overwrite non-regular file",
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Downloads the file `url` to `dest`, refusing symlink/reparse/non-regular targets and staging
+/// through a unique `create_new` sibling file so mid-stream failures never leak partial files or
+/// clobber an existing copy.
 pub fn download(url: &str, dest: &Path) -> std::io::Result<()> {
+    reject_non_regular_dest(dest)?;
     on_server(url, async |sftp, path| {
-        fetch(sftp, path, false, dest, 0, &mut Vec::new()).await
+        fetch(sftp, path, false, dest, 0, true, &mut Vec::new()).await
     })
 }
 
@@ -906,10 +1133,20 @@ pub struct Fetched {
 /// first), and a link to a folder. A cut deletes on the server only what came down whole. An item whose own name cannot be used,
 /// or that would land on an item already in `dest_dir`, is an error: it is not written under another name.
 pub fn download_checked(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Result<Fetched> {
-    let name = SftpUrl::parse(url)
-        .and_then(|u| u.path.rsplit('/').next().map(str::to_string))
+    let parsed = SftpUrl::parse(url).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            crate::tr::tr("invalid SFTP address"),
+        )
+    })?;
+    let name = parsed
+        .path
+        .rsplit('/')
+        .next()
+        .map(str::to_string)
         .unwrap_or_default();
     if !local_name_ok(&name) {
+        let safe_display = crate::remote::redact_remote_url(&name);
         let msg = if cfg!(windows) {
             "{name}: this name cannot be used on Windows"
         } else {
@@ -917,11 +1154,12 @@ pub fn download_checked(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Re
         };
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            crate::tr::tr(msg).replace("{name}", &name),
+            crate::tr::tr(msg).replace("{name}", &safe_display),
         ));
     }
     let local = dest_dir.join(&name);
     if local.symlink_metadata().is_ok() {
+        let safe_display = crate::remote::redact_remote_url(&name);
         let msg = if cfg!(windows) {
             "{name}: an item of this name is already copied (Windows does not tell names apart by case)"
         } else {
@@ -929,12 +1167,12 @@ pub fn download_checked(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Re
         };
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            crate::tr::tr(msg).replace("{name}", &name),
+            crate::tr::tr(msg).replace("{name}", &safe_display),
         ));
     }
     let left_out = on_server(url, async |sftp, path| {
         let mut left_out = Vec::new();
-        fetch(sftp, path, is_dir, &local, 0, &mut left_out)
+        fetch(sftp, path, is_dir, &local, 0, false, &mut left_out)
             .await
             .map(|()| left_out)
     })?;
@@ -944,16 +1182,30 @@ pub fn download_checked(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Re
     })
 }
 
+/// Cross-platform helper for [`comes_down`], allowing both Windows and POSIX collision rules to
+/// be verified on any host OS.
+fn comes_down_with_policy(
+    name: &str,
+    taken: &mut std::collections::HashSet<String>,
+    windows_rules: bool,
+) -> bool {
+    let ok = if windows_rules {
+        windows_name_ok(name)
+    } else {
+        safe_name(name)
+    };
+    ok && taken.insert(if windows_rules {
+        name.to_lowercase()
+    } else {
+        name.to_string()
+    })
+}
+
 /// Whether the item `name` of a server's folder is written into the local copy: a name Windows can use as it is, and not one that
 /// differs only in case from a name already written there (`taken`, which it joins).
 fn comes_down(name: &str, taken: &mut std::collections::HashSet<String>) -> bool {
     // (Linux tells names apart by case: `File.txt` and `file.txt` are two files there)
-    local_name_ok(name)
-        && taken.insert(if cfg!(windows) {
-            name.to_lowercase()
-        } else {
-            name.to_string()
-        })
+    comes_down_with_policy(name, taken, cfg!(windows))
 }
 
 async fn fetch(
@@ -962,37 +1214,89 @@ async fn fetch(
     is_dir: bool,
     local: &Path,
     depth: u32,
+    allow_overwrite_root: bool,
     left_out: &mut Vec<String>,
 ) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt;
     if !is_dir {
+        let created_new = !allow_overwrite_root || depth > 0;
+        if !created_new {
+            reject_non_regular_dest(local)?;
+        }
         let mut from = sftp
             .open(path.as_str())
             .await
             .map_err(|e| sftp_error("SFTP download", &path, e))?;
-        // (inside a folder `create_new`: nothing is written over, so two names Windows takes for one cannot meet in one file; the
-        // item itself may replace its own earlier copy, as an opened file does)
-        let mut to = if depth == 0 {
-            std::fs::File::create(local)?
+        // Use atomic `create_new` directly for `download_checked` & nested items, or stage into a
+        // unique `create_new` sibling file + atomic rename when `download` may refresh a regular
+        // cached file — never following symlinks and always cleaning up partial files on error.
+        let (mut to, write_target, staged) = if created_new {
+            if depth == 0
+                && let Some(parent) = local.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            (std::fs::File::create_new(local)?, local.to_path_buf(), false)
         } else {
-            std::fs::File::create_new(local)?
+            let parent = local
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            std::fs::create_dir_all(parent)?;
+            let (f, stage_path) = rf_core::sec::create_unique_temp_file(parent, ".rf-sftp-dl")?;
+            (f, stage_path, true)
         };
         let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            let n = from
-                .read(&mut buf)
-                .await
-                .map_err(|e| sftp_error("SFTP download", &path, e))?;
-            if n == 0 {
-                return Ok(());
+        let copy_res: std::io::Result<()> = async {
+            loop {
+                let n = from
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| sftp_error("SFTP download", &path, e))?;
+                if n == 0 {
+                    std::io::Write::flush(&mut to)?;
+                    to.sync_all()?;
+                    return Ok(());
+                }
+                std::io::Write::write_all(&mut to, &buf[..n])?;
             }
-            std::io::Write::write_all(&mut to, &buf[..n])?;
         }
+        .await;
+        drop(to);
+        if let Err(e) = copy_res {
+            let _ = std::fs::remove_file(&write_target);
+            return Err(e);
+        }
+        if staged {
+            if let Err(e) = reject_non_regular_dest(local) {
+                let _ = std::fs::remove_file(&write_target);
+                return Err(e);
+            }
+            if let Err(e) = std::fs::rename(&write_target, local) {
+                let _ = std::fs::remove_file(&write_target);
+                return Err(e);
+            }
+            let _ = rf_core::sec::sync_parent_dir(local);
+        }
+        return Ok(());
     }
     if depth > 64 {
         return Err(sftp_error("SFTP download", &path, "folders too deep"));
     }
-    std::fs::create_dir_all(local)?;
+    if depth == 0 && !allow_overwrite_root {
+        if let Some(parent) = local.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::create_dir(local)?;
+    } else if depth > 0 {
+        // Atomic non-following dir creation inside downloaded trees prevents pre-planted symlink escape.
+        std::fs::create_dir(local)?;
+    } else {
+        std::fs::create_dir_all(local)?;
+    }
     let read = sftp
         .read_dir(path.as_str())
         .await
@@ -1031,6 +1335,7 @@ async fn fetch(
             dir,
             &local.join(&name),
             depth + 1,
+            false,
             left_out,
         ))
         .await?;
@@ -1094,11 +1399,23 @@ pub fn upload_file_handle_hashed_with_cancel(
     let f_ro: &std::fs::File = file;
     on_server(remote_file_url, async |sftp, path| {
         use std::io::Seek;
+        if path == "/" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot upload a file onto SFTP root '/'",
+            ));
+        }
         let (parent, leaf) = match path.rsplit_once('/') {
             Some(("", n)) => ("/", n),
             Some((p, n)) => (p, n),
             None => ("/", path.as_str()),
         };
+        if !safe_name(leaf) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                crate::tr::tr("invalid name"),
+            ));
+        }
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let ts = std::time::SystemTime::now()
@@ -1155,9 +1472,9 @@ pub fn upload_file_handle_hashed_with_cancel(
                 Ok(()) => primary,
                 Err(ce) => std::io::Error::new(
                     primary.kind(),
-                    format!(
+                    crate::remote::redact_remote_url(&format!(
                         "{primary} (additionally failed cleaning remote stage '{stage}': {ce})"
-                    ),
+                    )),
                 ),
             }
         };
@@ -1178,7 +1495,15 @@ pub fn upload_file_handle_hashed_with_cancel(
         }
         // Standard SFTP v3 SSH_FXP_RENAME: atomic and strictly non-clobbering by protocol spec.
         if let Err(e) = sftp.rename(stage.as_str(), path.as_str()).await {
-            return Err(cleanup_err(sftp_error("SFTP publish", &path, e)).await);
+            let publish_err = if sftp.symlink_metadata(path.as_str()).await.is_ok() {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    sftp_error("SFTP publish", &path, "already exists").to_string(),
+                )
+            } else {
+                sftp_error("SFTP publish", &path, e)
+            };
+            return Err(cleanup_err(publish_err).await);
         }
         Ok((hasher.finalize().into(), total))
     })
@@ -1198,10 +1523,17 @@ pub fn remote_file_sha256(url: &str, max_bytes: u64) -> std::io::Result<Option<[
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncReadExt;
     on_server(url, async |sftp, path| {
+        // Use lstat (`symlink_metadata`) so a remote symlink swap cannot redirect verification.
         let meta = sftp
-            .metadata(path.as_str())
+            .symlink_metadata(path.as_str())
             .await
             .map_err(|e| sftp_error("SFTP stat", &path, e))?;
+        if meta.is_symlink() || meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                sftp_error("SFTP verify", &path, "target is not a regular file").to_string(),
+            ));
+        }
         if let Some(sz) = meta.size
             && sz > max_bytes
         {
@@ -1224,9 +1556,23 @@ pub fn remote_file_sha256(url: &str, max_bytes: u64) -> std::io::Result<Option<[
             }
             total = total.saturating_add(n as u64);
             if total > max_bytes {
+                if meta.size.is_some() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "remote file grew past verification limit",
+                    ));
+                }
                 return Ok(None);
             }
             hasher.update(&buf[..n]);
+        }
+        if let Some(expected) = meta.size
+            && total != expected
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "remote file size changed during SHA-256 verification",
+            ));
         }
         Ok(Some(hasher.finalize().into()))
     })
@@ -1242,7 +1588,7 @@ pub fn upload_tree(local: &Path, dir_url: &str) -> std::io::Result<()> {
 }
 
 fn local_name(local: &Path) -> std::io::Result<String> {
-    local
+    let name = local
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .ok_or_else(|| {
@@ -1250,7 +1596,14 @@ fn local_name(local: &Path) -> std::io::Result<String> {
                 std::io::ErrorKind::InvalidInput,
                 crate::tr::tr("dosya adı yok"),
             )
-        })
+        })?;
+    if !safe_name(&name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            crate::tr::tr("invalid name"),
+        ));
+    }
+    Ok(name)
 }
 
 async fn put_tree(
@@ -1259,7 +1612,14 @@ async fn put_tree(
     remote: String,
     depth: u32,
 ) -> std::io::Result<()> {
-    if !local.is_dir() {
+    let meta = std::fs::symlink_metadata(local)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to upload symlink: {}", local.display()),
+        ));
+    }
+    if !meta.is_dir() {
         return put(sftp, local, remote).await;
     }
     if depth > 64 {
@@ -1280,18 +1640,37 @@ async fn put_tree(
 async fn put(sftp: &SftpSession, local: &Path, remote: String) -> std::io::Result<()> {
     use russh_sftp::protocol::OpenFlags;
     use tokio::io::AsyncWriteExt;
+    if remote == "/" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot upload a file onto SFTP root '/'",
+        ));
+    }
     let (parent, leaf) = match remote.rsplit_once('/') {
         Some(("", n)) => ("/", n),
         Some((p, n)) => (p, n),
         None => ("/", remote.as_str()),
     };
+    if !safe_name(leaf) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            crate::tr::tr("invalid name"),
+        ));
+    }
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     let stage = join(
         parent,
-        &format!(".{leaf}.rfstage-{}-{nonce:x}.part", std::process::id()),
+        &format!(
+            ".{leaf}.rfstage-{}-{ts:x}-{nonce:x}.part",
+            std::process::id()
+        ),
     );
-    let mut from = std::fs::File::open(local)?;
+    let mut from = crate::remote::open_local_regular_file(local)?;
+    let pre = crate::remote::local_handle_stamp(&from)?;
     let mut to = sftp
         .open_with_flags(
             stage.as_str(),
@@ -1300,12 +1679,14 @@ async fn put(sftp: &SftpSession, local: &Path, remote: String) -> std::io::Resul
         .await
         .map_err(|e| sftp_error("SFTP exclusive stage", &stage, e))?;
     let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
     let stream_res = async {
         loop {
             let n = std::io::Read::read(&mut from, &mut buf)?;
             if n == 0 {
                 break;
             }
+            total = total.saturating_add(n as u64);
             to.write_all(&buf[..n])
                 .await
                 .map_err(|e| sftp_error("SFTP upload", &stage, e))?;
@@ -1316,13 +1697,43 @@ async fn put(sftp: &SftpSession, local: &Path, remote: String) -> std::io::Resul
     }
     .await;
     drop(to);
+
+    let cleanup_err = async |primary: std::io::Error| -> std::io::Error {
+        match sftp.remove_file(stage.as_str()).await {
+            Ok(()) => primary,
+            Err(ce) => std::io::Error::new(
+                primary.kind(),
+                crate::remote::redact_remote_url(&format!(
+                    "{primary} (additionally failed cleaning remote stage '{stage}': {ce})"
+                )),
+            ),
+        }
+    };
+
     if let Err(e) = stream_res {
-        let _ = sftp.remove_file(stage.as_str()).await;
-        return Err(e);
+        return Err(cleanup_err(e).await);
+    }
+    let post = match crate::remote::local_handle_stamp(&from) {
+        Ok(p) => p,
+        Err(e) => return Err(cleanup_err(e).await),
+    };
+    if post != pre || total != pre.byte_len {
+        return Err(cleanup_err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "local source file changed during SFTP upload",
+        ))
+        .await);
     }
     if let Err(e) = sftp.rename(stage.as_str(), remote.as_str()).await {
-        let _ = sftp.remove_file(stage.as_str()).await;
-        return Err(sftp_error("SFTP publish", &remote, e));
+        let publish_err = if sftp.symlink_metadata(remote.as_str()).await.is_ok() {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                sftp_error("SFTP publish", &remote, "already exists").to_string(),
+            )
+        } else {
+            sftp_error("SFTP publish", &remote, e)
+        };
+        return Err(cleanup_err(publish_err).await);
     }
     Ok(())
 }
@@ -1341,14 +1752,21 @@ mod tests {
             "nul-ish.txt",
             "a b",
         ] {
+            assert!(windows_name_ok(ok), "{ok}");
             assert!(local_name_ok(ok), "{ok}");
         }
         for bad in [
             "CON",
             "con.txt",
+            "CON .txt",
+            "CONIN$",
+            "CONOUT$.log",
             "NUL",
             "aux.tar.gz",
             "COM1",
+            "COM¹",
+            "COM².txt",
+            "LPT³.log",
             "lpt9.log",
             "a.",
             "a ",
@@ -1356,8 +1774,25 @@ mod tests {
             "a*",
             "x|y",
             "...",
+            "inv\u{202E}gpj.exe",
         ] {
+            assert!(!windows_name_ok(bad), "{bad}");
+            #[cfg(windows)]
             assert!(!local_name_ok(bad), "{bad}");
+        }
+        #[cfg(not(windows))]
+        for bad_posix in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            r"a\b",
+            "a:b",
+            "a\0b",
+            "a\nb",
+            "inv\u{202E}gpj.exe",
+        ] {
+            assert!(!local_name_ok(bad_posix), "{bad_posix:?}");
         }
     }
 
@@ -1375,7 +1810,7 @@ mod tests {
 
     #[test]
     fn a_name_that_would_leave_the_folder_is_left_out() {
-        for ok in ["readme.txt", ".profile", "a b", "ünï"] {
+        for ok in ["readme.txt", ".profile", "a b", "ünï", "تقرير.txt"] {
             assert!(safe_name(ok), "{ok}");
         }
         for bad in [
@@ -1388,6 +1823,9 @@ mod tests {
             r"C:\Windows",
             "x\0y",
             "x\ny",
+            "x\ry",
+            "doc\u{202E}fdp.exe",
+            "doc\u{2066}hidden",
         ] {
             assert!(!safe_name(bad), "{bad:?}");
         }
@@ -1408,6 +1846,7 @@ mod tests {
         assert_eq!(SftpUrl::parse("SFTP://h").unwrap().path, "/");
         assert_eq!(SftpUrl::parse("sftp://h//a///b").unwrap().path, "/a/b");
         assert_eq!(SftpUrl::parse("sftp://[::1]:22/x").unwrap().host, "::1");
+        assert_eq!(SftpUrl::parse("sftp://[::1]/x").unwrap().host, "::1");
         assert!(SftpUrl::parse("sftp:///x").is_none());
         assert!(SftpUrl::parse("ftp://h/x").is_none());
     }
@@ -1418,6 +1857,119 @@ mod tests {
         assert_eq!(u.user.as_deref(), Some("me"));
         assert_eq!(u.target(), "me@h:22");
         assert!(!format!("{u:?}").contains("secret"));
+    }
+
+    #[test]
+    fn redteam_sftp_url_parse_rejects_credential_host_ipv6_malformed_traversal_and_controls() {
+        // Malformed URL missing `@` must NOT treat `:SECRET` as part of hostname.
+        assert!(SftpUrl::parse("sftp://alice:TOP_SECRET/dir").is_none());
+        assert!(SftpUrl::parse("sftp://:TOP_SECRET/dir").is_none());
+        assert!(SftpUrl::parse("sftp://host:notaport/dir").is_none());
+        assert!(SftpUrl::parse("sftp://host:0/dir").is_none());
+        assert!(SftpUrl::parse("sftp://host:99999/dir").is_none());
+
+        // IPv6 literals: valid with/without port, invalid ports/brackets rejected.
+        let v6 = SftpUrl::parse("sftp://alice:p@ss@[::1]:2222/pub").unwrap();
+        assert_eq!((v6.host.as_str(), v6.port, v6.user.as_deref()), ("::1", 2222, Some("alice")));
+        assert_eq!(v6.target(), "alice@[::1]:2222");
+        assert!(!format!("{v6:?}").contains("p@ss"));
+        assert!(SftpUrl::parse("sftp://[::1]:abc/pub").is_none());
+        assert!(SftpUrl::parse("sftp://[::1]:0/pub").is_none());
+        assert!(SftpUrl::parse("sftp://[::1/pub").is_none());
+        assert!(SftpUrl::parse("sftp://::1]/pub").is_none());
+        assert!(SftpUrl::parse("sftp://[notipv6]/pub").is_none());
+
+        // Percent-encoded `%3A` password and empty username must never leak into user/target/Debug.
+        let enc = SftpUrl::parse("sftp://alice%3ASECRET99@host:22/x").unwrap();
+        assert_eq!(enc.user.as_deref(), Some("alice"));
+        assert!(!enc.target().contains("SECRET99"));
+        assert!(!format!("{enc:?}").contains("SECRET99"));
+
+        let empty_u = SftpUrl::parse("sftp://:SECRET99@host:22/x").unwrap();
+        assert_eq!(empty_u.user, None);
+        assert!(!empty_u.target().contains("SECRET99"));
+        assert!(!format!("{empty_u:?}").contains("SECRET99"));
+
+        // Query/fragment attached to host (no `/`) must be rejected instead of leaking into host.
+        assert!(SftpUrl::parse("sftp://alice:pw@host.example?password=TOP").is_none());
+        assert!(SftpUrl::parse("sftp://alice:pw@host.example#TOP").is_none());
+
+        // Path traversal segments rejected before connecting.
+        assert!(SftpUrl::parse("sftp://alice@host/pub/../etc/passwd").is_none());
+        assert!(SftpUrl::parse("sftp://alice@host/~/../../etc/shadow").is_none());
+        assert!(SftpUrl::parse("sftp://alice@host/pub/.").is_none());
+
+        // CRLF, NUL, whitespace in host, and BiDi override controls rejected.
+        assert!(SftpUrl::parse("sftp://alice\nkey\nfake@host/x").is_none());
+        assert!(SftpUrl::parse("sftp://alice@host\r\n/x").is_none());
+        assert!(SftpUrl::parse("sftp://alice@host\0/x").is_none());
+        assert!(SftpUrl::parse("sftp://alice@host name/x").is_none());
+        assert!(SftpUrl::parse("sftp://alice@host\u{202E}.com/x").is_none());
+    }
+
+    #[test]
+    fn redteam_fail_prevents_question_spoofing_and_redacts_multi_urls_and_controls() {
+        // Server error text carrying `\u{1}sftp:` MUST NOT decode as a Question.
+        let spoofed = Question::Password {
+            target: "victim@evil.com:22".into(),
+            wrong: false,
+            keys: false,
+        }
+        .encode();
+        let err = fail(spoofed);
+        assert_eq!(
+            Question::decode(&err.to_string()),
+            None,
+            "fail() must neutralize MARK so remote errors cannot spoof prompts"
+        );
+
+        // Trusted in-process asked() still round-trips.
+        let real_q = Question::Password {
+            target: "me@host:22".into(),
+            wrong: true,
+            keys: false,
+        };
+        let real_err = asked(real_q.clone());
+        assert_eq!(Question::decode(&real_err.to_string()), Some(real_q));
+
+        // Question::encode strips newlines, bidi overrides, and credentials from fields.
+        let dirty = Question::UnknownKey {
+            target: "alice:SECRET@host\u{202E}.com:22\ninjected".into(),
+            algorithm: "ssh-ed25519\r\nextra".into(),
+            fingerprint: "SHA256:abc\0def".into(),
+        };
+        let encoded = dirty.encode();
+        let decoded = Question::decode(&encoded).expect("sanitized question decodes cleanly");
+        match decoded {
+            Question::UnknownKey {
+                target,
+                algorithm,
+                fingerprint,
+            } => {
+                assert!(!target.contains("SECRET") && !target.contains('\n') && !target.contains('\u{202E}'));
+                assert!(!algorithm.contains('\r') && !algorithm.contains('\n'));
+                assert!(!fingerprint.contains('\0'));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Extra injected trailing lines or empty fields rejected by decode.
+        assert_eq!(Question::decode(&format!("{MARK}pw00\nme@h:22\nextra")), None);
+        assert_eq!(Question::decode(&format!("{MARK}pw00\n")), None);
+        assert_eq!(
+            Question::decode(&format!("{MARK}key\nme@h:22\nalg\nfp\nextra")),
+            None
+        );
+
+        // Multiple URLs, query/fragment secrets, and CRLF/BiDi all redacted in fail().
+        let multi = fail(
+            "failed sftp://u1:PASS1@h1:22/a?token=TOK1#F1 and FTPS://:PASS2@[::1]:990/b?password=PASS3#F2\r\n\u{202E}bad",
+        )
+        .to_string();
+        for tok in ["u1", "PASS1", "TOK1", "F1", "PASS2", "PASS3", "F2"] {
+            assert!(!multi.contains(tok), "leaked {tok:?} in {multi:?}");
+        }
+        assert!(!multi.contains('\r') && !multi.contains('\n') && !multi.contains('\u{202E}'));
     }
 
     #[test]
@@ -1488,16 +2040,26 @@ mod tests {
 
     #[test]
     fn a_folder_comes_down_without_names_windows_takes_for_one() {
+        // Windows collision and reserved-name rules (tested cross-platform).
         let mut taken = std::collections::HashSet::new();
-        assert!(comes_down("File.txt", &mut taken));
+        assert!(comes_down_with_policy("File.txt", &mut taken, true));
         assert!(
-            !comes_down("file.txt", &mut taken),
+            !comes_down_with_policy("file.txt", &mut taken, true),
             "a name differing only in case is left out, not written over the first"
         );
-        assert!(!comes_down("FILE.TXT", &mut taken));
-        assert!(comes_down("other.txt", &mut taken));
-        for bad in ["what?.txt", "CON", "trailing.", "aux.txt"] {
-            assert!(!comes_down(bad, &mut taken), "{bad}");
+        assert!(!comes_down_with_policy("FILE.TXT", &mut taken, true));
+        assert!(comes_down_with_policy("other.txt", &mut taken, true));
+        for bad in ["what?.txt", "CON", "COM¹", "CONIN$", "trailing.", "aux.txt"] {
+            assert!(!comes_down_with_policy(bad, &mut taken, true), "{bad}");
+        }
+
+        // POSIX preserves case distinctions while still rejecting traversal / control / BiDi.
+        let mut taken_posix = std::collections::HashSet::new();
+        assert!(comes_down_with_policy("File.txt", &mut taken_posix, false));
+        assert!(comes_down_with_policy("file.txt", &mut taken_posix, false));
+        assert!(!comes_down_with_policy("file.txt", &mut taken_posix, false));
+        for bad in ["..", ".", "a:b", "a/b", "x\0y", "bad\u{202E}exe"] {
+            assert!(!comes_down_with_policy(bad, &mut taken_posix, false), "{bad:?}");
         }
     }
 
@@ -1507,14 +2069,22 @@ mod tests {
         let dest = std::env::temp_dir().join(format!("rf-sftp-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dest);
         std::fs::create_dir_all(&dest).unwrap();
-        for bad in ["CON", "aux.txt", "trailing."] {
+        #[cfg(windows)]
+        let bad_names = ["CON", "aux.txt", "trailing.", "COM¹", "CONIN$"];
+        #[cfg(not(windows))]
+        let bad_names = ["..", ".", "bad:ads", "bad\u{202E}exe"];
+        for bad in bad_names {
             let e = download_checked(&format!("sftp://u@127.0.0.1:9/d/{bad}"), false, &dest)
                 .err()
                 .expect(bad);
             assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{bad}: {e}");
         }
         std::fs::write(dest.join("File.txt"), b"UPPER").unwrap();
-        let e = download_checked("sftp://u@127.0.0.1:9/d/file.txt", false, &dest)
+        #[cfg(windows)]
+        let collide_url = "sftp://u@127.0.0.1:9/d/file.txt";
+        #[cfg(not(windows))]
+        let collide_url = "sftp://u@127.0.0.1:9/d/File.txt";
+        let e = download_checked(collide_url, false, &dest)
             .err()
             .expect("a name already there");
         assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
@@ -2353,11 +2923,11 @@ mod tests {
             );
         }
 
-        // 4. Pre-existing target is never clobbered and stage file is removed.
+        // 4. Pre-existing target is never clobbered, returns AlreadyExists, and removes stage file.
         let existing_url = format!("sftp://loopback@127.0.0.1:{port}/existing.bin");
         let err = upload_file_handle_hashed(&mut handle, &existing_url)
             .expect_err("must refuse overwriting existing target");
-        let _ = err;
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
         {
             let st = state.lock().unwrap();
             assert_eq!(
@@ -2379,8 +2949,9 @@ mod tests {
         // 5. Concurrent target creation during publish race never clobbers the winning target.
         state.lock().unwrap().inject_race_on_next_rename = true;
         let race_url = format!("sftp://loopback@127.0.0.1:{port}/race.bin");
-        upload_file_handle_hashed(&mut handle, &race_url)
+        let race_err = upload_file_handle_hashed(&mut handle, &race_url)
             .expect_err("must fail when target appears during rename");
+        assert_eq!(race_err.kind(), std::io::ErrorKind::AlreadyExists, "{race_err}");
         {
             let st = state.lock().unwrap();
             assert_eq!(
@@ -2420,6 +2991,134 @@ mod tests {
         assert!(
             redacted_msg.contains(&format!("127.0.0.1:{port}/existing.bin")),
             "host/path must be preserved in {redacted_msg}"
+        );
+
+        // 7. Chrooted `/~` resolving to `/` works instead of turning into `""`.
+        let home_url = format!("sftp://loopback@127.0.0.1:{port}/~");
+        let home_entries = list(&home_url).expect("list /~ on chroot '/' home");
+        assert!(home_entries.iter().any(|e| &*e.name == "existing.bin"));
+
+        // 8. Uploading onto root `/`, cancelling upload, and verifying directory fail cleanly.
+        assert_eq!(
+            upload_file_handle_hashed(&mut handle, &root_url)
+                .expect_err("cannot upload onto root '/'")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let cancel = AtomicBool::new(true);
+        let cancel_url = format!("sftp://loopback@127.0.0.1:{port}/cancelled.bin");
+        let cancel_err = upload_file_handle_hashed_with_cancel(&mut handle, &cancel_url, Some(&cancel))
+            .expect_err("cancelled upload must fail");
+        assert_eq!(cancel_err.kind(), std::io::ErrorKind::Interrupted);
+        {
+            let st = state.lock().unwrap();
+            assert!(!st.files.contains_key("/cancelled.bin"));
+            assert!(
+                !st.files.keys().any(|k| k.contains(".rfstage-")),
+                "staging file must be cleaned on cancel"
+            );
+        }
+        assert_eq!(
+            remote_file_sha256(&root_url, 1024 * 1024)
+                .expect_err("directory verification must fail")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // 9. download_checked writes atomically via create_new and refuses overwriting existing copy.
+        let dl_dir = scratch.join("dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let fetched = download_checked(&existing_url, false, &dl_dir).expect("download_checked");
+        assert_eq!(std::fs::read(&fetched.path).unwrap(), b"DO-NOT-CLOBBER");
+        assert_eq!(
+            download_checked(&existing_url, false, &dl_dir)
+                .err()
+                .expect("second download_checked must fail")
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+
+        // 10. upload() / upload_tree() refuse local symlinks.
+        #[cfg(unix)]
+        {
+            let sym = scratch.join("sym.bin");
+            std::os::unix::fs::symlink(&local_src, &sym).unwrap();
+            assert!(
+                upload(&sym, &root_url).is_err(),
+                "upload() must refuse local symlink"
+            );
+            assert_eq!(
+                upload_tree(&sym, &root_url)
+                    .expect_err("upload_tree() must refuse local symlink")
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+
+        // 11. Wave 4: delete()/rename() refuse '/' (and chroot '/~'), and download() refuses
+        //     symlinks/dangling symlinks and leaves no partial/stage file on failure.
+        assert_eq!(
+            delete(&root_url, true)
+                .expect_err("delete('/') must fail")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            delete(&home_url, true)
+                .expect_err("delete('/~') resolving to '/' must fail")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            rename(&root_url, "moved")
+                .expect_err("rename('/') must fail")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            rename(&home_url, "moved")
+                .expect_err("rename('/~') resolving to '/' must fail")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        #[cfg(unix)]
+        {
+            let victim = dl_dir.join("victim.txt");
+            std::fs::write(&victim, b"KEEP-ME").unwrap();
+            let sym_dest = dl_dir.join("sym-dest.bin");
+            std::os::unix::fs::symlink(&victim, &sym_dest).unwrap();
+            assert_eq!(
+                download(&existing_url, &sym_dest)
+                    .expect_err("download() must refuse symlink dest")
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert_eq!(std::fs::read(&victim).unwrap(), b"KEEP-ME");
+
+            let dangling = dl_dir.join("dangling-dest.bin");
+            std::os::unix::fs::symlink(dl_dir.join("nonexistent-target"), &dangling).unwrap();
+            assert_eq!(
+                download(&existing_url, &dangling)
+                    .expect_err("download() must refuse dangling symlink dest")
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+        let regular_dest = dl_dir.join("refreshable.bin");
+        download(&existing_url, &regular_dest).expect("download() to new regular file");
+        assert_eq!(std::fs::read(&regular_dest).unwrap(), b"DO-NOT-CLOBBER");
+        download(&existing_url, &regular_dest).expect("download() refreshes existing regular file");
+        assert_eq!(std::fs::read(&regular_dest).unwrap(), b"DO-NOT-CLOBBER");
+        let missing_url = format!("sftp://loopback@127.0.0.1:{port}/no-such-file.bin");
+        let missing_dest = dl_dir.join("never-created.bin");
+        assert!(download(&missing_url, &missing_dest).is_err());
+        assert!(!missing_dest.exists());
+        assert!(
+            !std::fs::read_dir(&dl_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().contains(".rf-sftp-dl")),
+            "no leftover .rf-sftp-dl staging files"
         );
 
         passwords().lock().unwrap().remove(&target);

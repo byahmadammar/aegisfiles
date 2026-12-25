@@ -13,9 +13,11 @@
 //! IF IT CANNOT BE DONE (the DLL is missing, the source has an error) the file is written empty and a build warning says why: the program
 //! then compiles that shader when it starts, as it did before, and reports the compiler's message like it always has.
 
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 
 /// What gets compiled: output file, entry point, target profile, extra flags. Keep in step with `Renderer::new` in `gpu.rs`.
+#[cfg(windows)]
 const SHADERS: [(&str, &str, &str, u32); 5] = [
     ("vs_main.dxbc", "VSMain", "vs_5_0", 0),
     ("ps_crop.dxbc", "PSCrop", "ps_5_0", 0),
@@ -28,9 +30,17 @@ const SHADERS: [(&str, &str, &str, u32); 5] = [
         D3DCOMPILE_IEEE_STRICTNESS,
     ),
 ];
+#[cfg(windows)]
 const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
+#[cfg(windows)]
 const D3DCOMPILE_IEEE_STRICTNESS: u32 = 1 << 13;
 
+#[cfg(not(windows))]
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+}
+
+#[cfg(windows)]
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/glass.hlsl");
@@ -50,17 +60,13 @@ fn main() {
     }
 }
 
+#[cfg(windows)]
 fn write(path: &Path, bytes: &[u8]) {
     // an unchanged file is left alone, so a rebuild that changed nothing does not rebuild the crate
     if std::fs::read(path).is_ok_and(|old| old == bytes) {
         return;
     }
     std::fs::write(path, bytes).unwrap_or_else(|e| panic!("cannot write {}: {e}", path.display()));
-}
-
-#[cfg(not(windows))]
-fn compile(_: &[u8], _: &str, _: &str, _: u32) -> Result<Vec<u8>, String> {
-    Err("not a Windows host".into())
 }
 
 #[cfg(windows)]

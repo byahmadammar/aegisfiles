@@ -5,6 +5,8 @@
 //!
 //! The work dir defaults to %TEMP%\rf-copybench. Nothing outside it is touched.
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -42,7 +44,7 @@ fn build(src: &std::path::Path) {
     println!("tree built in {:.1} s", t.elapsed().as_secs_f32());
 }
 
-fn main() {
+pub(super) fn main() {
     // BENCH_JOURNAL=1: journal the jobs (as the app does) to measure what it costs
     if std::env::var_os("BENCH_JOURNAL").is_some() {
         rf_win::fastcopy::set_journal_dir(std::env::temp_dir().join("rf-bench-journals"));
@@ -85,3 +87,12 @@ fn main() {
         let _ = std::fs::remove_dir_all(&dst);
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

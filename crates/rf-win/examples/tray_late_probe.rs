@@ -13,6 +13,8 @@
 //!
 //!   cargo run -p rf-win --example tray_late_probe
 
+#[cfg(windows)]
+mod win_example {
 use std::sync::Arc;
 
 use rf_win::dock::tray_order::{Dest, StableId, TrayOrder};
@@ -256,7 +258,7 @@ fn panel() -> serde_json::Value {
     })
 }
 
-fn main() {
+pub(super) fn main() {
     let out = json!({
         "note": "nothing of Windows was touched: made-up blocks over the host's fakes, and pure rules",
         "adoption": adoption(),
@@ -266,3 +268,12 @@ fn main() {
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

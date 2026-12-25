@@ -36,11 +36,17 @@ pub enum Intent {
 /// order they are tried; `exists` says whether a path exists (a folder or a file: a file or folder with the typed name always wins
 /// over a program of that name).
 pub fn decide(text: &str, places: &[PathBuf], exists: &dyn Fn(&Path) -> bool) -> Intent {
+    if text.chars().any(char::is_control) {
+        return Intent::Neither;
+    }
     let t = text.trim();
     if t.is_empty() {
         return Intent::Neither;
     }
-    if let Some(p) = places.iter().find(|p| exists(p)) {
+    if let Some(p) = places
+        .iter()
+        .find(|p| !p.to_string_lossy().chars().any(char::is_control) && exists(p))
+    {
         return Intent::Place(p.clone());
     }
     if looks_like_url(t) {
@@ -57,6 +63,9 @@ pub fn decide(text: &str, places: &[PathBuf], exists: &dyn Fn(&Path) -> bool) ->
 /// `https://example.com`, `mailto:x`-style text is never a program. (The field has no web behaviour of its own: such text goes the
 /// way every other missing path goes.)
 pub fn looks_like_url(t: &str) -> bool {
+    if t.contains('\0') || t.chars().any(char::is_control) {
+        return false;
+    }
     let first = t.split_whitespace().next().unwrap_or("");
     let Some(i) = first.find("://") else {
         return false;
@@ -99,20 +108,70 @@ pub fn launch(target: &Path) -> Launch<'_> {
 /// A trailing separator only counts when the text is one token (no spaces, or all of it inside one pair of quotes): in
 /// `cmd /k cd C:\` or `wt -d C:\` the separator ends an argument, and the text is a command.
 pub fn is_plain_place(text: &str) -> bool {
+    if text.chars().any(char::is_control) {
+        return false;
+    }
     let t = text.trim().trim_matches('"');
     if t.is_empty() {
         return true;
     }
     let lower = t.to_lowercase();
+    let bare_drive = t.len() == 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':';
+    let unc_like = (t.starts_with(r"\\") || t.starts_with("//"))
+        && !t.as_bytes().get(2).copied().is_some_and(is_slash)
+        && !is_device_or_verbatim_after_two_slashes(&t[2..]);
     lower == "home"
         || lower == "ana sayfa"
         || lower.starts_with("shell:")
         || t.starts_with('@')
-        || t.starts_with("\\\\")
-        || t.starts_with("//")
+        || unc_like
         || (t.ends_with(['\\', '/']) && is_single_token(text.trim()))
-        || (t.len() == 2 && t.ends_with(':'))
+        || bare_drive
         || looks_like_url(t)
+}
+
+fn is_slash(b: u8) -> bool {
+    b == b'\\' || b == b'/'
+}
+
+fn is_device_or_verbatim_after_two_slashes(after2: &str) -> bool {
+    let b = after2.as_bytes();
+    matches!(b.first(), Some(b'?' | b'.'))
+        && (b.len() == 1 || b.get(1).copied().is_some_and(is_slash))
+}
+
+/// True for Win32 verbatim/device prefixes (including mixed slashes such as `\\?/`, `\\./`,
+/// `//?/`, `//./`, `\/?\`, `/\?\`) and NT object namespace prefixes (`\??\`, `\??/`, `/??\`,
+/// `/??/`).
+fn has_device_or_nt_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() >= 3
+        && is_slash(b[0])
+        && is_slash(b[1])
+        && matches!(b[2], b'?' | b'.')
+        && (b.len() == 3 || is_slash(b[3]))
+    {
+        return true;
+    }
+    if b.len() >= 3
+        && is_slash(b[0])
+        && b[1] == b'?'
+        && b[2] == b'?'
+        && (b.len() == 3 || is_slash(b[3]))
+    {
+        return true;
+    }
+    false
+}
+
+/// True if any slash-separated segment is a Win32 trailing-space or dot-only obfuscation such as
+/// `".. "`, `". "`, `"..."`, or spaces-only (`"   "`).
+fn has_obfuscated_dot_segment(s: &str) -> bool {
+    s.split(['/', '\\']).any(|seg| {
+        !seg.is_empty()
+            && !matches!(seg, "." | "..")
+            && seg.trim_end_matches([' ', '.']).is_empty()
+    })
 }
 
 /// No whitespace in the text, or all of it inside one pair of quotes.
@@ -130,9 +189,10 @@ fn is_single_token(raw: &str) -> bool {
 /// `..` with nothing to remove stays when the path is relative and is dropped at a root). Verbatim (`\\?\`) paths are returned as
 /// they are: Windows takes those literally.
 pub fn normalize_lexical(p: &Path) -> PathBuf {
-    use std::path::Component;
+    use std::path::{Component, Prefix};
     if p.components()
         .any(|c| matches!(c, Component::Prefix(pc) if pc.kind().is_verbatim()))
+        || p.to_string_lossy().starts_with(r"\\?\")
     {
         return p.to_path_buf();
     }
@@ -144,7 +204,14 @@ pub fn normalize_lexical(p: &Path) -> PathBuf {
                 Some(Component::Normal(_)) => {
                     out.pop();
                 }
-                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                Some(Component::RootDir) => {}
+                Some(Component::Prefix(pc)) => {
+                    // Bare drive-relative paths (`C:a\..\..\b`) have no RootDir, so extra `..`
+                    // climbs above that drive's CWD and must not be silently dropped.
+                    if matches!(pc.kind(), Prefix::Disk(_)) {
+                        out.push(c);
+                    }
+                }
                 _ => out.push(c),
             },
             _ => out.push(c),
@@ -157,6 +224,50 @@ pub fn normalize_lexical(p: &Path) -> PathBuf {
     }
 }
 
+/// Lexically resolves `candidate` relative to `base` (or directly if absolute) and returns the
+/// normalized path only if it stays strictly at or inside `base`. Rejects NUL bytes, Win32
+/// verbatim/device/NT prefixes (`\\?\`, `\\?/`, `\\.\`, `\\./`, `\??\`), trailing-space `.. ` /
+/// `. ` traversal obfuscations, backslash traversal separators in relative inputs, and sibling
+/// prefix confusion (`/tmp/foo` vs `/tmp/foobar`).
+pub fn confine_lexical(base: &Path, candidate: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let base_s = base.to_string_lossy();
+    let cand_s = candidate.to_string_lossy();
+    if base_s.is_empty()
+        || base_s.contains('\0')
+        || cand_s.contains('\0')
+        || has_device_or_nt_prefix(&base_s)
+        || has_device_or_nt_prefix(&cand_s)
+        || has_obfuscated_dot_segment(&base_s)
+        || has_obfuscated_dot_segment(&cand_s)
+    {
+        return None;
+    }
+    // Reject cross-platform backslash traversal (`..\evil`) when joining a relative candidate on Unix.
+    #[cfg(not(windows))]
+    if candidate.is_relative() && cand_s.contains('\\') {
+        return None;
+    }
+    let norm_base = normalize_lexical(base);
+    if norm_base
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        norm_base.join(candidate)
+    };
+    let norm_cand = normalize_lexical(&joined);
+    if norm_cand.starts_with(&norm_base) {
+        Some(norm_cand)
+    } else {
+        None
+    }
+}
+
 /// Splits typed text into the program and its arguments.
 ///
 /// * A quoted first part is the program (`"C:\Program Files\x\a.exe" /s` -> `C:\Program Files\x\a.exe`, `/s`).
@@ -166,6 +277,9 @@ pub fn normalize_lexical(p: &Path) -> PathBuf {
 ///
 /// The arguments are left exactly as typed (nothing is expanded or re-quoted).
 pub fn split_command(text: &str) -> Vec<CommandLine> {
+    if text.chars().any(char::is_control) {
+        return Vec::new();
+    }
     let t = text.trim();
     if t.is_empty() {
         return Vec::new();
@@ -259,11 +373,18 @@ pub fn app_paths_name(program: &str) -> String {
 /// `~`, `~\…` and `~/…` with the `~` replaced by `home` (the user's folder), as shells read them (issue 212); `None` for any other text
 /// (`~name`, a `~` further on, as in `C:\PROGRA~1`) and when `home` is empty.
 pub fn expand_home(s: &str, home: &str) -> Option<String> {
+    if s.contains('\0') || home.contains('\0') {
+        return None;
+    }
     let rest = s.strip_prefix('~')?;
     if home.is_empty() || !(rest.is_empty() || rest.starts_with(['\\', '/'])) {
         return None;
     }
-    Some(format!("{}{rest}", home.trim_end_matches(['\\', '/'])))
+    let trimmed = home.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() && rest.is_empty() {
+        return Some(home.chars().next().unwrap_or('/').to_string());
+    }
+    Some(format!("{trimmed}{rest}"))
 }
 
 /// `%NAME%` replaced by `lookup(NAME)`; an unknown name stays as typed.
@@ -300,6 +421,9 @@ pub fn expand_vars(s: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
 /// expanding it alone gives a path that names no folder. Explorer puts it on the current drive. A server path
 /// and a path that already has a drive stay as they are. Nothing happens when no home drive is known.
 pub fn root_on_home_drive(s: &str, home_drive: &str) -> String {
+    if s.contains('\0') || home_drive.contains('\0') {
+        return s.to_string();
+    }
     let rooted = s.starts_with('\\') && !s.starts_with(r"\\");
     let drive = home_drive.as_bytes();
     if rooted && drive.len() == 2 && drive[0].is_ascii_alphabetic() && drive[1] == b':' {
@@ -313,10 +437,16 @@ pub fn root_on_home_drive(s: &str, home_drive: &str) -> String {
 /// (Discord, 2026-12-01: "normalising typed paths, e:/ becomes E:\"). Only a path with a drive letter or a `\\server` start is touched;
 /// anything else (a relative name, `ftp://…`, `shell:…`, an alias) comes back as it was. Nothing is read from the disk.
 pub fn tidy_typed_path(s: &str) -> String {
+    if s.contains('\0') || has_device_or_nt_prefix(s) {
+        return s.to_string();
+    }
     let b = s.as_bytes();
     let drive =
         b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !s[2..].starts_with("//");
-    let unc = (s.starts_with(r"\\") || s.starts_with("//")) && !s.contains("://");
+    let unc = !s.contains("://")
+        && (s.starts_with(r"\\") || s.starts_with("//"))
+        && !b.get(2).copied().is_some_and(is_slash)
+        && !is_device_or_verbatim_after_two_slashes(&s[2..]);
     if !drive && !unc {
         return s.to_string();
     }
@@ -712,6 +842,164 @@ mod tidy_tests {
             "c://odd",
         ] {
             assert_eq!(t(s), s, "{s}");
+        }
+    }
+
+    #[test]
+    fn adversarial_unc_verbatim_and_nul_confusion_rejected() {
+        // Forward-slash prefixes must NEVER be upgraded to Win32 verbatim (`\\?\`),
+        // device namespace (`\\.\`), or UNC (`\\server`) from 3+ leading slashes.
+        for s in [
+            "//?/C:/Windows/System32",
+            "//./pipe/evil",
+            "//./C:/Windows",
+            "///etc/passwd",
+            r"\\\etc\passwd",
+            r"\\.\C:\Windows/System32",
+            r"\\?\C:\Windows/System32",
+            "c:/a\0b",
+        ] {
+            assert_eq!(t(s), s, "must not rewrite {s:?}");
+        }
+    }
+
+    #[test]
+    fn adversarial_nul_and_control_chars_rejected_everywhere() {
+        use super::*;
+        assert_eq!(
+            decide("cmd\0/c evil", &[PathBuf::from("cmd\0/c evil")], &|_| true),
+            Intent::Neither
+        );
+        assert!(split_command("cmd\0arg").is_empty());
+        assert!(split_command("\"C:\\bin\\x.exe\0\" /s").is_empty());
+        assert!(!is_plain_place("C:\\Users\\\0"));
+        assert!(!is_plain_place("1:"));
+        assert!(!is_plain_place("::"));
+        assert!(!is_plain_place("///etc/passwd"));
+        assert!(!is_plain_place("//?/C:/Windows"));
+        assert!(!is_plain_place("//./C:/Windows"));
+        assert!(!looks_like_url("https://example.com\0"));
+        assert!(!looks_like_url("https://example.com\r\nX-Injected: 1"));
+        assert_eq!(expand_home("~/docs\0", "/home/u"), None);
+        assert_eq!(expand_home("~", "/home/u\0"), None);
+        assert_eq!(expand_home("~", "/").as_deref(), Some("/"));
+        assert_eq!(expand_home("~/etc", "/").as_deref(), Some("/etc"));
+        assert_eq!(root_on_home_drive("\\a\0b", "C:"), "\\a\0b");
+    }
+
+    #[test]
+    fn adversarial_normalize_and_confine_lexical_unix_and_prefix_boundary() {
+        use super::*;
+        assert_eq!(
+            normalize_lexical(Path::new("/a/b/../../../../etc/passwd")),
+            PathBuf::from("/etc/passwd")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("/a/./b/../c")),
+            PathBuf::from("/a/c")
+        );
+        assert_eq!(normalize_lexical(Path::new("a/..")), PathBuf::from("."));
+        assert_eq!(
+            normalize_lexical(Path::new("a/../../x")),
+            PathBuf::from("../x")
+        );
+        // Verbatim prefix stays literal
+        assert_eq!(
+            normalize_lexical(Path::new(r"\\?\C:\a\..\b")),
+            PathBuf::from(r"\\?\C:\a\..\b")
+        );
+
+        let base = Path::new("/tmp/foo");
+        assert_eq!(
+            confine_lexical(base, Path::new("sub/./file.txt")),
+            Some(PathBuf::from("/tmp/foo/sub/file.txt"))
+        );
+        // Escape via .., absolute sibling prefix confusion, NUL, verbatim/device, backslash traversal
+        for evil in [
+            "../foobar/secret",
+            "../../etc/passwd",
+            "/tmp/foobar/secret",
+            "/tmp/foo/../foobar",
+            "sub/\0evil",
+            r"\\?\C:\Windows",
+            r"\\.\C:\Windows",
+            "//?/C:/Windows",
+            "//./pipe/x",
+            r"..\escape",
+            r".. \secret.txt",
+            ".. /secret.txt",
+            ". /secret.txt",
+            "sub/.. /secret.txt",
+            "sub/.../secret.txt",
+            r"\\?/C:/Windows",
+            r"\\./PhysicalDrive0",
+            r"\??\C:\Windows",
+            r"\??/C:/Windows",
+        ] {
+            assert_eq!(
+                confine_lexical(base, Path::new(evil)),
+                None,
+                "must reject {evil:?}"
+            );
+        }
+        // Windows-style base with trailing-space traversal must also be rejected cross-platform.
+        assert_eq!(
+            confine_lexical(Path::new(r"C:\Safe"), Path::new(r".. \secret.txt")),
+            None
+        );
+        assert_eq!(
+            confine_lexical(Path::new(r"\??\C:\Safe"), Path::new("ok.txt")),
+            None
+        );
+    }
+
+    #[test]
+    fn adversarial_mixed_slash_upgrades_and_crlf_command_fallthrough_blocked() {
+        use super::*;
+
+        // Mixed-slash verbatim/device/NT prefixes and mixed 3-slash paths must NEVER be rewritten
+        // into `\\?\`, `\\.\`, or UNC `\\etc\passwd`.
+        for s in [
+            r"\\?/C:/Windows",
+            r"\\./PhysicalDrive0",
+            r"//?/C:/Windows",
+            r"//./PhysicalDrive0",
+            r"\??\C:\Windows",
+            r"\??/C:/Windows",
+            r"\\/etc/passwd",
+            r"//\etc/passwd",
+        ] {
+            assert_eq!(t(s), s, "tidy_typed_path must not rewrite {s:?}");
+            assert!(!is_plain_place(s), "is_plain_place must reject {s:?}");
+        }
+
+        // Control chars (CRLF, LF, CR, TAB, ESC, DEL) in URLs or commands must NEVER fall through
+        // into `Intent::Command` or produce `CommandLine`s.
+        for ctrl in [
+            "https://example.com\r\ncalc.exe",
+            "https://example.com\ncalc.exe",
+            "cmd\r\n/c calc",
+            "cmd\n/c calc",
+            "cmd\r/c calc",
+            "cmd\t/c calc",
+            "cmd\x1b[31m /c calc",
+            "cmd\x7f",
+            "\ncmd",
+            "cmd\n",
+        ] {
+            assert_eq!(
+                decide(ctrl, &[], &|_| false),
+                Intent::Neither,
+                "decide must return Neither for control-char input {ctrl:?}"
+            );
+            assert!(
+                split_command(ctrl).is_empty(),
+                "split_command must return empty for control-char input {ctrl:?}"
+            );
+            assert!(
+                !is_plain_place(ctrl),
+                "is_plain_place must return false for control-char input {ctrl:?}"
+            );
         }
     }
 }

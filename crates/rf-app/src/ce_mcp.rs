@@ -451,14 +451,25 @@ fn parse_search_args(args: &Map<String, Value>) -> Result<ParsedSearchArgs, (i64
     let scope_root = match args.get("scope_root") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
-            if s.contains('\0') {
+            if s.contains('\0') || s.chars().any(|c| c.is_control()) {
                 return Err((
                     -32602,
-                    "argument 'scope_root' must not contain NUL bytes".to_string(),
+                    "argument 'scope_root' must not contain NUL or control characters".to_string(),
                 ));
             }
             let st = s.trim();
-            (!st.is_empty()).then(|| PathBuf::from(st))
+            if st.is_empty() {
+                None
+            } else {
+                if crate::settings_transfer::contains_remote_path(st) {
+                    return Err((
+                        -32602,
+                        "argument 'scope_root' must be a local path (UNC/remote paths forbidden)"
+                            .to_string(),
+                    ));
+                }
+                Some(PathBuf::from(st))
+            }
         }
         Some(_) => {
             return Err((-32602, "argument 'scope_root' must be a string".to_string()));
@@ -484,13 +495,20 @@ fn parse_search_args(args: &Map<String, Value>) -> Result<ParsedSearchArgs, (i64
                         "argument 'extensions' items must be strings".to_string(),
                     )
                 })?;
-                if s.contains('\0') {
+                if s.contains('\0') || s.chars().any(|c| c.is_control()) {
                     return Err((
                         -32602,
-                        "argument 'extensions' items must not contain NUL bytes".to_string(),
+                        "argument 'extensions' items must not contain NUL or control characters"
+                            .to_string(),
                     ));
                 }
                 let cleaned = s.trim().trim_start_matches('.');
+                if cleaned.contains(['/', '\\', ':', ';', '*', '?']) {
+                    return Err((
+                        -32602,
+                        "argument 'extensions' items must be plain extension names".to_string(),
+                    ));
+                }
                 if !cleaned.is_empty() {
                     out.push(cleaned.to_string());
                 }
@@ -736,14 +754,31 @@ fn tool_verify_sha256(args: &Map<String, Value>) -> Result<Value, (i64, String)>
             "argument 'sidecar_path' must not be empty".to_string(),
         ));
     }
-    if raw_path.contains('\0') {
+    if raw_path.contains('\0') || raw_path.chars().any(|c| c.is_control()) {
         return Err((
             -32602,
-            "argument 'sidecar_path' must not contain NUL bytes".to_string(),
+            "argument 'sidecar_path' must not contain NUL or control characters".to_string(),
         ));
     }
+    if crate::settings_transfer::contains_remote_path(trimmed) {
+        return Err((
+            -32602,
+            "argument 'sidecar_path' must be a local path (UNC/remote paths forbidden)".to_string(),
+        ));
+    }
+    if let Err(e) = rf_win::drives::validate_local_disk_path(trimmed) {
+        return Err((-32602, format!("invalid local 'sidecar_path': {e}")));
+    }
+    let sidecar = Path::new(trimmed);
+    if rf_core::sec::is_symlink_or_reparse(sidecar).unwrap_or(false) {
+        let payload = json!({
+            "sidecar_path": trimmed,
+            "error": "refusing symlink/reparse point sidecar file",
+        });
+        return Ok(mcp_tool_result(payload, true));
+    }
 
-    match rf_archive::checksum::verify_sha256_sidecar_file(Path::new(trimmed), &|| false) {
+    match rf_archive::checksum::verify_sha256_sidecar_file(sidecar, &|| false) {
         Ok(report) => {
             let entries: Vec<Value> = report
                 .entries
@@ -760,10 +795,11 @@ fn tool_verify_sha256(args: &Map<String, Value>) -> Result<Value, (i64, String)>
                     })
                 })
                 .collect();
+            let all_ok = report.all_ok && report.total > 0;
             let payload = json!({
                 "sidecar_path": trimmed,
                 "base_dir": report.base_dir,
-                "all_ok": report.all_ok,
+                "all_ok": all_ok,
                 "total": report.total,
                 "passed": report.passed,
                 "failed": report.failed,
@@ -1385,5 +1421,93 @@ mod tests {
         assert_eq!(parsed.extensions, vec!["rs", "toml"]);
         assert!(!parsed.include_hidden);
         assert_eq!(parsed.max_results, HARD_MAX_RESULTS);
+    }
+
+    #[test]
+    fn redteam_mcp_rejects_unc_remote_paths_control_chars_and_symlink_sidecar() {
+        for bad_sidecar in [
+            r"\\attacker\share\evil.sha256",
+            r"/\attacker/share/evil.sha256",
+            "file://attacker/share/evil.sha256",
+            "/tmp/evil\n.sha256",
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 60,
+                "method": "tools/call",
+                "params": {
+                    "name": "verify_sha256",
+                    "arguments": { "sidecar_path": bad_sidecar }
+                }
+            })
+            .to_string();
+            let resp = parse_resp(handle_jsonrpc_message(&req));
+            assert_eq!(
+                resp["error"]["code"], -32602,
+                "must reject unsafe sidecar_path {bad_sidecar:?}"
+            );
+        }
+
+        for bad_scope in [
+            r"\\attacker\share",
+            r"/\attacker\share",
+            "smb://attacker/share",
+            "/tmp/scope\r\ninject",
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 61,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_everything",
+                    "arguments": { "query": "test", "scope_root": bad_scope }
+                }
+            })
+            .to_string();
+            let resp = parse_resp(handle_jsonrpc_message(&req));
+            assert_eq!(
+                resp["error"]["code"], -32602,
+                "must reject unsafe scope_root {bad_scope:?}"
+            );
+        }
+
+        let bad_ext = json!({
+            "jsonrpc": "2.0",
+            "id": 62,
+            "method": "tools/call",
+            "params": {
+                "name": "search_everything",
+                "arguments": { "query": "test", "extensions": ["rs;../evil"] }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_resp(handle_jsonrpc_message(&bad_ext))["error"]["code"],
+            -32602
+        );
+
+        #[cfg(unix)]
+        {
+            let dir = temp_dir("verify-symlink");
+            let real = dir.join("payload.bin");
+            std::fs::write(&real, b"hello").unwrap();
+            let (sidecar, _) =
+                rf_archive::checksum::generate_sha256_sidecar(&real, &|| false).unwrap();
+            let link = dir.join("link.sha256");
+            std::os::unix::fs::symlink(&sidecar, &link).unwrap();
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 63,
+                "method": "tools/call",
+                "params": {
+                    "name": "verify_sha256",
+                    "arguments": { "sidecar_path": link.display().to_string() }
+                }
+            })
+            .to_string();
+            let resp = parse_resp(handle_jsonrpc_message(&req));
+            assert_eq!(resp["result"]["isError"], true);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

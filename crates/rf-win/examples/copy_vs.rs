@@ -1,6 +1,8 @@
 //! Our copy engine against Windows' (IFileOperation) on the same sources, alternating which goes
 //! first each round: `cargo run --release -p rf-win --example copy_vs -- <dest-dir> <rounds> <source>...`.
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -8,7 +10,7 @@ use std::time::Instant;
 
 use rf_win::fileops::{Tracker, Transfer};
 
-fn main() {
+pub(super) fn main() {
     let mut a = std::env::args().skip(1);
     let dest = PathBuf::from(a.next().expect("dest dir"));
     let rounds: usize = a.next().expect("rounds").parse().unwrap();
@@ -50,3 +52,12 @@ fn main() {
         win[win.len() / 2]
     );
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

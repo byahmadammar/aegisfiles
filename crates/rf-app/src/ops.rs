@@ -455,14 +455,23 @@ fn bg(name: &'static str, f: impl FnOnce() -> anyhow::Result<bool> + Send + 'sta
 }
 
 /// A drive or share root has no Path::file_name. Copy just "C:" or the share, including for verbatim paths (issue 1737).
+/// Redacts full URL credentials/queries/fragments BEFORE splitting on path separators so passwords
+/// containing `/` or `\` can never be sliced in half and leaked into the clipboard.
 fn clipboard_name(path: &std::path::Path) -> String {
-    let path = path.to_string_lossy();
-    let tail = path
+    let raw = path.to_string_lossy();
+    let safe = rf_core::history::redact_credentials(&raw);
+    let tail = safe
         .trim_end_matches(['\\', '/'])
         .rsplit(['\\', '/'])
         .next()
         .unwrap_or_default();
     rf_core::history::redact_credentials(tail)
+}
+
+/// Formats a path for clipboard "Copy path", redacting any remote URL credentials while leaving
+/// local filesystem paths untouched.
+fn clipboard_path(path: &std::path::Path) -> String {
+    rf_core::history::redact_credentials(&path.to_string_lossy())
 }
 
 /// Use the listing's file kind even inside archives, where a folder such as "v1.2" has no entry on disk.
@@ -633,12 +642,12 @@ impl FolderView {
         let q = |s: String| if quoted { format!("\"{s}\"") } else { s };
         let text = if paths.is_empty() {
             self.current_dir()
-                .map(|d| q(d.to_string_lossy().into_owned()))
+                .map(|d| q(clipboard_path(&d)))
                 .unwrap_or_default()
         } else {
             paths
                 .iter()
-                .map(|p| q(p.display().to_string()))
+                .map(|p| q(clipboard_path(p)))
                 .collect::<Vec<_>>()
                 .join("\r\n")
         };
@@ -2787,6 +2796,8 @@ mod tests {
     /// Issue 862: the keys whose cursor says "link" make shortcuts; Ctrl alone still copies and Shift alone moves.
     #[test]
     fn alt_or_ctrl_shift_at_the_drop_makes_shortcuts_when_the_source_allows_links() {
+        #[cfg(target_os = "linux")]
+        use crate::gpui_platform_windows;
         use gpui_platform_windows::dnd_hint::{COPY, LINK, MOVE};
         let all = COPY | MOVE | LINK;
         assert!(super::drop_makes_links(false, false, true, all), "Alt");
@@ -3224,6 +3235,62 @@ mod hidden_ext_tests {
         assert_eq!(
             hidden_ext_for(&file("report.pdf"), none).as_deref(),
             Some(".pdf")
+        );
+    }
+}
+
+#[cfg(test)]
+mod clipboard_redaction_tests {
+    use super::{clipboard_name, clipboard_names, clipboard_path};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn redteam_clipboard_name_and_path_redact_before_splitting_and_preserve_local_paths() {
+        // Local paths (drive roots, verbatim prefixes, UNC shares, local `@` names) stay intact.
+        assert_eq!(clipboard_name(Path::new(r"C:\")), "C:");
+        assert_eq!(clipboard_name(Path::new(r"\\?\C:\")), "C:");
+        assert_eq!(clipboard_name(Path::new(r"\\server\share\")), "share");
+        assert_eq!(clipboard_name(Path::new(r"C:\dir\a@b:c")), "a@b:c");
+        assert_eq!(clipboard_path(Path::new(r"C:\dir\a@b:c")), r"C:\dir\a@b:c");
+
+        // Hostile remote URLs with `/`, `\`, `@`, `:`, `%3A`, query/fragment tokens, IPv6, BiDi.
+        let cases: &[(&str, &[&str])] = &[
+            ("ftp://user:pa/ss@host", &["pa", "ss"]),
+            (r"ftp://user:pa\ss@host", &["pa", "ss"]),
+            ("sftp://u:p@1/p@2@host:22/pub", &["p@1", "p@2"]),
+            ("sftp://:TOPSECRET@host:22/", &["TOPSECRET"]),
+            ("FTPS://alice%3ASECRET99@host/", &["SECRET99"]),
+            (
+                "sftp://user:PW1@[::1]:22/sub?password=PW2&token=PW3#FRAG",
+                &["PW1", "PW2", "PW3", "FRAG"],
+            ),
+            ("ftp://user:PW_RLO@host/dir\u{202E}exe", &["PW_RLO", "\u{202E}"]),
+        ];
+        for &(raw, forbidden) in cases {
+            let name = clipboard_name(Path::new(raw));
+            let full = clipboard_path(Path::new(raw));
+            let batch = clipboard_names(&[(PathBuf::from(raw), false)], false);
+            for &secret in forbidden {
+                assert!(
+                    !name.contains(secret),
+                    "clipboard_name({raw:?}) leaked {secret:?} in {name:?}"
+                );
+                assert!(
+                    !full.contains(secret),
+                    "clipboard_path({raw:?}) leaked {secret:?} in {full:?}"
+                );
+                assert!(
+                    !batch.contains(secret),
+                    "clipboard_names({raw:?}) leaked {secret:?} in {batch:?}"
+                );
+            }
+        }
+        assert_eq!(clipboard_name(Path::new("ftp://user:pa/ss@host")), "user@host");
+        assert_eq!(clipboard_name(Path::new(r"ftp://user:pa\ss@host")), "user@host");
+        assert_eq!(clipboard_name(Path::new("sftp://:TOPSECRET@host:22/")), "host:22");
+        assert_eq!(
+            clipboard_path(Path::new("ftp://user:pa/ss@host/pub/file.txt")),
+            "ftp://user@host/pub/file.txt"
         );
     }
 }

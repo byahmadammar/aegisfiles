@@ -5,7 +5,9 @@ use crate::t;
 use gpui_kit::assets::IconName as L;
 #[cfg(not(target_os = "windows"))]
 use gpui_kit::component::Icon;
-use gpui_kit::{AnyElement, IntoElement, ParentElement, Pixels, Styled, div};
+#[cfg(target_os = "windows")]
+use gpui_kit::{ParentElement, div};
+use gpui_kit::{AnyElement, IntoElement, Pixels, Styled};
 use rf_core::Entry;
 
 pub fn windows_home_icon(size: Pixels) -> AnyElement {

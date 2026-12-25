@@ -814,6 +814,7 @@ mod tests {
 
     /// The engine comparison reports what each side cost: a real copy of 300 small files with
     /// our engine and with Windows' (in this process), both measured.
+    #[cfg(windows)]
     #[test]
     fn engine_comparison_reports_cpu_and_memory() {
         // (Windows' engine is one of the two compared)

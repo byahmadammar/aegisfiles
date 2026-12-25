@@ -403,5 +403,17 @@ mod tests {
         assert!(!g("a*b*c", "aXXbYY"));
         assert!(g("*", ""));
         assert!(g("?", "x") && !g("?", ""));
+        assert!(g("*.pdf", "*report.pdf"));
+    }
+
+    #[test]
+    fn arabic_nfd_presentation_forms_digits_and_bidi_invisibles() {
+        assert!(Matcher::new("تامين").is_match("ت\u{0627}\u{064E}\u{0654}مين.pdf"));
+        assert!(Matcher::new("الوثايق").is_match("الوثا\u{064A}\u{0654}ق.docx"));
+        assert!(Matcher::new("سوال").is_match("س\u{0648}\u{0654}ال.txt"));
+        assert!(Matcher::new("اسلام").is_match("إس\u{FEFB}م.pdf"));
+        assert!(Matcher::new("الامان").is_match("ا\u{FEF7}مان.pdf"));
+        assert!(Matcher::new("2026").is_match("تقرير_٢٠٢٦.pdf"));
+        assert!(Matcher::new("invoice_fdp").is_match("invoice_\u{202E}fdp.exe"));
     }
 }

@@ -18,6 +18,8 @@
 //!   cargo run -p rf-win --example jumplist_probe
 //!   cargo run -p rf-win --example jumplist_probe -- --no-reader     (parts 1 and 2 only)
 
+#[cfg(windows)]
+mod win_example {
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -76,7 +78,7 @@ fn differences(a: &Snapshot, b: &Snapshot, asked: &HashSet<String>) -> [(usize, 
     out
 }
 
-fn main() {
+pub(super) fn main() {
     let mut asked: HashSet<String> = HashSet::new();
     let Some(root) = appid::recent_root() else {
         println!("APPDATA is not set");
@@ -477,3 +479,12 @@ fn main() {
         }
     );
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

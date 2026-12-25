@@ -6,6 +6,8 @@
 //! (ours at the left, the shell's at the right) for a look at colours and direction. Windows' thumbnail cache is only read and
 //! added to, as by any visit of the folder.
 
+#[cfg(windows)]
+mod win_example {
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -19,7 +21,7 @@ fn rgba(b: &Bgra) -> image::RgbaImage {
     image::RgbaImage::from_raw(b.width, b.height, px).unwrap()
 }
 
-fn main() {
+pub(super) fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 3 {
         eprintln!("usage: embedded_probe <size px> <files> <folder> [save folder]");
@@ -103,3 +105,12 @@ fn main() {
         );
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

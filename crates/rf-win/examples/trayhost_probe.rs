@@ -12,6 +12,8 @@
 //!
 //!   cargo run -p rf-win --example trayhost_probe
 
+#[cfg(windows)]
+mod win_example {
 use std::sync::Arc;
 
 use rf_win::tray_wire::forward::{Method, Outcome};
@@ -166,7 +168,7 @@ fn run_fake(target: Option<isize>, packing: Option<RectPacking>) -> serde_json::
     })
 }
 
-fn main() {
+pub(super) fn main() {
     let finder = Win32Finder;
     let windows: Vec<serde_json::Value> = finder
         .tray_windows()
@@ -196,3 +198,12 @@ fn main() {
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

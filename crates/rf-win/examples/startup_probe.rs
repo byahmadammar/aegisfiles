@@ -9,13 +9,15 @@
 //!   cargo run -p rf-win --example startup_probe
 //!   cargo run -p rf-win --example startup_probe -- --names   (the plan WITH the entries' names: for your own eyes only)
 
+#[cfg(windows)]
+mod win_example {
 use rf_win::startup::collect::RegistryRead;
 use rf_win::startup::model::{Hive, Presence, Running, ShortcutState, View};
 use rf_win::startup::plan;
 use rf_win::startup::system::SystemRegistry;
 use rf_win::startup::{Names, Source, counts_by_source, format_plan, format_summary};
 
-fn main() {
+pub(super) fn main() {
     let names = if std::env::args().any(|a| a == "--names") {
         Names::Show
     } else {
@@ -127,3 +129,12 @@ fn main() {
     println!("  {}", format_summary(&p.summary()));
     print!("{}", format_plan(&entries, &p, names));
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

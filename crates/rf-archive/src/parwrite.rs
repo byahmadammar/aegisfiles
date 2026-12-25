@@ -35,8 +35,8 @@ struct Job {
     mtime: Option<SystemTime>,
 }
 
-#[derive(Default)]
 struct Shared {
+    dest: PathBuf,
     files: AtomicU64,
     bytes: AtomicU64,
     renamed: AtomicU64,
@@ -63,6 +63,7 @@ pub(crate) struct ParWriter {
 /// NTFS `:Zone.Identifier:$DATA`, and commits atomically without overwriting existing targets.
 /// Returns whether the name had to change.
 pub(crate) fn write_new_with_warnings(
+    dest: Option<&Path>,
     wanted: &Path,
     data: &[u8],
     mtime: Option<SystemTime>,
@@ -71,20 +72,40 @@ pub(crate) fn write_new_with_warnings(
     warnings: Option<&crate::WarningLog>,
 ) -> Result<bool> {
     // each folder once (asking the file system again per file costs two calls through the
-    // antivirus filter)
+    // antivirus filter); when `dest` is provided, enforce confined non-symlink directory traversal.
+    let mut pinned_parent: Option<crate::ConfinedDir> = None;
     if let Some(parent) = wanted.parent() {
-        if !made.lock().unwrap().contains(parent) {
-            fs::create_dir_all(parent).with_context(|| {
+        let already_made = made.lock().unwrap().contains(parent);
+        if !already_made {
+            match dest {
+                Some(root) => {
+                    let dir = crate::create_dir_all_confined(root, parent).with_context(|| {
+                        crate::tr::tr("Klasör oluşturulamadı: {path}")
+                            .replace("{path}", &parent.display().to_string())
+                    })?;
+                    pinned_parent = Some(dir);
+                }
+                None => {
+                    fs::create_dir_all(parent).with_context(|| {
+                        crate::tr::tr("Klasör oluşturulamadı: {path}")
+                            .replace("{path}", &parent.display().to_string())
+                    })?;
+                }
+            }
+            made.lock().unwrap().insert(parent.to_path_buf());
+        } else if let Some(root) = dest {
+            let dir = crate::verify_confined_dir(root, parent).with_context(|| {
                 crate::tr::tr("Klasör oluşturulamadı: {path}")
                     .replace("{path}", &parent.display().to_string())
             })?;
-            made.lock().unwrap().insert(parent.to_path_buf());
+            pinned_parent = Some(dir);
         }
     }
-    let (mut file, part) = crate::create_staging_rfpart(wanted).with_context(|| {
-        crate::tr::tr("Dosya oluşturulamadı: {path}")
-            .replace("{path}", &wanted.display().to_string())
-    })?;
+    let (mut file, part) =
+        crate::create_staging_rfpart_in(pinned_parent.as_ref(), wanted).with_context(|| {
+            crate::tr::tr("Dosya oluşturulamadı: {path}")
+                .replace("{path}", &wanted.display().to_string())
+        })?;
     let res = (|| -> Result<()> {
         file.write_all(data).with_context(|| {
             crate::tr::tr("Yazılamadı: {path}").replace("{path}", &part.display().to_string())
@@ -99,10 +120,19 @@ pub(crate) fn write_new_with_warnings(
     })();
     drop(file);
     if let Err(e) = res {
-        let _ = fs::remove_file(&part);
+        crate::remove_staged_rfpart_in(pinned_parent.as_ref(), &part);
         return Err(e);
     }
-    crate::commit_staged_rfpart_with_ctx(&part, wanted, false, None, zone, None, warnings)
+    crate::commit_staged_rfpart_in(
+        pinned_parent.as_ref(),
+        &part,
+        wanted,
+        false,
+        None,
+        zone,
+        None,
+        warnings,
+    )
 }
 
 #[cfg(test)]
@@ -114,24 +144,34 @@ pub(crate) fn write_new(
     made: &Mutex<HashSet<PathBuf>>,
     zone: Option<&[u8]>,
 ) -> Result<bool> {
-    write_new_with_warnings(wanted, data, mtime, made, zone, None)
+    write_new_with_warnings(wanted.parent(), wanted, data, mtime, made, zone, None)
 }
 
 impl ParWriter {
     #[cfg(test)]
-    pub(crate) fn new(threads: usize, zone: Option<std::sync::Arc<[u8]>>) -> Self {
-        Self::new_with_warnings(threads, zone, None)
+    pub(crate) fn new(dest: PathBuf, threads: usize, zone: Option<std::sync::Arc<[u8]>>) -> Self {
+        Self::new_with_warnings(dest, threads, zone, None)
     }
 
     pub(crate) fn new_with_warnings(
+        dest: PathBuf,
         threads: usize,
         zone: Option<std::sync::Arc<[u8]>>,
         warnings: Option<crate::WarningLog>,
     ) -> Self {
         let sh = Arc::new(Shared {
+            dest,
+            files: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            renamed: AtomicU64::new(0),
+            error: Mutex::new(None),
+            failed: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            queued: Mutex::new(0),
+            room: Condvar::new(),
+            made: Mutex::new(HashSet::new()),
             zone,
             warnings,
-            ..Shared::default()
         });
         let (tx, rx) = sync_channel::<Job>(1024);
         let rx = Arc::new(Mutex::new(rx));
@@ -231,6 +271,7 @@ fn worker(rx: &Mutex<Receiver<Job>>, sh: &Shared) {
         let n = job.data.len() as u64;
         if !sh.stop.load(Ordering::Relaxed) && !sh.failed.load(Ordering::Relaxed) {
             match write_new_with_warnings(
+                Some(&sh.dest),
                 &job.wanted,
                 &job.data,
                 job.mtime,
@@ -274,7 +315,7 @@ mod tests {
     #[test]
     fn writes_everything_and_renames_clashes() {
         let d = tmp("ok");
-        let pw = ParWriter::new(8, None);
+        let pw = ParWriter::new(d.clone(), 8, None);
         for i in 0..500u32 {
             pw.submit(
                 d.join(format!("a/b{}/f{i}.txt", i % 7)),
@@ -307,7 +348,7 @@ mod tests {
     fn an_error_reaches_the_reader() {
         let d = tmp("err");
         fs::write(d.join("dosya"), b"x").unwrap();
-        let pw = ParWriter::new(4, None);
+        let pw = ParWriter::new(d.clone(), 4, None);
         // a folder can't be made where a file is
         pw.submit(d.join("dosya/içinde.txt"), b"y".to_vec(), None)
             .unwrap();
@@ -322,7 +363,7 @@ mod tests {
     #[test]
     fn abandon_and_drop_do_not_hang() {
         let d = tmp("drop");
-        let pw = ParWriter::new(2, None);
+        let pw = ParWriter::new(d.clone(), 2, None);
         for i in 0..200u32 {
             pw.submit(d.join(format!("f{i}")), vec![0; 1000], None)
                 .unwrap();

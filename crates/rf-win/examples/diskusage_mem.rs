@@ -1,6 +1,8 @@
 //! Walks a folder with the disk usage engine and reports time, entries and memory:
 //! `cargo run --profile fast -p rf-win --example diskusage_mem -- C:\Windows`
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -29,7 +31,7 @@ fn process_mb() -> (f64, f64) {
     )
 }
 
-fn main() {
+pub(super) fn main() {
     let root = PathBuf::from(
         std::env::args()
             .nth(1)
@@ -58,3 +60,12 @@ fn main() {
         "process private memory {before:.0} -> {private:.0} MB with the tree held, peak working set {peak:.0} MB (build included)"
     );
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

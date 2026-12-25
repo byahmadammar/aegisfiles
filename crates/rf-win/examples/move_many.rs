@@ -2,6 +2,8 @@
 //! fast engine and with a plain loop of renames, without the window around it.
 //! `cargo run --release -p rf-win --example move_many -- <scratch dir> [files to move] [other files]`
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -9,7 +11,7 @@ use std::time::Instant;
 
 use rf_win::fileops::{Tracker, Transfer};
 
-fn main() {
+pub(super) fn main() {
     let mut args = std::env::args().skip(1);
     let root = PathBuf::from(args.next().expect("scratch dir"));
     let moved: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(10_000);
@@ -58,3 +60,12 @@ fn main() {
         let _ = std::fs::remove_dir_all(&big);
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

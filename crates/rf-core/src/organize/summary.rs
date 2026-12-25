@@ -343,4 +343,21 @@ mod tests {
             r"Belgeler"
         );
     }
+
+    #[test]
+    fn adversarial_show_path_does_not_mask_traversal_or_prefix_escape() {
+        let home = PathBuf::from("/home/ali");
+        assert_eq!(
+            show_path(Path::new("/home/ali/../bob/secret.txt"), Some(&home)),
+            "/home/ali/../bob/secret.txt"
+        );
+        assert_eq!(
+            show_path(Path::new("/home/alice/secret.txt"), Some(&home)),
+            "/home/alice/secret.txt"
+        );
+        assert_eq!(
+            show_path(Path::new("/home/ali/Pictures/2026"), Some(&home)),
+            "Pictures/2026"
+        );
+    }
 }

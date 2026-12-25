@@ -438,6 +438,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn nothing_is_wanted_unless_the_master_switch_and_an_automatic_rule_say_so() {
         let yes = |_: &std::path::Path| true;
@@ -465,6 +466,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn rules_that_cannot_work_do_not_watch() {
         let yes = |_: &std::path::Path| true;
@@ -496,6 +498,7 @@ mod tests {
         assert!(wanted(&file(true, vec![bad]), &prot(), &yes).is_empty());
     }
 
+    #[cfg(windows)]
     #[test]
     fn one_watcher_per_folder_and_a_tree_when_any_rule_wants_subfolders() {
         let yes = |_: &std::path::Path| true;
@@ -518,6 +521,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_rule_that_looks_back_in_time_never_watches() {
         use rf_core::organize::{Cmp, TimeField};
@@ -536,6 +540,7 @@ mod tests {
         assert_eq!(wanted(&file(true, vec![fresh]), &prot(), &yes).len(), 1);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_folder_that_is_gone_is_reported_not_silently_dropped() {
         let no = |_: &std::path::Path| false;

@@ -6,6 +6,8 @@
 //! (nothing more said to the helper), once after `DragLeave`. Each time the visible `SysDragImage` windows of this process are
 //! counted. Run: `cargo run -p rf-win --example dragimage_probe -- <x> <y>` (where the picture shows for a moment).
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, TRUE, WPARAM};
@@ -88,7 +90,7 @@ unsafe fn square() -> HBITMAP {
     bmp
 }
 
-fn main() -> anyhow::Result<()> {
+pub(super) fn main() -> anyhow::Result<()> {
     let args: Vec<i32> = std::env::args()
         .skip(1)
         .filter_map(|a| a.parse().ok())
@@ -183,3 +185,12 @@ fn main() -> anyhow::Result<()> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+}
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

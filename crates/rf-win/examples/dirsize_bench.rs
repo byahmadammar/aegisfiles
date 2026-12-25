@@ -1,11 +1,13 @@
 //! Size column speed: every sub-folder of a directory, one after another (old way) vs one batch.
 //! `cargo run --release -p rf-win --example dirsize_bench -- <dir>`
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::time::Instant;
 
 use rf_win::foldersize::{SizeBatch, SizeState, folder_size, shared_cache};
 
-fn main() {
+pub(super) fn main() {
     let dir = PathBuf::from(std::env::args().nth(1).expect("dir"));
     let subs: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap()
@@ -61,3 +63,12 @@ fn main() {
         }
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

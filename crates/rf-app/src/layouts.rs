@@ -124,6 +124,8 @@ struct Layouts {
 impl Global for Layouts {}
 
 const MAX: usize = 4000;
+/// Maximum size accepted when loading `layouts.json` or `folder-columns.json` (32 MiB).
+const MAX_LAYOUTS_BYTES: u64 = 32 * 1024 * 1024;
 
 enum WriteJob {
     Layouts(std::path::PathBuf, HashMap<String, FolderLayout>),
@@ -133,18 +135,33 @@ enum WriteJob {
     ),
 }
 
+fn read_json_nofollow(path: &Path) -> std::io::Result<String> {
+    rf_core::sec::read_regular_to_string_nofollow(path, Some(MAX_LAYOUTS_BYTES))
+}
+
 fn write_job(job: WriteJob) -> Result<(), String> {
     let (path, text) = match job {
         WriteJob::Layouts(path, map) => (path, serde_json::to_vec(&map)),
         WriteJob::Columns(path, map) => (path, serde_json::to_vec(&map)),
     };
     let text = text.map_err(|e| format!("{}: {e}", path.display()))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || rf_core::sec::is_symlink_or_reparse(&path).unwrap_or(true)
+            {
+                return Err(format!(
+                    "{}: refusing to overwrite symlink or non-regular file",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
+    rf_core::sec::atomic_write_bytes_nofollow(&path, &text)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn write_jobs(rx: mpsc::Receiver<WriteJob>) {
@@ -187,8 +204,8 @@ fn store(cx: &mut App) -> &mut Layouts {
     let l = cx.global_mut::<Layouts>();
     if !l.loaded {
         l.loaded = true;
-        if let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) {
-            l.map = serde_json::from_str(&text).unwrap_or_default();
+        if let Some(text) = file().and_then(|f| read_json_nofollow(&f).ok()) {
+            l.map = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
         }
     }
     l
@@ -291,8 +308,8 @@ fn columns_store(cx: &mut App) -> &mut FolderColumns {
     let c = cx.global_mut::<FolderColumns>();
     if !c.loaded {
         c.loaded = true;
-        if let Some(text) = columns_file().and_then(|f| std::fs::read_to_string(f).ok()) {
-            c.map = serde_json::from_str(&text).unwrap_or_default();
+        if let Some(text) = columns_file().and_then(|f| read_json_nofollow(&f).ok()) {
+            c.map = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
         }
     }
     c
@@ -591,5 +608,49 @@ mod tests {
         let old: FolderLayout = serde_json::from_str(old_file).unwrap();
         assert_eq!(old.sort_property, None);
         assert_eq!(old.group_property, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layouts_writer_and_reader_reject_symlink_fifo_dir_and_predictable_tmp() {
+        let dir = std::env::temp_dir().join(format!("rf-layouts-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.json");
+        std::fs::write(&victim, b"{\"victim\":true}").unwrap();
+
+        let map = HashMap::from([("c:\\a".to_string(), layout(SortKey::Name))]);
+
+        // 1. Symlink at destination must be refused on both write_job and read_json_nofollow.
+        let link = dir.join("layouts_link.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(write_job(WriteJob::Layouts(link.clone(), map.clone())).is_err());
+        assert!(super::read_json_nofollow(&link).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"{\"victim\":true}");
+
+        // 2. Directory at destination must be refused.
+        assert!(write_job(WriteJob::Layouts(dir.clone(), map.clone())).is_err());
+
+        // 3. Pre-placed legacy predictable `layouts.json.<pid>.tmp` symlink must not be clobbered.
+        let target = dir.join("layouts.json");
+        let legacy_tmp = target.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &legacy_tmp).unwrap();
+        write_job(WriteJob::Layouts(target.clone(), map.clone())).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"{\"victim\":true}");
+        let read_back = super::read_json_nofollow(&target).unwrap();
+        let parsed: HashMap<String, FolderLayout> = serde_json::from_str(&read_back).unwrap();
+        assert_eq!(parsed["c:\\a"].sort, SortKey::Name);
+
+        // 4. FIFO must be rejected without blocking on read and write.
+        let fifo = dir.join("trap.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success());
+        assert!(super::read_json_nofollow(&fifo).is_err());
+        assert!(write_job(WriteJob::Layouts(fifo, map)).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

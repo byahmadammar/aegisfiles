@@ -5,6 +5,8 @@
 //!     cargo run -p rf-win --example toasts_probe --offline            (one reading, two polls, a short dot test)
 //!     cargo run -p rf-win --example toasts_probe --offline -- 30      (also counts the events of the notification folder for 30 s)
 
+#[cfg(windows)]
+mod win_example {
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
@@ -13,7 +15,7 @@ use std::time::{Duration, Instant};
 use rf_win::dock::calendar;
 use rf_win::toasts::{self, Access, Ago};
 
-fn main() {
+pub(super) fn main() {
     let watch_secs: u64 = std::env::args()
         .nth(1)
         .and_then(|a| a.parse().ok())
@@ -185,3 +187,12 @@ fn main() {
     std::thread::sleep(Duration::from_millis(300));
     println!("done");
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

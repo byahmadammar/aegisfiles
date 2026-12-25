@@ -242,6 +242,7 @@ mod tests {
         assert!(NavTransition::LeftToRight.is_horizontal());
     }
 
+    #[cfg(windows)]
     #[test]
     fn navigation_classification_distinguishes_drill_in_up_jump_and_search_refinement() {
         let users = Location::Path(PathBuf::from(r"C:\Users"));

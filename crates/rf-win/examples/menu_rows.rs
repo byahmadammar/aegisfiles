@@ -5,12 +5,14 @@
 //!
 //! Read-only: the menu is built and released, nothing is invoked.
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::time::Duration;
 
 use rf_win::ctxmenu::{self, ShellTarget};
 
-fn main() {
+pub(super) fn main() {
     let items: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
     let (tx, rx) = std::sync::mpsc::channel();
     rf_win::sta::run(move |owner| {
@@ -33,3 +35,12 @@ fn main() {
         println!("{row}");
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

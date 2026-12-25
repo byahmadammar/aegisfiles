@@ -347,8 +347,8 @@ fn service() -> &'static Mutex<Option<Service>> {
 }
 
 fn file_for(dir: &Path, root: &Path) -> PathBuf {
-    let tag: String = root
-        .to_string_lossy()
+    let raw = root.to_string_lossy();
+    let tag: String = raw
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
@@ -358,7 +358,21 @@ fn file_for(dir: &Path, root: &Path) -> PathBuf {
             }
         })
         .collect();
-    dir.join(format!("{}.rfidx", tag.trim_matches('_')))
+    let stem = tag.trim_matches('_');
+    if raw.is_ascii() && !stem.is_empty() {
+        return dir.join(format!("{stem}.rfidx"));
+    }
+    // Non-ASCII / Arabic roots (e.g. `D:\ملفات` vs `D:\مشروع` vs `D:\`) would otherwise collapse
+    // to the same ASCII drive stem (`d.rfidx`) and overwrite each other's saved index.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in raw.to_lowercase().as_bytes() {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if stem.is_empty() {
+        dir.join(format!("root_{h:016x}.rfidx"))
+    } else {
+        dir.join(format!("{stem}_{h:016x}.rfidx"))
+    }
 }
 
 /// Indexes `roots`, saving the indexes in `dir`. Replaces a running set.
@@ -762,6 +776,15 @@ fn follow(slot: Arc<Slot>, cancel: &Arc<CancelSignal>) {
 /// it far too long: the search then answers `None` (the disk is searched instead) rather than hang the search box with it.
 const SEARCH_WAIT: Duration = Duration::from_secs(2);
 
+fn path_under_root_ci(under_lower: &str, root_lower: &str) -> bool {
+    let Some(rest) = under_lower.strip_prefix(root_lower) else {
+        return false;
+    };
+    rest.is_empty()
+        || root_lower.ends_with(['\\', '/'])
+        || rest.starts_with(['\\', '/'])
+}
+
 /// Which of `roots` holds `under`, the most specific one (the longest) winning: a cloud folder's own index (`D:\Cloud`) answers
 /// for what is inside it, not the drive's (`D:\`), which may have been built while that folder was left out and so lacks it
 /// (issue 3245: `.find` took the first root that matched, and the drives come before the cloud folders in the list).
@@ -770,7 +793,8 @@ fn most_specific_root<'a>(roots: impl Iterator<Item = &'a Path>, under: &Path) -
     roots
         .enumerate()
         .filter(|(_, root)| {
-            under.starts_with(root) || lower.starts_with(&root.to_string_lossy().to_lowercase())
+            under.starts_with(root)
+                || path_under_root_ci(&lower, &root.to_string_lossy().to_lowercase())
         })
         .max_by_key(|(_, root)| root.as_os_str().len())
         .map(|(i, _)| i)
@@ -1342,5 +1366,36 @@ mod tests {
             assert!(ms < 25, "query {q:?} took {ms} ms (>= 25 ms)");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn most_specific_root_rejects_sibling_prefix_confusion_and_file_for_avoids_arabic_collisions() {
+        let roots = [
+            Path::new(r"D:\"),
+            Path::new(r"D:\Cloud"),
+            Path::new(r"D:\مجلد"),
+        ];
+        let pick = |under: &str| most_specific_root(roots.iter().copied(), Path::new(under));
+        assert_eq!(pick(r"d:\Cloud\docs\a.txt"), Some(1));
+        assert_eq!(
+            pick(r"d:\CloudBackup\docs\a.txt"),
+            Some(0),
+            "sibling prefix must not match D:\\Cloud"
+        );
+        assert_eq!(pick(r"d:\مجلد\تقرير.pdf"), Some(2));
+        assert_eq!(
+            pick(r"d:\مجلدات\تقرير.pdf"),
+            Some(0),
+            "Arabic sibling prefix must not match D:\\مجلد"
+        );
+
+        let dir = Path::new(r"C:\idx");
+        let f_drive = file_for(dir, Path::new(r"D:\"));
+        let f_ar1 = file_for(dir, Path::new(r"D:\ملفات"));
+        let f_ar2 = file_for(dir, Path::new(r"D:\مشروع"));
+        assert_eq!(f_drive, dir.join("d.rfidx"));
+        assert_ne!(f_drive, f_ar1);
+        assert_ne!(f_drive, f_ar2);
+        assert_ne!(f_ar1, f_ar2);
     }
 }

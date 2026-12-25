@@ -232,7 +232,7 @@ fn is_site_root(p: &Path) -> bool {
     };
     if !matches!(
         scheme.to_ascii_lowercase().as_str(),
-        "ftp" | "ftps" | "sftp"
+        "ftp" | "ftps" | "ftpes" | "sftp"
     ) {
         return false;
     }
@@ -270,13 +270,40 @@ pub fn pin_name(p: &Path) -> String {
     share.unwrap_or_else(|| display_name(p))
 }
 
+/// Unicode directional override / embedding / isolate characters that can visually spoof
+/// filenames, hostnames, or UI text (e.g., RLO extension spoofing).
+pub fn is_bidi_override_or_isolate(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// All Unicode bidirectional control characters (overrides, embeddings, isolates, and marks)
+/// disallowed in untrusted URLs, hostnames, and security prompts.
+pub fn is_bidi_control(c: char) -> bool {
+    is_bidi_override_or_isolate(c) || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}')
+}
+
 /// "C:\" → "C:", "C:\Users\x" → "x"; on Unix "/" stays "/".
 pub fn display_name(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    // Redact full URLs BEFORE extracting the leaf segment so passwords containing `/` or `\`
+    // (or query/fragment tokens) can never be sliced in half and leaked into tab titles or UI.
+    if raw.contains("://") {
+        let safe = redact_credentials(&raw);
+        let norm = safe.replace('\\', "/");
+        let after_scheme = match norm.find("://") {
+            Some(i) => &norm[i + 3..],
+            None => norm.as_str(),
+        };
+        let trimmed = after_scheme.trim_end_matches('/');
+        if let Some(leaf) = trimmed.rsplit('/').next().filter(|s| !s.is_empty()) {
+            return leaf.to_string();
+        }
+        return safe;
+    }
     match p.file_name() {
         Some(n) => redact_credentials(&n.to_string_lossy()),
         None => {
-            let trimmed = p.to_string_lossy();
-            let trimmed = trimmed.trim_end_matches(['\\', '/']);
+            let trimmed = raw.trim_end_matches(['\\', '/']);
             // the Unix root has no name and nothing left once its "/" is trimmed (Windows
             // keeps its own answers: "C:\" → "C:")
             #[cfg(unix)]
@@ -288,24 +315,597 @@ pub fn display_name(p: &Path) -> String {
     }
 }
 
-/// Drops a password from URL-style text: `ftp://user:pw@host/x` → `ftp://user@host/x`, and a
-/// bare `user:pw@host` (a path component) → `user@host`. Anything else is returned unchanged.
+/// Drops a password from URL-style text while keeping the username when present:
+/// `ftp://user:pw@host/x` → `ftp://user@host/x`, `ftp://:pw@host/x` → `ftp://host/x`,
+/// and a bare `user:pw@host` (a path component) → `user@host`.
+/// Also handles multiple embedded URLs, passwords containing `@`, `:`, `/`, `\`, `?`, `#`,
+/// `%40`, `%3A`, whitespace, or Unicode, IPv6 literals, sensitive query/fragment tokens,
+/// and strips dangerous control / bidi-override characters. Local paths without `://`
+/// (e.g. `C:\a@b:c`) are returned unchanged.
 pub fn redact_credentials(s: &str) -> String {
-    let (scheme, rest) = match s.find("://") {
-        Some(i) => (&s[..i + 3], &s[i + 3..]),
-        None => ("", s),
+    redact_text_impl(s, true, false, false)
+}
+
+/// Canonical diagnostic/error URL redactor: strips ALL `user[:pass]@` credentials (both
+/// username and password), normalizes slashes inside URLs, redacts sensitive query parameters
+/// (`?password=...`, `?token=...`, etc.) and `#fragments`, redacts multiple URLs or bare
+/// `user:pass@host` tokens embedded in a single message, and neutralizes control characters
+/// (CRLF, NUL, `\u{1}`) and bidi controls.
+pub fn redact_remote_url(s: &str) -> String {
+    redact_text_impl(s, false, true, true)
+}
+
+fn find_encoded_colon(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.len() < 3 {
+        return None;
+    }
+    for i in 0..=b.len() - 3 {
+        if b[i] == b'%' && b[i + 1] == b'3' && matches!(b[i + 2], b'a' | b'A') {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn find_userinfo_colon(userinfo: &str) -> Option<usize> {
+    match (userinfo.find(':'), find_encoded_colon(userinfo)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn is_valid_hostport_only(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let core = match s.find(['?', '#']) {
+        Some(i) => &s[..i],
+        None => s,
     };
-    let auth_end = rest.find(['/', '\\']).unwrap_or(rest.len());
-    let authority = &rest[..auth_end];
-    match authority.rfind('@') {
-        Some(at) => {
-            let userinfo = &authority[..at];
-            match userinfo.find(':') {
-                Some(colon) => format!("{scheme}{}{}", &userinfo[..colon], &rest[at..]),
-                None => s.to_string(),
+    if core.is_empty() {
+        return false;
+    }
+    if let Some(rest) = core.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty()
+            || !ipv6.contains(':')
+            || !ipv6
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%' | '_' | '-'))
+        {
+            return false;
+        }
+        return after.is_empty()
+            || after.strip_prefix(':').is_some_and(|p| {
+                !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok()
+            });
+    }
+    if core.contains('[') || core.contains(']') || find_encoded_colon(core).is_some() {
+        return false;
+    }
+    match core.split_once(':') {
+        None => true,
+        Some((host, port)) => {
+            !host.is_empty()
+                && !host.chars().any(|c| c.is_whitespace() || c.is_control())
+                && !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        }
+    }
+}
+
+fn is_sensitive_query_key(raw_key: &str) -> bool {
+    let k = raw_key.trim().to_ascii_lowercase();
+    if k.is_empty() {
+        return false;
+    }
+    k == "pw"
+        || [
+            "pass", "pwd", "secret", "token", "auth", "key", "cred", "sig", "session", "jwt",
+            "bearer", "cookie", "private",
+        ]
+        .iter()
+        .any(|needle| k.contains(needle))
+}
+
+fn find_url_prose_end(s: &str, stop_on_space: bool) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b':' && i + 1 < bytes.len() && bytes[i + 1] == b' ' {
+            return i;
+        }
+        if matches!(
+            b,
+            b'\r' | b'\n' | b')' | b']' | b'"' | b'\'' | b'>'
+        ) {
+            return i;
+        }
+        if stop_on_space && matches!(b, b' ' | b'\t') {
+            return i;
+        }
+        i += 1;
+    }
+    s.len()
+}
+
+fn redact_query_and_fragment(s: &str, has_next_url: bool) -> String {
+    // Split off fragment (`#...`) first if present.
+    let (before_hash, hash_part) = match s.find('#') {
+        Some(idx) => {
+            let after = &s[idx + 1..];
+            let end = find_url_prose_end(after, has_next_url);
+            let frag = &after[..end];
+            let trailing = &after[end..];
+            let replacement = if frag.is_empty() {
+                format!("#{trailing}")
+            } else {
+                format!("#[redacted]{trailing}")
+            };
+            (&s[..idx], Some(replacement))
+        }
+        None => (s, None),
+    };
+
+    let mut out = match before_hash.find('?') {
+        Some(q_idx) => {
+            let prefix = &before_hash[..q_idx];
+            let after_q = &before_hash[q_idx + 1..];
+            let q_end = find_url_prose_end(after_q, has_next_url);
+            let query = &after_q[..q_end];
+            let trailing = &after_q[q_end..];
+
+            let mut rebuilt = String::with_capacity(before_hash.len() + 16);
+            rebuilt.push_str(prefix);
+            rebuilt.push('?');
+            let mut rest = query;
+            let mut first = true;
+            while !rest.is_empty() || first {
+                first = false;
+                let (part, sep, next) = match rest.find(['&', ';']) {
+                    Some(i) => (&rest[..i], Some(&rest[i..i + 1]), &rest[i + 1..]),
+                    None => (rest, None, ""),
+                };
+                if let Some((k, _v)) = part.split_once('=') {
+                    if is_sensitive_query_key(k) {
+                        rebuilt.push_str(k);
+                        rebuilt.push_str("=[redacted]");
+                    } else {
+                        rebuilt.push_str(part);
+                    }
+                } else {
+                    rebuilt.push_str(part);
+                }
+                if let Some(ch) = sep {
+                    rebuilt.push_str(ch);
+                    rest = next;
+                } else {
+                    break;
+                }
+            }
+            rebuilt.push_str(trailing);
+            rebuilt
+        }
+        None => before_hash.to_string(),
+    };
+
+    if let Some(h) = hash_part {
+        out.push_str(&h);
+    }
+    out
+}
+
+fn find_credential_tail_end(s: &str, _has_next_url: bool) -> usize {
+    // Only stop scanning spilled credential tails at error prose separator `": "` or line breaks,
+    // NOT at `)` / `]` / `"` / `'` / `>` which can legitimately appear inside passwords containing `/`.
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b':' && i + 1 < bytes.len() && bytes[i + 1] == b' ' {
+            return i;
+        }
+        if matches!(bytes[i], b'\r' | b'\n') {
+            return i;
+        }
+        i += 1;
+    }
+    s.len()
+}
+
+fn find_scheme_starts(s: &str) -> Vec<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut search_from = 0;
+    while let Some(rel) = s[search_from..].find("://") {
+        let sep = search_from + rel;
+        let mut start = sep;
+        while start > search_from {
+            let b = bytes[start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                start -= 1;
+            } else {
+                break;
             }
         }
-        None => s.to_string(),
+        if start < sep && bytes[start].is_ascii_alphabetic() {
+            // Avoid mistaking `://` inside a password for a separate embedded URL:
+            // covers `user:sec://ret@h`, `user:p1/TOPSECRET://foo@h`, `user:sec://ret/more@h`,
+            // `user:p@1/TOPSECRET://foo@h`, and `user:my sec://ret@h`.
+            let inside_prev_password = out.last().is_some_and(|&(_, prev_after)| {
+                let between = &s[prev_after..start];
+                let after = &s[sep + 3..];
+                let after_end = find_credential_tail_end(after, false);
+                if !after[..after_end].contains('@')
+                    || find_userinfo_colon(between).is_none()
+                    || between.contains(": ")
+                {
+                    return false;
+                }
+                if !between.contains('@') {
+                    // Previous URL has not closed its userinfo with `@` yet: if still in the same
+                    // contiguous token (no whitespace) or before any path separator, `://` is inside
+                    // the password rather than a separate URL after prose.
+                    return !between.chars().any(char::is_whitespace)
+                        || !between.contains(['/', '\\']);
+                }
+                let prev_byte = bytes[start - 1];
+                !between.chars().any(char::is_whitespace)
+                    && (matches!(prev_byte, b'/' | b'\\')
+                        || (prev_byte == b':' && !between.contains(['/', '\\', ',', ';'])))
+            });
+            if !inside_prev_password {
+                out.push((start, sep + 3));
+            }
+        }
+        search_from = sep + 3;
+    }
+    out
+}
+
+fn is_local_fs_path_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    s.starts_with("\\\\")
+        || s.starts_with('/')
+        || (b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b.len() == 2 || matches!(b[2], b'\\' | b'/')))
+}
+
+fn normalize_url_part_slashes(seg: &str) -> String {
+    // Only normalize backslashes inside the URL portion (before prose error suffix `": "`),
+    // leaving trailing error prose untouched.
+    let end = match seg.find(": ") {
+        Some(i) => i,
+        None => seg.len(),
+    };
+    let mut out = String::with_capacity(seg.len());
+    out.push_str(&seg[..end].replace('\\', "/"));
+    out.push_str(&seg[end..]);
+    out
+}
+
+fn redact_after_host(after_host: &str, has_next_url: bool, keep_user: bool) -> String {
+    let qf = redact_query_and_fragment(after_host, has_next_url);
+    // Redact any bare `user:pass@host` tokens in trailing prose *after* this URL's host/path
+    // (skipping token 0 so legitimate `host.example:21/dir/a@b.txt` is never altered).
+    let colon_space = qf.find(": ");
+    let first_ws = qf.find(char::is_whitespace);
+    let prose_start = match (colon_space, first_ws) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    match prose_start {
+        Some(idx) => format!(
+            "{}{}",
+            &qf[..idx],
+            redact_bare_credentials_in_prose(&qf[idx..], keep_user)
+        ),
+        None => qf,
+    }
+}
+
+fn redact_one_scheme_segment(
+    scheme: &str,
+    raw_seg: &str,
+    has_next_url: bool,
+    keep_user: bool,
+    normalize_slashes: bool,
+) -> String {
+    let owned_seg;
+    let seg = if normalize_slashes {
+        owned_seg = normalize_url_part_slashes(raw_seg);
+        owned_seg.as_str()
+    } else {
+        raw_seg
+    };
+
+    let first_sep = seg.find(['/', '\\']).unwrap_or(seg.len());
+    let head = &seg[..first_sep];
+    let tail = &seg[first_sep..];
+
+    if let Some(mut at) = head.rfind('@') {
+        // Handle hostile passwords containing BOTH `@` and `/` or `\` across ANY number of
+        // slashes (with or without a trailing `/dir` or `:port`), e.g.:
+        // - `sftp://user:p@ss/word@host.example`
+        // - `sftp://user:p@1/SECRET/p@2@host:22/dir`
+        // while still preserving legitimate `@` filenames like `ftp://u:p@host.example:21/dir/a@b.txt`.
+        if find_userinfo_colon(&head[..at]).is_some() && !tail.is_empty() {
+            let tail_end = find_credential_tail_end(tail, has_next_url);
+            let url_tail = &tail[..tail_end];
+            let head_host = &head[at + 1..];
+            let head_looks_qualified = head_host.contains('.') || head_host.contains(':');
+            for (rel_at, _) in url_tail.match_indices('@').rev() {
+                let seg_start = url_tail[..rel_at]
+                    .rfind(['/', '\\'])
+                    .map_or(0, |i| i + 1);
+                let seg_end = url_tail[rel_at + 1..]
+                    .find(['/', '\\'])
+                    .map_or(url_tail.len(), |i| rel_at + 1 + i);
+                let after_rel_at_raw = &url_tail[rel_at + 1..seg_end];
+                let after_rel_at_end = find_url_prose_end(after_rel_at_raw, true);
+                let after_rel_at = &after_rel_at_raw[..after_rel_at_end];
+                let has_more_path = seg_end < url_tail.len();
+                let looks_like_hostport =
+                    after_rel_at.contains(':') && is_valid_hostport_only(after_rel_at);
+                let multi_at_in_seg = url_tail[seg_start..rel_at].contains('@');
+                if has_more_path || looks_like_hostport || multi_at_in_seg || !head_looks_qualified
+                {
+                    at = first_sep + rel_at;
+                    break;
+                }
+            }
+        }
+
+        let userinfo = &seg[..at];
+        let after_at = redact_after_host(&seg[at + 1..], has_next_url, keep_user);
+        if keep_user {
+            return match find_userinfo_colon(userinfo) {
+                Some(0) => format!("{scheme}{after_at}"),
+                Some(colon) => format!("{scheme}{}@{after_at}", &userinfo[..colon]),
+                None => format!("{scheme}{userinfo}@{after_at}"),
+            };
+        }
+        return format!("{scheme}{after_at}");
+    }
+
+    // No `@` before the first separator. Check whether `head` is a valid `host[:port]` (or
+    // IPv6 literal) vs credentials whose password spilled across `/` or `\` (or truncated URL
+    // like `sftp://user:secret/dir` with no `@` at all).
+    let head_check = if tail.is_empty() {
+        let end = find_url_prose_end(head, true);
+        &head[..end]
+    } else {
+        head
+    };
+    if is_valid_hostport_only(head_check) {
+        return format!("{scheme}{}", redact_after_host(seg, has_next_url, keep_user));
+    }
+
+    // `head` contains a non-port colon (`:` or `%3A`): credentials leaked across `/` or missing `@`.
+    let tail_cred_end = find_credential_tail_end(tail, has_next_url);
+    let url_tail = &tail[..tail_cred_end];
+    if let Some(rel_at) = url_tail.rfind('@') {
+        let after_at = redact_after_host(&tail[rel_at + 1..], has_next_url, keep_user);
+        if keep_user {
+            return match find_userinfo_colon(head) {
+                Some(0) | None => format!("{scheme}{after_at}"),
+                Some(colon) => format!("{scheme}{}@{after_at}", &head[..colon]),
+            };
+        }
+        return format!("{scheme}{after_at}");
+    }
+
+    // Truncated / malformed credential URL with no `@` anywhere (e.g. `sftp://user:secret/dir`).
+    let safe_tail = redact_after_host(tail, has_next_url, keep_user);
+    if keep_user {
+        match find_userinfo_colon(head) {
+            Some(colon) if colon > 0 => format!("{scheme}{}{safe_tail}", &head[..colon]),
+            _ => format!("{scheme}[redacted]{safe_tail}"),
+        }
+    } else {
+        format!("{scheme}[redacted]{safe_tail}")
+    }
+}
+
+fn redact_bare_credentials_in_prose(s: &str, keep_user: bool) -> String {
+    // Redact any bare `user:pass@host` tokens inside plain prose error messages that do not have
+    // a `scheme://` prefix, without altering emails (`admin@host`) or local drive paths (`C:\...`).
+    if !s.contains('@') || (!s.contains(':') && find_encoded_colon(s).is_none()) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() {
+            out.push_str(&redact_bare_token(&s[start..idx], keep_user));
+            out.push(ch);
+            start = idx + ch.len_utf8();
+        }
+    }
+    out.push_str(&redact_bare_token(&s[start..], keep_user));
+    out
+}
+
+fn redact_bare_token(tok: &str, keep_user: bool) -> String {
+    if is_local_fs_path_prefix(tok) {
+        return tok.to_string();
+    }
+    // Preserve surrounding wrappers like `(user:pass@host)` or `'user:pass@host'`.
+    let trimmed_start = tok
+        .find(|c: char| !matches!(c, '(' | '[' | '{' | '<' | '"' | '\''))
+        .unwrap_or(tok.len());
+    let prefix = &tok[..trimmed_start];
+    let body = &tok[trimmed_start..];
+    if is_local_fs_path_prefix(body) {
+        return tok.to_string();
+    }
+    let Some(at) = body.rfind('@') else {
+        return tok.to_string();
+    };
+    let userinfo = &body[..at];
+    let Some(colon) = find_userinfo_colon(userinfo) else {
+        return tok.to_string();
+    };
+    let host_part = &body[at + 1..];
+    if host_part.is_empty() {
+        return tok.to_string();
+    }
+    let safe_host = redact_query_and_fragment(host_part, false);
+    if keep_user {
+        if colon == 0 {
+            format!("{prefix}{safe_host}")
+        } else {
+            format!("{prefix}{}@{safe_host}", &userinfo[..colon])
+        }
+    } else {
+        format!("{prefix}{safe_host}")
+    }
+}
+
+fn sanitize_control_and_bidi(s: &str, flatten_newlines: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_was_cr = false;
+    for c in s.chars() {
+        if is_bidi_control(c) {
+            prev_was_cr = false;
+            continue;
+        }
+        if c == '\r' {
+            if flatten_newlines {
+                out.push(' ');
+            }
+            prev_was_cr = true;
+            continue;
+        }
+        if c == '\n' {
+            if flatten_newlines && !prev_was_cr {
+                out.push(' ');
+            }
+            prev_was_cr = false;
+            continue;
+        }
+        prev_was_cr = false;
+        if c == '\t' {
+            if flatten_newlines {
+                out.push(' ');
+            } else {
+                out.push(c);
+            }
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn redact_text_impl(
+    s: &str,
+    keep_user: bool,
+    normalize_url_slashes: bool,
+    sanitize_controls: bool,
+) -> String {
+    let schemes = find_scheme_starts(s);
+    let redacted = if !schemes.is_empty() {
+        let mut out = String::with_capacity(s.len());
+        out.push_str(&redact_bare_credentials_in_prose(&s[..schemes[0].0], keep_user));
+        for (idx, &(start, after)) in schemes.iter().enumerate() {
+            let end = schemes.get(idx + 1).map_or(s.len(), |&(next, _)| next);
+            let has_next_url = idx + 1 < schemes.len();
+            let scheme = &s[start..after];
+            let seg = &s[after..end];
+            out.push_str(&redact_one_scheme_segment(
+                scheme,
+                seg,
+                has_next_url,
+                keep_user,
+                normalize_url_slashes,
+            ));
+        }
+        out
+    } else if is_local_fs_path_prefix(s) {
+        if sanitize_controls {
+            redact_bare_credentials_in_prose(s, keep_user)
+        } else {
+            s.to_string()
+        }
+    } else {
+        // Standalone bare authority (`user:p@ss:123@host:21/path`, `u:pw@h`, `:secret@h`,
+        // `u:pa/ss@h`) or prose containing bare `user:pass@host` tokens.
+        let first_sep = s.find(['/', '\\']).unwrap_or(s.len());
+        let head = &s[..first_sep];
+        let tail = &s[first_sep..];
+        let bare_authority = if head.contains('@') && !head.contains(": ") {
+            let at = head.rfind('@').unwrap();
+            let userinfo = &head[..at];
+            let after_at_no_space = !head[at + 1..].chars().any(char::is_whitespace);
+            let before_colon_no_space = match find_userinfo_colon(userinfo) {
+                Some(colon) => !userinfo[..colon].chars().any(char::is_whitespace),
+                None => !userinfo.chars().any(char::is_whitespace),
+            };
+            after_at_no_space
+                && before_colon_no_space
+                && (!keep_user || find_userinfo_colon(userinfo).is_some())
+        } else {
+            !head.contains(": ")
+                && !head.chars().any(char::is_whitespace)
+                && !is_valid_hostport_only(head)
+                && tail.contains('@')
+        };
+
+        if bare_authority {
+            let owned;
+            let work = if normalize_url_slashes {
+                owned = s.replace('\\', "/");
+                owned.as_str()
+            } else {
+                s
+            };
+            let w_sep = work.find(['/', '\\']).unwrap_or(work.len());
+            let w_head = &work[..w_sep];
+            let at = w_head.rfind('@').or_else(|| work.rfind('@')).unwrap();
+            let userinfo = &work[..at];
+            let after_at = redact_query_and_fragment(&work[at + 1..], false);
+            if keep_user {
+                match find_userinfo_colon(userinfo) {
+                    Some(0) => after_at,
+                    Some(colon) => format!("{}@{after_at}", &userinfo[..colon]),
+                    None => work.to_string(),
+                }
+            } else {
+                after_at
+            }
+        } else {
+            redact_bare_credentials_in_prose(s, keep_user)
+        }
+    };
+
+    if sanitize_controls {
+        sanitize_control_and_bidi(&redacted, true)
+    } else if redacted
+        .chars()
+        .any(|c| c.is_control() || is_bidi_override_or_isolate(c))
+    {
+        // Even in `redact_credentials`, strip control chars and bidi overrides so CRLF / RLO
+        // spoofing cannot leak into tab titles, session records, or folder_history.json.
+        redacted
+            .chars()
+            .filter(|c| !c.is_control() && !is_bidi_override_or_isolate(*c))
+            .collect()
+    } else {
+        redacted
     }
 }
 
@@ -585,6 +1185,241 @@ mod tests {
         assert_eq!(redact_credentials("u:pw@h"), "u@h");
         assert_eq!(redact_credentials(r"C:\a@b:c"), r"C:\a@b:c");
     }
+
+    #[test]
+    fn redteam_redact_special_passwords_empty_user_pass_ipv6_and_mixed_schemes() {
+        // Empty username and empty password
+        assert_eq!(redact_credentials("sftp://:SECRET99@host:22/x"), "sftp://host:22/x");
+        assert_eq!(redact_remote_url("sftp://:SECRET99@host:22/x"), "sftp://host:22/x");
+        assert_eq!(redact_credentials("sftp://alice:@host:22/x"), "sftp://alice@host:22/x");
+        assert_eq!(redact_remote_url("sftp://alice:@host:22/x"), "sftp://host:22/x");
+        assert_eq!(redact_credentials(":SECRET99@host"), "host");
+        assert_eq!(redact_remote_url(":SECRET99@host/dir"), "host/dir");
+
+        // Hostile password characters: @, :, /, \, ?, #, %40, %3A, ://, whitespace, Unicode
+        let hostile_passwords = [
+            "p@ss:123",
+            "pa/ss",
+            r"pa\ss",
+            "p@1/p@2",
+            "first?last",
+            "first#last",
+            "first@mid?#last",
+            "p%40ss%3A123",
+            "sec://ret",
+            "my secret pass",
+            "my secret/part2",
+            "пароль🔑秘密",
+        ];
+        for scheme in ["sftp", "SFTP", "ftp", "FTPS", "FtP"] {
+            for pw in hostile_passwords {
+                let url = format!("{scheme}://alice:{pw}@host.example:2222/pub/file.bin");
+                let rc = redact_credentials(&url);
+                let rr = redact_remote_url(&url);
+                assert!(!rc.contains(pw), "redact_credentials leaked {pw:?} in {rc:?}");
+                assert!(!rr.contains(pw), "redact_remote_url leaked {pw:?} in {rr:?}");
+                assert!(!rr.contains("alice"), "redact_remote_url leaked user in {rr:?}");
+                assert!(
+                    rr.contains("host.example:2222/pub/file.bin"),
+                    "host/path lost for {pw:?}: {rr:?}"
+                );
+            }
+        }
+
+        // Percent-encoded colon (%3A / %3a) in userinfo
+        assert_eq!(
+            redact_credentials("sftp://alice%3ASECRET99@host:22/dir"),
+            "sftp://alice@host:22/dir"
+        );
+        assert_eq!(
+            redact_credentials("sftp://%3aSECRET99@host:22/dir"),
+            "sftp://host:22/dir"
+        );
+        assert_eq!(
+            redact_remote_url("SFTP://alice%3ASECRET99@host:22/dir"),
+            "SFTP://host:22/dir"
+        );
+
+        // IPv6 literals with and without credentials / ports
+        assert_eq!(
+            redact_credentials("sftp://user:p@ss@[::1]:22/path"),
+            "sftp://user@[::1]:22/path"
+        );
+        assert_eq!(
+            redact_remote_url("sftp://user:p@ss@[::1]:22/path"),
+            "sftp://[::1]:22/path"
+        );
+        assert_eq!(
+            redact_remote_url("sftp://[::1]:22/path"),
+            "sftp://[::1]:22/path"
+        );
+        assert_eq!(redact_remote_url("sftp://[::1]/path"), "sftp://[::1]/path");
+        assert_eq!(
+            redact_credentials("sftp://[::1]:22/path"),
+            "sftp://[::1]:22/path"
+        );
+    }
+
+    #[test]
+    fn redteam_redact_query_fragment_multi_url_malformed_and_controls() {
+        // Query and fragment tokens while keeping benign query params like `?x=1`
+        assert_eq!(
+            redact_remote_url("ftp://user:p@ss@host.example?x=1"),
+            "ftp://host.example?x=1"
+        );
+        let qf = "sftp://user:TOP1@host.example:22/dir?password=TOP2&token=TOP3&x=1#TOP4";
+        let rr = redact_remote_url(qf);
+        assert_eq!(
+            rr,
+            "sftp://host.example:22/dir?password=[redacted]&token=[redacted]&x=1#[redacted]"
+        );
+        let rc = redact_credentials(qf);
+        assert_eq!(
+            rc,
+            "sftp://user@host.example:22/dir?password=[redacted]&token=[redacted]&x=1#[redacted]"
+        );
+        for tok in ["TOP1", "TOP2", "TOP3", "TOP4"] {
+            assert!(!rr.contains(tok), "leaked {tok} in {rr:?}");
+            assert!(!rc.contains(tok), "leaked {tok} in {rc:?}");
+        }
+
+        // Multiple URLs embedded in a single error message
+        let multi = "copy failed from sftp://u1:SECRET_ONE@h1:22/a?token=TOK_ONE#F1 to FTPS://:SECRET_TWO@[::1]:990/b?password=PASS_TWO#F2: Permission denied";
+        let r_multi = redact_remote_url(multi);
+        for secret in [
+            "u1",
+            "SECRET_ONE",
+            "TOK_ONE",
+            "F1",
+            "SECRET_TWO",
+            "PASS_TWO",
+            "F2",
+        ] {
+            assert!(!r_multi.contains(secret), "multi leaked {secret:?}: {r_multi:?}");
+        }
+        assert!(r_multi.contains("sftp://h1:22/a?token=[redacted]#[redacted]"), "{r_multi}");
+        assert!(
+            r_multi.contains("FTPS://[::1]:990/b?password=[redacted]#[redacted]: Permission denied"),
+            "{r_multi}"
+        );
+
+        // Malformed / truncated URLs missing `@`
+        let trunc = "sftp://alice:TRUNCATED_SECRET/dir/file.txt";
+        let r_trunc = redact_remote_url(trunc);
+        assert!(!r_trunc.contains("TRUNCATED_SECRET"), "{r_trunc}");
+        assert!(!r_trunc.contains("alice"), "{r_trunc}");
+        assert_eq!(r_trunc, "sftp://[redacted]/dir/file.txt");
+
+        let rc_trunc = redact_credentials(trunc);
+        assert!(!rc_trunc.contains("TRUNCATED_SECRET"), "{rc_trunc}");
+
+        // Bare credential embedded in prose vs benign email and local path
+        let prose = "auth failed for alice:PROSE_SECRET@host.example:22 (contact admin@example.com)";
+        let r_prose = redact_remote_url(prose);
+        assert!(!r_prose.contains("PROSE_SECRET"), "{r_prose}");
+        assert!(r_prose.contains("auth failed for host.example:22"), "{r_prose}");
+        assert!(r_prose.contains("admin@example.com"), "{r_prose}");
+        assert_eq!(redact_credentials(r"C:\folder#1\a@b:c"), r"C:\folder#1\a@b:c");
+        assert_eq!(redact_credentials("/home/user/C# notes"), "/home/user/C# notes");
+
+        // CRLF, NUL, MARK (\u{1}), and BiDi override sanitization
+        let injected = "\u{1}sftp:key\r\nsftp://u:PASS@h\u{202E}evil.com/x\0\nFAKE_LINE";
+        let r_inj = redact_remote_url(injected);
+        assert!(!r_inj.contains("PASS"), "{r_inj:?}");
+        assert!(!r_inj.contains('\u{1}'), "{r_inj:?}");
+        assert!(!r_inj.contains('\r'), "{r_inj:?}");
+        assert!(!r_inj.contains('\n'), "{r_inj:?}");
+        assert!(!r_inj.contains('\0'), "{r_inj:?}");
+        assert!(!r_inj.contains('\u{202E}'), "{r_inj:?}");
+    }
+
+    #[test]
+    fn redteam_display_name_never_leaks_credentials_across_slashes_or_queries() {
+        for (raw, forbidden) in [
+            ("ftp://user:pa/ss@host", vec!["pa", "ss"]),
+            (r"ftp://user:pa\ss@host", vec!["pa", "ss"]),
+            ("sftp://:TOPSECRET@host:22/", vec!["TOPSECRET"]),
+            ("sftp://user:p@1/p@2@host:22/pub", vec!["p@1", "p@2"]),
+            (
+                "sftp://user:PW1@host/sub?password=PW2&token=PW3#FRAG",
+                vec!["PW1", "PW2", "PW3", "FRAG"],
+            ),
+            ("FTPS://user%3APW4@host/", vec!["PW4"]),
+        ] {
+            let name = display_name(Path::new(raw));
+            for secret in forbidden {
+                assert!(
+                    !name.contains(secret),
+                    "display_name({raw:?}) leaked {secret:?} in {name:?}"
+                );
+            }
+        }
+        assert_eq!(display_name(Path::new("ftp://user:pa/ss@host")), "user@host");
+        assert_eq!(display_name(Path::new("sftp://:TOPSECRET@host:22/")), "host:22");
+        assert_eq!(display_name(Path::new("sftp://user:pw@[::1]:22/")), "user@[::1]:22");
+        assert_eq!(display_name(Path::new("ftp://user:pw@host/enpub/sub")), "sub");
+    }
+
+    #[test]
+    fn redteam_wave4_all_four_redaction_bypasses_closed() {
+        // Bypass 1a: password with `@` + `/` without trailing path or `:port`
+        let b1a = "sftp://user:p@ss/word@host.example";
+        assert_eq!(redact_remote_url(b1a), "sftp://host.example");
+        assert_eq!(redact_credentials(b1a), "sftp://user@host.example");
+        assert_eq!(display_name(Path::new(b1a)), "user@host.example");
+
+        // Bypass 1b: multi-slash password with `@` where middle segment has no `@`
+        let b1b = "sftp://user:p@1/SECRET/p@2@host:22/dir";
+        assert_eq!(redact_remote_url(b1b), "sftp://host:22/dir");
+        assert_eq!(redact_credentials(b1b), "sftp://user@host:22/dir");
+        assert_eq!(display_name(Path::new(b1b)), "dir");
+
+        // Bypass 2: password with `/` + `://` in either order
+        let b2a = "sftp://user:p1/TOPSECRET://foo@host/dir";
+        assert_eq!(redact_remote_url(b2a), "sftp://host/dir");
+        assert_eq!(redact_credentials(b2a), "sftp://user@host/dir");
+
+        let b2b = "sftp://user:sec://ret/more@host/dir";
+        assert_eq!(redact_remote_url(b2b), "sftp://host/dir");
+        assert_eq!(redact_credentials(b2b), "sftp://user@host/dir");
+
+        let b2c = "sftp://user:p@1/TOPSECRET://foo@host/dir";
+        assert_eq!(redact_remote_url(b2c), "sftp://host/dir");
+        assert_eq!(redact_credentials(b2c), "sftp://user@host/dir");
+
+        // Bypass 3: password with `/` + prose delimiters ) ] " ' >
+        for delim in [")", "]", "\"", "'", ">"] {
+            let b3 = format!("sftp://alice:pa/s{delim}s@host/dir");
+            let rr = redact_remote_url(&b3);
+            let rc = redact_credentials(&b3);
+            assert_eq!(rr, "sftp://host/dir", "redact_remote_url failed for {b3:?}");
+            assert_eq!(rc, "sftp://alice@host/dir", "redact_credentials failed for {b3:?}");
+        }
+
+        // Bypass 4: bare `user:pass@host` in prose AFTER a `scheme://` URL
+        let b4 = "upload to sftp://u1:P1@h1/dir failed: u2:SECRET@h2";
+        let rr4 = redact_remote_url(b4);
+        let rc4 = redact_credentials(b4);
+        assert_eq!(rr4, "upload to sftp://h1/dir failed: h2");
+        assert_eq!(rc4, "upload to sftp://u1@h1/dir failed: u2@h2");
+        assert!(!rr4.contains("P1") && !rr4.contains("SECRET") && !rr4.contains("u2:"));
+        assert!(!rc4.contains("P1") && !rc4.contains("SECRET"));
+
+        // Non-regression: legitimate `@` filenames and multi-URL truncated prose stay intact.
+        assert_eq!(
+            redact_remote_url("ftp://user:first@mid?#last@host.example:2121/dir/a@b.txt"),
+            "ftp://host.example:2121/dir/a@b.txt"
+        );
+        assert_eq!(
+            redact_remote_url("ftp://host.example:21/dir/a@b.txt"),
+            "ftp://host.example:21/dir/a@b.txt"
+        );
+        assert_eq!(
+            Location::Path(PathBuf::from("ftpes://host")).parent(),
+            Some(Location::Home)
+        );
+    }
+
 
     #[test]
     #[cfg_attr(

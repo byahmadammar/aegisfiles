@@ -11,8 +11,11 @@
 //! * Writes are atomic: a temp file in the same folder, then a rename.
 //! * `peek` reads and never writes, so `--dry-run` can use it.
 
-use std::io;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::json::Json;
 use crate::machine::{Crash, Persist, Reason};
@@ -22,6 +25,177 @@ pub const STATE_VERSION: u64 = 1;
 /// A state file larger than this is not ours.
 pub const MAX_BYTES: u64 = 256 * 1024;
 pub const FILE_NAME: &str = "shell-state.json";
+
+static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || meta.file_type().is_symlink()
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const LINUX_O_NOFOLLOW: i32 = 0x8000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const LINUX_O_NOFOLLOW: i32 = 0x20000;
+#[cfg(target_os = "linux")]
+const LINUX_O_NONBLOCK: i32 = 0x800;
+
+fn ensure_target_writable_file_or_absent(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(meta) if !is_reparse_or_symlink(&meta) && meta.is_file() => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to overwrite symlink, reparse point, or non-regular state target",
+        )),
+    }
+}
+
+fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(LINUX_O_NOFOLLOW | LINUX_O_NONBLOCK);
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    {
+        let sm = std::fs::symlink_metadata(path)?;
+        if is_reparse_or_symlink(&sm) || !sm.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "state file is a symlink or non-regular file",
+            ));
+        }
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "state file is a symlink, reparse point, or non-regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Ensures every existing ancestor of `dir` is a plain non-reparse directory (never a symlink or
+/// junction), then creates any missing components step-by-step verifying each newly created dir.
+fn ensure_parent_dir_nofollow(dir: &Path) -> io::Result<()> {
+    let mut chain: Vec<PathBuf> = Vec::new();
+    let mut cur = dir;
+    loop {
+        if cur.as_os_str().is_empty() {
+            break;
+        }
+        chain.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) if p != cur && !p.as_os_str().is_empty() => cur = p,
+            _ => break,
+        }
+    }
+    chain.reverse();
+    for anc in &chain {
+        match std::fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "refusing to traverse or write through a symlink, reparse point, or non-directory ancestor",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match std::fs::create_dir(anc) {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(ce) => return Err(ce),
+                }
+                let meta = std::fs::symlink_metadata(anc)?;
+                if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "directory became a symlink or reparse point during creation",
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn create_unique_tmp_file(path: &Path) -> io::Result<(PathBuf, std::fs::File)> {
+    for _ in 0..32 {
+        let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(seq);
+        h.write_u32(std::process::id());
+        let nonce = h.finish();
+
+        let mut tmp_os = path.as_os_str().to_owned();
+        tmp_os.push(format!(".{}-{nonce:016x}-{seq:x}.tmp", std::process::id()));
+        let tmp = PathBuf::from(tmp_os);
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            const FILE_SHARE_READ: u32 = 0x0001;
+            opts.share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(LINUX_O_NOFOLLOW);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique temp file for state save",
+    ))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadStatus {
@@ -61,38 +235,42 @@ impl ShellStateFile {
         }
     }
 
-    /// Reads the file and never changes anything on disk.
+    /// Reads the file without following symlinks/reparse points and never changes anything on disk.
     pub fn peek(path: &Path) -> ShellStateFile {
         let mut f = ShellStateFile::empty();
-        let meta = match std::fs::metadata(path) {
-            Ok(m) => m,
+        let file = match open_regular_nofollow(path) {
+            Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return f,
             Err(e) => {
-                f.status = LoadStatus::Corrupt(format!("cannot stat: {e}"));
+                f.status = LoadStatus::Corrupt(format!("cannot open safely: {e}"));
                 return f;
             }
         };
-        if meta.len() > MAX_BYTES {
-            f.status = LoadStatus::Corrupt(format!("{} bytes is too large", meta.len()));
+        let mut bytes = Vec::new();
+        if let Err(e) = file.take(MAX_BYTES + 1).read_to_end(&mut bytes) {
+            f.status = LoadStatus::Corrupt(format!("cannot read: {e}"));
             return f;
         }
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) => {
-                f.status = LoadStatus::Corrupt(format!("cannot read: {e}"));
-                return f;
-            }
-        };
+        if bytes.len() as u64 > MAX_BYTES {
+            f.status = LoadStatus::Corrupt(format!("> {MAX_BYTES} bytes is too large"));
+            return f;
+        }
         let Ok(text) = String::from_utf8(bytes) else {
             f.status = LoadStatus::Corrupt("not UTF-8".into());
             return f;
         };
         match Json::parse(text.trim_start_matches('\u{feff}')) {
             Ok(doc) if doc.is_obj() => {
-                let version = doc
-                    .get("version")
-                    .and_then(Json::as_u64)
-                    .unwrap_or(STATE_VERSION);
+                let version = match doc.get("version") {
+                    None => STATE_VERSION,
+                    Some(v) => match v.as_u64() {
+                        Some(ver) if ver >= 1 => ver,
+                        _ => {
+                            f.status = LoadStatus::Corrupt("invalid version field".into());
+                            return f;
+                        }
+                    },
+                };
                 f.doc = doc;
                 if version > STATE_VERSION {
                     f.status = LoadStatus::FromNewer(version);
@@ -107,14 +285,26 @@ impl ShellStateFile {
         f
     }
 
-    /// `peek`, and a corrupt file is moved aside (`shell-state.json.corrupt`) so the next write starts clean.
+    /// `peek`, and a corrupt regular file is moved aside (`shell-state.json.corrupt`) so the next
+    /// write starts clean. Refuses to follow or clobber symlinks/reparse points and fails closed
+    /// on non-`NotFound` metadata errors.
     pub fn load(path: &Path) -> ShellStateFile {
         let f = ShellStateFile::peek(path);
         if matches!(f.status, LoadStatus::Corrupt(_)) {
             let mut aside = path.as_os_str().to_owned();
             aside.push(".corrupt");
-            // Best effort: if this fails the next atomic write replaces the file anyway.
-            let _ = std::fs::rename(path, PathBuf::from(aside));
+            let aside = PathBuf::from(aside);
+            let src_regular = std::fs::symlink_metadata(path)
+                .is_ok_and(|m| !is_reparse_or_symlink(&m) && m.is_file());
+            let aside_safe = match std::fs::symlink_metadata(&aside) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                Ok(m) => !is_reparse_or_symlink(&m) && m.is_file(),
+                Err(_) => false,
+            };
+            if src_regular && aside_safe {
+                // Best effort: if this fails the next atomic write replaces the file anyway.
+                let _ = std::fs::rename(path, aside);
+            }
         }
         f
     }
@@ -126,13 +316,21 @@ impl ShellStateFile {
             ));
         }
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
+            ensure_parent_dir_nofollow(dir)?;
         }
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        let result =
-            std::fs::write(&tmp, self.doc.to_pretty()).and_then(|()| std::fs::rename(&tmp, path));
+        ensure_target_writable_file_or_absent(path)?;
+        let (tmp, mut file) = create_unique_tmp_file(path)?;
+        let write_res = (|| -> io::Result<()> {
+            file.write_all(self.doc.to_pretty().as_bytes())?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        let result = write_res.and_then(|()| {
+            ensure_target_writable_file_or_absent(path)?;
+            std::fs::rename(&tmp, path)
+        });
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -818,6 +1016,89 @@ mod tests {
         assert_eq!(ShellStateFile::load(&p).status, LoadStatus::Missing);
         ShellStateFile::empty().save(&p).unwrap();
         assert_eq!(ShellStateFile::peek(&p).status, LoadStatus::Ok);
+        cleanup(&d);
+    }
+
+    #[test]
+    fn redteam_invalid_version_fields_are_marked_corrupt() {
+        let d = temp("badver");
+        let p = path_in(&d);
+        for bad in [
+            r#"{"version":0}"#,
+            r#"{"version":-1}"#,
+            r#"{"version":"2"}"#,
+            r#"{"version":null}"#,
+            r#"{"version":true}"#,
+        ] {
+            std::fs::write(&p, bad).unwrap();
+            let f = ShellStateFile::peek(&p);
+            assert!(f.is_corrupt(), "expected corrupt for {bad}, got {:?}", f.status);
+        }
+        cleanup(&d);
+    }
+
+    #[test]
+    fn redteam_save_refuses_directory_and_concurrent_saves_never_corrupt() {
+        let d = temp("concurrent");
+        let p = path_in(&d);
+        let dir_target = d.join("as-dir.json");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        assert!(ShellStateFile::empty().save(&dir_target).is_err());
+
+        // Concurrent saves use unique unpredictable temp names and must never collide or corrupt.
+        std::thread::scope(|s| {
+            for t in 0..4u32 {
+                let p_ref = &p;
+                s.spawn(move || {
+                    for iter in 0..10u32 {
+                        let mut f = ShellStateFile::empty();
+                        f.set_host_pid(Some(1000 + t * 100 + iter));
+                        let _ = f.save(p_ref);
+                    }
+                });
+            }
+        });
+        let loaded = ShellStateFile::peek(&p);
+        assert_eq!(loaded.status, LoadStatus::Ok);
+        assert!(loaded.host_pid().is_some());
+        cleanup(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redteam_symlinks_on_tmp_or_target_are_never_followed_or_clobbered() {
+        use std::os::unix::fs::symlink;
+        let d = temp("symlink");
+        let victim = d.join("victim.txt");
+        std::fs::write(&victim, b"DO-NOT-CLOBBER").unwrap();
+
+        // 1. Pre-planted symlink at predictable `shell-state.json.tmp` must not be touched by `save`.
+        let p = path_in(&d);
+        symlink(&victim, d.join("shell-state.json.tmp")).unwrap();
+        ShellStateFile::empty().save(&p).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"DO-NOT-CLOBBER");
+        assert_eq!(ShellStateFile::peek(&p).status, LoadStatus::Ok);
+
+        // 2. Symlink at target `shell-state.json` must be rejected by `peek`, `load`, and `save`.
+        let p2 = d.join("link-state.json");
+        symlink(&victim, &p2).unwrap();
+        assert!(ShellStateFile::peek(&p2).is_corrupt());
+        assert!(ShellStateFile::load(&p2).is_corrupt());
+        assert!(ShellStateFile::empty().save(&p2).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"DO-NOT-CLOBBER");
+
+        // 3. Symlink in an ancestor directory BEFORE `create_dir` must be rejected without
+        //    creating any subdirectories inside the symlink target.
+        let outside = d.join("outside_victim");
+        std::fs::create_dir_all(&outside).unwrap();
+        let link_dir = d.join("LinkDir");
+        symlink(&outside, &link_dir).unwrap();
+        let nested_via_link = link_dir.join("Sub").join(FILE_NAME);
+        assert!(ShellStateFile::empty().save(&nested_via_link).is_err());
+        assert!(
+            !outside.join("Sub").exists(),
+            "save() must never create subdirectories inside a symlinked ancestor"
+        );
         cleanup(&d);
     }
 }

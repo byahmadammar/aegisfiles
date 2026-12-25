@@ -8,6 +8,8 @@
 //! walking the set, what the plan costs before the first byte); `copyfileex` (CopyFileExW, no callback); `transfer` (our engine as
 //! a paste uses it); `robocopy-mt16`.
 
+#[cfg(windows)]
+mod win_example {
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -179,7 +181,7 @@ fn bare_with(
     });
 }
 
-fn main() {
+pub(super) fn main() {
     rf_win::shell::ensure_com();
     let drive = std::env::args().nth(1).unwrap_or("E:".into());
     let runs: usize = std::env::args()
@@ -351,3 +353,12 @@ fn main() {
         );
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

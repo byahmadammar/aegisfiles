@@ -52,7 +52,7 @@ pub enum LoadOutcome {
 
 impl RulesFile {
     pub fn load(path: &Path) -> LoadOutcome {
-        let text = match crate::read_config(path) {
+        let text = match read_rules_nofollow(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LoadOutcome::Missing,
             // not valid UTF-8 text: a broken file, not a locked one
@@ -106,19 +106,11 @@ impl RulesFile {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        static LOCK: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
-        let mut n = LOCK.lock();
-        *n += 1;
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), *n));
+        static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _guard = LOCK.lock();
         // never replace the real file with an empty one if serialization fails
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+        crate::sec::atomic_write_bytes_nofollow(path, &bytes)
     }
 
     pub fn rule(&self, id: u32) -> Option<&Rule> {
@@ -169,19 +161,37 @@ impl RulesFile {
     }
 }
 
-/// Renames the broken file to `<name>.bozuk-<ms>`; the user can mend and put it back.
+/// Handle-bound regular-file read refusing symlinks/reparse points and FIFOs/devices,
+/// with brief retry on transient sharing-violation locks.
+fn read_rules_nofollow(path: &Path) -> std::io::Result<String> {
+    const MAX_RULES_BYTES: u64 = 32 * 1024 * 1024;
+    let mut last = None;
+    for attempt in 0..3 {
+        match crate::sec::read_regular_to_string_nofollow(path, Some(MAX_RULES_BYTES)) {
+            Ok(t) => return Ok(t),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.kind() == std::io::ErrorKind::InvalidData
+                    || e.kind() == std::io::ErrorKind::InvalidInput
+                    || crate::sec::is_symlink_or_reparse(path).unwrap_or(false) =>
+            {
+                return Err(e);
+            }
+            Err(e) => {
+                last = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("read failed")))
+}
+
+/// Renames the broken file to `<name>.bozuk-<ms>-<pid>-<seq>-<rand>` without clobbering any
+/// existing backup or dangling symlink; the user can mend and put it back.
 fn corrupt(path: &Path, reason: String) -> LoadOutcome {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let mut name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
-    name.push(format!(".bozuk-{ms}"));
-    let aside = path.with_file_name(name);
-    let moved_to = std::fs::rename(path, &aside).ok().map(|_| aside);
+    let moved_to = crate::backup_corrupt_checked(path).ok();
     LoadOutcome::Corrupt { moved_to, reason }
 }
 
@@ -422,5 +432,50 @@ mod tests {
         assert!(f.has_auto());
         f.rules[0].enabled = false;
         assert!(!f.has_auto());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adversarial_symlink_and_fifo_refused_by_rules_store() {
+        let dir = temp("adv-sym");
+        let victim = dir.join("victim.json");
+        std::fs::write(&victim, b"secret-content").unwrap();
+        let link = dir.join("organizer.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        // Save must refuse symlink clobber and keep victim untouched.
+        let f = RulesFile::default();
+        let err = f.save(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"secret-content");
+
+        // Load must refuse following a symlink (Unreadable, NOT Corrupt/renamed).
+        assert!(matches!(
+            RulesFile::load(&link),
+            LoadOutcome::Unreadable { .. }
+        ));
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"secret-content");
+
+        // FIFO must not hang load or save.
+        let fifo = dir.join("rules.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(matches!(
+            RulesFile::load(&fifo),
+            LoadOutcome::Unreadable { .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,12 +4,14 @@
 //!
 //!   cargo run -p rf-win --example start_probe --offline
 
+#[cfg(windows)]
+mod win_example {
 use std::time::{Duration, Instant};
 
 use rf_win::apps::App;
 use rf_win::dock::{power, startapps, startlist, startpins};
 
-fn main() {
+pub(super) fn main() {
     let turkish = rf_win::encoding::user_locale_is_turkish();
     println!("user locale is Turkish: {turkish}");
 
@@ -114,3 +116,12 @@ fn main() {
     let n = power::display_name();
     println!("display name: {} characters", n.chars().count());
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

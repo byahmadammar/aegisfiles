@@ -3,13 +3,15 @@
 //! <folder> <runs> <label=exe>...`. Each rustyfiles starts as an extra instance with its own
 //! settings folder (the user's settings and running app are left alone).
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use rf_win::bench::{App, AppKind, measure_open};
 
-fn main() {
+pub(super) fn main() {
     let mut a = std::env::args().skip(1);
     let folder = PathBuf::from(a.next().expect("folder"));
     let runs: usize = a.next().expect("runs").parse().unwrap();
@@ -84,3 +86,12 @@ fn main() {
         }
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

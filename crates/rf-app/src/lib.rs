@@ -1,5 +1,11 @@
 //! rustyfiles ve DirectLook'un ortak kodu; iki program da bu kütüphaneyi kullanır.
 
+// On Linux, Windows-only UI modules (`dock`, `picker`, `installer`, `desktop_page`, `dock_page`, …)
+// are stubbed via `linux_stubs`, leaving helpers only called from those modules unreferenced, and
+// pre-existing Windows-only tests gated behind `#[cfg(windows)]` leave test-module imports unused.
+#![cfg_attr(target_os = "linux", allow(dead_code))]
+#![cfg_attr(all(test, target_os = "linux"), allow(unused_imports))]
+
 #[cfg(target_os = "linux")]
 extern crate rf_linux as rf_win;
 #[cfg(target_os = "linux")]
@@ -55,6 +61,7 @@ mod cut_marks;
 mod desktop_page;
 mod disk_dupes;
 mod disk_usage;
+#[cfg(windows)]
 pub mod dock;
 #[cfg(windows)]
 mod dock_page;
@@ -101,6 +108,7 @@ mod notices;
 mod open_rules_page;
 mod ops;
 mod organizer;
+#[cfg(windows)]
 mod picker;
 mod places;
 mod preview;
@@ -400,7 +408,7 @@ pub(crate) fn mark_file_dialogs_off(off: bool) {
         return;
     };
     if off {
-        let _ = std::fs::write(&mark, b"");
+        let _ = rf_core::sec::atomic_write_bytes_nofollow(&mark, b"");
     } else {
         let _ = std::fs::remove_file(&mark);
     }
@@ -481,22 +489,32 @@ fn delete_old_copies(root: &std::path::Path, keep: &[PathBuf]) {
         a.to_string_lossy()
             .eq_ignore_ascii_case(&b.to_string_lossy())
     };
+    if rf_core::sec::is_symlink_or_reparse(root).unwrap_or(true) {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(root) else {
         return;
     };
     for e in rd.flatten() {
         let p = e.path();
-        if !p.is_dir() || keep.iter().any(|k| same(k, &p)) {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !meta.is_dir()
+            || meta.file_type().is_symlink()
+            || rf_core::sec::is_symlink_or_reparse(&p).unwrap_or(true)
+            || keep.iter().any(|k| same(k, &p))
+        {
             continue;
         }
         let lib = p.join(rf_win::dialog_reg::DLL_NAME);
-        if std::fs::remove_file(&lib).is_ok() || !lib.exists() {
+        if std::fs::remove_file(&lib).is_ok() || std::fs::symlink_metadata(&lib).is_err() {
             let _ = std::fs::remove_dir_all(&p);
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod dialog_copy_tests {
     use std::os::windows::fs::OpenOptionsExt as _;
 
@@ -564,7 +582,13 @@ fn store_leaves_something() -> bool {
 fn dialog_copy(root: &std::path::Path) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let src = exe.with_file_name(rf_win::dialog_reg::DLL_NAME);
-    let meta = std::fs::metadata(&src).ok()?;
+    let meta = std::fs::symlink_metadata(&src).ok()?;
+    if !meta.is_file()
+        || meta.file_type().is_symlink()
+        || rf_core::sec::is_symlink_or_reparse(&src).unwrap_or(true)
+    {
+        return None;
+    }
     let stamp = meta
         .modified()
         .ok()
@@ -577,16 +601,18 @@ fn dialog_copy(root: &std::path::Path) -> Option<String> {
         stamp
     ));
     let dst = dir.join(rf_win::dialog_reg::DLL_NAME);
-    if !dst.exists() {
+    if std::fs::symlink_metadata(&dst).is_err() {
         std::fs::create_dir_all(&dir).ok()?;
         grant_app_packages(&dir);
-        let part = dir.join("rustyfiles_dialog.dll.part");
-        std::fs::copy(&src, &part).ok()?;
-        std::fs::rename(&part, &dst).ok()?;
+        let bytes = rf_core::sec::read_regular_to_vec_nofollow(&src, None).ok()?;
+        rf_core::sec::atomic_write_bytes_nofollow(&dst, &bytes).ok()?;
     }
-    let _ = std::fs::write(
-        dir.join("rustyfiles-exe.txt"),
-        rf_win::package::launch_path(&exe).display().to_string(),
+    let _ = rf_core::sec::atomic_write_bytes_nofollow(
+        &dir.join("rustyfiles-exe.txt"),
+        rf_win::package::launch_path(&exe)
+            .display()
+            .to_string()
+            .as_bytes(),
     );
     Some(dst.display().to_string())
 }
@@ -597,20 +623,28 @@ struct FileLock(#[allow(dead_code)] Option<std::fs::File>);
 
 impl FileLock {
     fn take(path: &std::path::Path) -> FileLock {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        for _ in 0..60 {
-            if let Ok(f) = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .share_mode(0)
-                .open(path)
-            {
-                return FileLock(Some(f));
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            for _ in 0..60 {
+                if let Ok(f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .share_mode(0)
+                    .open(path)
+                {
+                    return FileLock(Some(f));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            FileLock(None)
         }
-        FileLock(None)
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            FileLock(None)
+        }
     }
 }
 
@@ -619,22 +653,29 @@ impl FileLock {
 /// picker fail (Snipping Tool crashed on Save as). Read and execute for ALL APPLICATION PACKAGES
 /// and ALL RESTRICTED APPLICATION PACKAGES, inherited by the files copied in after.
 fn grant_app_packages(dir: &std::path::Path) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("icacls")
-        .arg(dir)
-        .args([
-            "/grant",
-            "*S-1-15-2-1:(OI)(CI)(RX)",
-            "*S-1-15-2-2:(OI)(CI)(RX)",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("icacls")
+            .arg(dir)
+            .args([
+                "/grant",
+                "*S-1-15-2-1:(OI)(CI)(RX)",
+                "*S-1-15-2-2:(OI)(CI)(RX)",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod grant_tests {
     #[test]
     fn app_packages_can_read_the_dialog_folder() {
@@ -1008,15 +1049,22 @@ fn wait_for_the_old_one() {
     };
     // (not inherited by what this process starts)
     unsafe { std::env::remove_var(AFTER_EXIT_ENV) };
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
-    };
-    // SAFETY: a handle to wait on, closed right after
-    unsafe {
-        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            let _ = WaitForSingleObject(h, 10_000);
-            let _ = windows::Win32::Foundation::CloseHandle(h);
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        // SAFETY: a handle to wait on, closed right after
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                let _ = WaitForSingleObject(h, 10_000);
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+            }
         }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
     }
 }
 
@@ -1423,6 +1471,7 @@ pub(crate) fn start_mark(step: &str) {
 }
 
 pub fn main() {
+    #[cfg(windows)]
     if let Err(e) = rf_win::dll_guard::harden_process_checked() {
         eprintln!("rustyfiles: fatal DLL search-order hardening failure: {e}");
         std::process::exit(1);
@@ -1611,13 +1660,14 @@ pub fn main() {
         }
         Some(arg) if arg.starts_with("--ce-write-sha256=") => {
             use std::io::Write;
-            let raw = arg.trim_start_matches("--ce-write-sha256=");
-            let target = std::path::Path::new(raw);
-            if raw.is_empty() {
-                eprintln!("--ce-write-sha256 requires a non-empty file path");
-                std::process::exit(2);
-            }
-            match rf_archive::checksum::generate_sha256_sidecar(target, &|| false) {
+            let target = match parse_ce_sha256_cli_path(arg, "--ce-write-sha256=") {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("--ce-write-sha256: {e}");
+                    std::process::exit(2);
+                }
+            };
+            match rf_archive::checksum::generate_sha256_sidecar(&target, &|| false) {
                 Ok((sidecar, digest)) => {
                     let payload = serde_json::json!({
                         "sidecar": sidecar.display().to_string(),
@@ -1641,13 +1691,14 @@ pub fn main() {
         }
         Some(arg) if arg.starts_with("--ce-verify-sha256=") => {
             use std::io::Write;
-            let raw = arg.trim_start_matches("--ce-verify-sha256=");
-            let sidecar = std::path::Path::new(raw);
-            if raw.is_empty() {
-                eprintln!("--ce-verify-sha256 requires a non-empty sidecar path");
-                std::process::exit(2);
-            }
-            match rf_archive::checksum::verify_sha256_sidecar_file(sidecar, &|| false) {
+            let sidecar = match parse_ce_sha256_cli_path(arg, "--ce-verify-sha256=") {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("--ce-verify-sha256: {e}");
+                    std::process::exit(2);
+                }
+            };
+            match rf_archive::checksum::verify_sha256_sidecar_file(&sidecar, &|| false) {
                 Ok(report) => {
                     let entries: Vec<serde_json::Value> = report
                         .entries
@@ -1664,8 +1715,9 @@ pub fn main() {
                             })
                         })
                         .collect();
+                    let all_ok = report.all_ok && report.total > 0;
                     let payload = serde_json::json!({
-                        "all_ok": report.all_ok,
+                        "all_ok": all_ok,
                         "total": report.total,
                         "passed": report.passed,
                         "failed": report.failed,
@@ -1677,7 +1729,7 @@ pub fn main() {
                             .unwrap_or_else(|_| payload.to_string())
                     );
                     let _ = std::io::stdout().flush();
-                    std::process::exit(if report.all_ok { 0 } else { 2 });
+                    std::process::exit(if all_ok { 0 } else { 2 });
                 }
                 Err(e) => {
                     eprintln!("verify sha256 sidecar failed: {e}");
@@ -1707,11 +1759,30 @@ pub fn main() {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            if let Some(rec) = settings::recovery_dir() {
-                rf_win::fastcopy::set_recovery_dirs(rec, settings::legacy_ce_journal_dirs());
-            }
-            let recovery_check = rf_win::fastcopy::total_unresolved_recovery_count_strict();
+            #[cfg(windows)]
+            let recovery_check: Result<usize, String> = {
+                if let Some(rec) = settings::recovery_dir() {
+                    rf_win::fastcopy::set_recovery_dirs(rec, settings::legacy_ce_journal_dirs());
+                }
+                rf_win::fastcopy::total_unresolved_recovery_count_strict()
+            };
+            #[cfg(not(windows))]
+            let recovery_check: Result<usize, String> = match settings::recovery_dir() {
+                Some(rec) => {
+                    let h = ce_doctor::inspect_recovery_dir(&rec);
+                    if !h.inspection_ok {
+                        Err(h
+                            .error
+                            .unwrap_or_else(|| "recovery inspection failed".to_string()))
+                    } else {
+                        Ok(h.total_unresolved)
+                    }
+                }
+                None => Ok(0),
+            };
+            #[allow(unused_mut)]
             let mut reg_err = false;
+            #[cfg(windows)]
             if let Ok(exe) = std::env::current_exe() {
                 if let Err(e) = rf_win::dialogs::set_run_value_in_for_exe(
                     rf_win::dialogs::RUN_KEY,
@@ -2670,5 +2741,102 @@ fn shell_restart_cli(rest: Vec<String>) -> i32 {
         0
     } else {
         1
+    }
+}
+
+/// Strictly parses and validates a local file path argument for `--ce-write-sha256=` / `--ce-verify-sha256=`.
+fn parse_ce_sha256_cli_path(arg: &str, flag_prefix: &str) -> Result<PathBuf, String> {
+    let raw = arg
+        .strip_prefix(flag_prefix)
+        .ok_or_else(|| format!("missing prefix '{flag_prefix}'"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("requires a non-empty file path".to_string());
+    }
+    if raw.contains('\0') || raw.chars().any(|c| c.is_control()) {
+        return Err("path must not contain NUL or control characters".to_string());
+    }
+    if settings_transfer::contains_remote_path(trimmed) {
+        return Err("remote/UNC paths are forbidden".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if rf_core::sec::is_symlink_or_reparse(&path).unwrap_or(false) {
+        return Err("refusing symlink/reparse point target".to_string());
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod ce_sha256_cli_tests {
+    use super::parse_ce_sha256_cli_path;
+
+    #[test]
+    fn redteam_ce_sha256_cli_path_rejects_empty_unc_control_repeated_prefix_and_symlink() {
+        assert!(parse_ce_sha256_cli_path("--ce-verify-sha256=", "--ce-verify-sha256=").is_err());
+        assert!(
+            parse_ce_sha256_cli_path("--ce-verify-sha256=   ", "--ce-verify-sha256=").is_err()
+        );
+        assert!(
+            parse_ce_sha256_cli_path(
+                r"--ce-verify-sha256=\\evil\share\x.sha256",
+                "--ce-verify-sha256="
+            )
+            .is_err()
+        );
+        assert!(
+            parse_ce_sha256_cli_path(
+                r"--ce-write-sha256=/\evil/share/file.bin",
+                "--ce-write-sha256="
+            )
+            .is_err()
+        );
+        assert!(
+            parse_ce_sha256_cli_path(
+                "--ce-verify-sha256=file://evil/x.sha256",
+                "--ce-verify-sha256="
+            )
+            .is_err()
+        );
+        assert!(
+            parse_ce_sha256_cli_path("--ce-verify-sha256=/tmp/a\0b", "--ce-verify-sha256=")
+                .is_err()
+        );
+        // Repeated flag prefix must NOT be stripped to `/etc/passwd` (previously `trim_start_matches` bug).
+        let repeated = parse_ce_sha256_cli_path(
+            "--ce-verify-sha256=--ce-verify-sha256=/etc/passwd",
+            "--ce-verify-sha256=",
+        )
+        .unwrap();
+        assert_eq!(
+            repeated,
+            std::path::PathBuf::from("--ce-verify-sha256=/etc/passwd")
+        );
+
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("rf-cli-sha-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let real = dir.join("real.bin");
+            std::fs::write(&real, b"ok").unwrap();
+            let link = dir.join("link.bin");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(
+                parse_ce_sha256_cli_path(
+                    &format!("--ce-write-sha256={}", link.display()),
+                    "--ce-write-sha256="
+                )
+                .is_err(),
+                "must reject symlink target on CLI"
+            );
+            assert!(
+                parse_ce_sha256_cli_path(
+                    &format!("--ce-write-sha256={}", real.display()),
+                    "--ce-write-sha256="
+                )
+                .is_ok()
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

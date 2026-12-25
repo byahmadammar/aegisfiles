@@ -4,11 +4,13 @@
 //!
 //! cargo run --release -p rf-win --example cursor_blur_bench
 
+#[cfg(windows)]
+mod win_example {
 use std::time::Instant;
 
 use rf_win::cursor_blur::{CursorImage, MAX_BOX, MAX_COPIES, Placed, render};
 
-fn main() {
+pub(super) fn main() {
     // a round, soft-edged pointer: some pixels opaque, some half, most of the square transparent, as a real arrow
     let (w, h) = (64usize, 64usize);
     let mut px = vec![0u32; w * h];
@@ -58,3 +60,12 @@ fn main() {
         us / (1e6 / 144.0) * 100.0
     );
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

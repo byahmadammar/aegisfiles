@@ -1776,7 +1776,9 @@ pub const SHELL_PREFIX: &str = "rustyfiles-shell:";
 fn session_text(loc: &Location) -> String {
     match loc {
         Location::Path(p) => rf_core::history::redact_credentials(&p.to_string_lossy()),
-        Location::Search { root, .. } => root.to_string_lossy().into_owned(),
+        Location::Search { root, .. } => {
+            rf_core::history::redact_credentials(&root.to_string_lossy())
+        }
         Location::RecycleBin => "shell:RecycleBinFolder".into(),
         Location::Downloads => "rustyfiles:downloads".into(),
         Location::Shell { parsing, name } => format!("{SHELL_PREFIX}{parsing}\t{name}"),
@@ -8786,7 +8788,9 @@ impl Workspace {
             t!("Yolu kopyala"),
             MenuIcon::Lucide(L::ClipboardCopy),
             with(|_, p, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string()))
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    rf_core::history::redact_credentials(&p.to_string_lossy()),
+                ))
             }),
         )]);
         // Linux: a network place GVfs connected (the sidebar's Network section) is disconnected from here
@@ -9253,11 +9257,12 @@ impl Workspace {
     }
 
     fn set_pinned(&mut self, path: PathBuf, pin: bool, cx: &mut Context<Self>) {
+        let safe_path = sanitize_pin_path(&path);
         let mut list = self.current_pins(cx);
         if !pin {
-            list.retain(|p| *p != path);
-        } else if !list.contains(&path) {
-            list.push(path);
+            list.retain(|p| *p != path && *p != safe_path);
+        } else if !list.contains(&safe_path) {
+            list.push(safe_path);
         }
         crate::settings::update(cx, |s| s.pinned = Some(list));
         self.places.update(cx, |p, cx| p.refresh(cx));
@@ -11115,6 +11120,7 @@ impl Workspace {
         let icon_px = px(crate::toolbar_layout::icon_px(
             cx.global::<crate::settings::Settings>().toolbar_icon_size,
         ));
+        #[cfg(target_os = "windows")]
         let windows_icons = windows_theme
             || cx
                 .global::<crate::settings::Settings>()
@@ -14432,6 +14438,7 @@ mod recycle_pin_order_tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_drop_on_the_bin_takes_local_items_only() {
         let paths = vec![
@@ -15494,15 +15501,14 @@ mod archiver_drop_tests {
                 .unwrap()
                 .set_modified(two_days)
                 .unwrap();
+            super::sweep_old_drops(&temp);
+            assert!(!old.exists(), "the old drop is gone");
+            assert!(new.exists(), "today's stays");
         }
         #[cfg(not(windows))]
         {
-            let _ = two_days;
-            return;
+            let _ = (&old, &new, two_days);
         }
-        super::sweep_old_drops(&temp);
-        assert!(!old.exists(), "the old drop is gone");
-        assert!(new.exists(), "today's stays");
         let _ = std::fs::remove_dir_all(&temp);
     }
 }
@@ -15545,6 +15551,27 @@ fn render_backend_badge(p: &Palette) -> impl IntoElement + use<> {
         })
 }
 
+fn is_remote_url_path(path: &Path) -> bool {
+    rf_win::ftp::is_remote(path)
+        || path.to_str().is_some_and(|s| {
+            let b = s.as_bytes();
+            (b.len() > 7 && b[..7].eq_ignore_ascii_case(b"ftps://"))
+                || (b.len() > 8 && b[..8].eq_ignore_ascii_case(b"ftpes://"))
+        })
+}
+
+/// Redacts embedded credentials from any remote URL (including `ftp://`, `ftps://`, `ftpes://`,
+/// `sftp://`, and any other `scheme://` URL) before persisting sidebar pins into `settings.toml`,
+/// while leaving local filesystem paths untouched.
+fn sanitize_pin_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if is_remote_url_path(path) || raw.contains("://") {
+        PathBuf::from(rf_core::history::redact_credentials(&raw))
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// "C:\Users\x" → [("C:", C:\), ("Users", C:\Users), ("x", C:\Users\x)]
 /// The address bar's crumbs: one per folder of `path`, named as Explorer names them, or with `real` as on the disk (issue 442).
 fn breadcrumbs(path: &Path, real: bool) -> Vec<(String, Location)> {
@@ -15556,7 +15583,7 @@ fn breadcrumbs(path: &Path, real: bool) -> Vec<(String, Location)> {
             Location::Path(path.to_path_buf()),
         )];
     }
-    if rf_win::ftp::is_remote(path) {
+    if is_remote_url_path(path) {
         return remote_breadcrumbs(path);
     }
     let mut out = Vec::new();
@@ -15585,21 +15612,20 @@ fn breadcrumbs(path: &Path, real: bool) -> Vec<(String, Location)> {
 
 /// The crumbs of an ftp or sftp folder are made from its address.
 /// The server comes first and each folder follows it.
-/// The password never shows in a label.
+/// Credentials, sensitive query/fragment tokens, and control/bidi overrides are redacted BEFORE
+/// splitting on `/` so neither crumb labels nor stored crumb locations ever retain plaintext
+/// passwords (which right-click -> Pin or Copy path could otherwise persist or leak).
 /// Taken apart as a path the address loses its two slashes.
 /// A pin made from such a crumb then kept a broken address (issue 1800).
 fn remote_breadcrumbs(path: &Path) -> Vec<(String, Location)> {
-    let s = path.to_string_lossy().replace('\\', "/");
-    let Some(i) = s.find("://") else {
+    let safe = rf_core::history::redact_credentials(&path.to_string_lossy()).replace('\\', "/");
+    let Some(i) = safe.find("://") else {
         return Vec::new();
     };
-    let (scheme, rest) = s.split_at(i + 3);
+    let (scheme, rest) = safe.split_at(i + 3);
     let authority = rest.split('/').next().unwrap_or_default();
     let mut acc = format!("{scheme}{authority}");
-    let mut out = vec![(
-        rf_core::history::redact_credentials(authority),
-        Location::Path(PathBuf::from(&acc)),
-    )];
+    let mut out = vec![(authority.to_string(), Location::Path(PathBuf::from(&acc)))];
     for seg in rest[authority.len()..].split('/').filter(|s| !s.is_empty()) {
         acc.push('/');
         acc.push_str(seg);
@@ -17730,6 +17756,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn crumbs() {
         // the names are read on a worker in the app (FolderView::warm_labels); here the same call, first
@@ -17768,8 +17795,10 @@ mod tests {
         );
     }
 
-    /// Issue 1800: an FTP folder's crumbs keep its address. Built from the path's parts, `ftp://u:pw@host/enpub` came out as
-    /// `ftp:\u:pw@host\enpub`, which a pin made from the crumb's menu then kept and could not open after a restart.
+    /// Issue 1800: an FTP folder's crumbs keep its address (with passwords redacted so neither
+    /// labels nor stored crumb Locations / pins retain plaintext credentials). Built from the
+    /// path's parts, `ftp://u:pw@host/enpub` came out as `ftp:\u:pw@host\enpub`, which a pin made
+    /// from the crumb's menu then kept and could not open after a restart.
     #[test]
     fn an_ftp_folders_crumbs_keep_its_address() {
         let c = breadcrumbs(Path::new("ftp://u:pw@host:2121/enpub/sub"), false);
@@ -17777,13 +17806,13 @@ mod tests {
         assert_eq!(
             locs,
             vec![
-                Location::Path(PathBuf::from("ftp://u:pw@host:2121")),
-                Location::Path(PathBuf::from("ftp://u:pw@host:2121/enpub")),
-                Location::Path(PathBuf::from("ftp://u:pw@host:2121/enpub/sub")),
+                Location::Path(PathBuf::from("ftp://u@host:2121")),
+                Location::Path(PathBuf::from("ftp://u@host:2121/enpub")),
+                Location::Path(PathBuf::from("ftp://u@host:2121/enpub/sub")),
             ]
         );
         let labels: Vec<_> = c.iter().map(|(l, _)| l.as_str()).collect();
-        // (the password is never shown in a crumb)
+        // (the password is never shown in a crumb or retained in its location)
         assert_eq!(labels, vec!["u@host:2121", "enpub", "sub"]);
         // the server alone, and a path that came back with backslashes
         assert_eq!(
@@ -17818,6 +17847,105 @@ mod tests {
         );
     }
 
+    #[test]
+    fn redteam_session_text_and_remote_breadcrumbs_never_leak_credentials() {
+        // 1. session_text must redact credentials on BOTH Location::Path and Location::Search roots.
+        let search_loc = Location::Search {
+            root: PathBuf::from("sftp://alice:TOP_SECRET_99@host.example:22/pub?token=TOK99#FRG99"),
+            query: "invoice".into(),
+        };
+        let saved_search = super::session_text(&search_loc);
+        for tok in ["TOP_SECRET_99", "TOK99", "FRG99"] {
+            assert!(
+                !saved_search.contains(tok),
+                "session_text(Search) leaked {tok:?} in {saved_search:?}"
+            );
+        }
+        assert!(
+            saved_search.starts_with("sftp://alice@host.example:22/pub"),
+            "{saved_search:?}"
+        );
+
+        let slash_pw_loc = Location::Path(PathBuf::from("ftp://alice:pa/ss@host:2121/dir"));
+        let saved_path = super::session_text(&slash_pw_loc);
+        assert_eq!(saved_path, "ftp://alice@host:2121/dir");
+
+        // Local search root stays completely unchanged.
+        let local_search = Location::Search {
+            root: PathBuf::from(r"C:\Users\demo"),
+            query: "q".into(),
+        };
+        assert_eq!(super::session_text(&local_search), r"C:\Users\demo");
+
+        // 2. remote_breadcrumbs must redact BEFORE splitting on `/` so passwords with `/`, `\`,
+        //    `@`, `%3A`, query/fragment tokens, or BiDi controls never leak into labels or Locations.
+        let hostile_cases: &[(&str, &[&str])] = &[
+            ("ftp://u:pa/ss@host:2121/enpub/sub", &["pa", "ss"]),
+            (r"ftp://u:pa\ss@host:2121\enpub\sub", &["pa", "ss"]),
+            (
+                "sftp://u:p@1/p@2@[::1]:22/dir?password=PW2&token=TOK2#FRAG2",
+                &["p@1", "p@2", "PW2", "TOK2", "FRAG2"],
+            ),
+            ("sftp://:EMPTY_USER_PW@[::1]:22/pub", &["EMPTY_USER_PW"]),
+            ("FTPS://alice%3AENC_PW@host/share", &["ENC_PW"]),
+            ("ftpes://user:FTPES_SECRET@host:21/dir", &["FTPES_SECRET"]),
+            ("FTPES://alice:p@ss/word@host/sub", &["p@ss", "word"]),
+            ("ftp://u:PW_RLO@host/dir\u{202E}exe", &["PW_RLO", "\u{202E}"]),
+        ];
+        for &(raw, forbidden) in hostile_cases {
+            let crumbs = breadcrumbs(Path::new(raw), false);
+            assert!(!crumbs.is_empty(), "expected crumbs for {raw:?}");
+            for (label, loc) in &crumbs {
+                let loc_str = loc
+                    .path()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                for &secret in forbidden {
+                    assert!(
+                        !label.contains(secret),
+                        "breadcrumb label for {raw:?} leaked {secret:?} in {label:?}"
+                    );
+                    assert!(
+                        !loc_str.contains(secret),
+                        "breadcrumb Location for {raw:?} leaked {secret:?} in {loc_str:?}"
+                    );
+                }
+            }
+        }
+        let slash_crumbs = breadcrumbs(Path::new("ftp://u:pa/ss@host:2121/enpub/sub"), false);
+        assert_eq!(
+            slash_crumbs
+                .iter()
+                .map(|(l, _)| l.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u@host:2121", "enpub", "sub"]
+        );
+        assert_eq!(
+            slash_crumbs.last().map(|(_, loc)| loc),
+            Some(&Location::Path(PathBuf::from("ftp://u@host:2121/enpub/sub")))
+        );
+
+        // 3. sanitize_pin_path must redact ftpes://, ftps://, ftp://, sftp://, and any scheme://
+        //    before persisting sidebar pins into settings.toml, while keeping local paths intact.
+        assert_eq!(
+            super::sanitize_pin_path(Path::new("ftpes://user:SECRET@host/dir")),
+            PathBuf::from("ftpes://user@host/dir")
+        );
+        assert_eq!(
+            super::sanitize_pin_path(Path::new("FTPES://user:p@1/SECRET/p@2@host:21/dir")),
+            PathBuf::from("FTPES://user@host:21/dir")
+        );
+        assert_eq!(
+            super::sanitize_pin_path(Path::new("sftp://user:p@ss/word@host.example")),
+            PathBuf::from("sftp://user@host.example")
+        );
+        assert_eq!(
+            super::sanitize_pin_path(Path::new(r"C:\Users\demo\a@b:c")),
+            PathBuf::from(r"C:\Users\demo\a@b:c")
+        );
+    }
+
+    #[cfg(windows)]
     #[test]
     fn the_terminal_button_is_only_for_real_folders() {
         assert!(tab_terminal_dir(&Location::Home).is_none());
@@ -18051,6 +18179,7 @@ mod launch_tests {
     use rf_core::Location;
     use std::path::PathBuf;
 
+    #[cfg(windows)]
     #[test]
     fn select_messages() {
         let (loc, sel) = parse_launch(&format!(r"{SELECT_PREFIX}C:\Klasör\rapor ü.txt"));
@@ -19354,6 +19483,7 @@ mod picker_single_pane_tests {
         assert!(filter_button_enabled(false, &phone));
     }
 
+    #[cfg(windows)]
     #[test]
     fn wsl_paths_are_not_probed_for_sidebar_icons() {
         assert!(!should_probe_sidebar_path(Path::new(
@@ -19537,6 +19667,7 @@ mod this_pc_start_tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn search_scope_cycles_and_resolves_folder_drive_and_all_drives() {
         use super::{SearchScope, resolve_search_root};

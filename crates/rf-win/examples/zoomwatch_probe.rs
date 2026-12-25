@@ -8,6 +8,8 @@
 //! in it; the probe does nothing else while it waits). Then the walk's time over 300 reads and the cursor read's time. Counts only:
 //! no window title, name or path is read or printed.
 
+#[cfg(windows)]
+mod win_example {
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -29,7 +31,7 @@ fn cpu_ms() -> f64 {
     ticks(k) + ticks(u)
 }
 
-fn main() {
+pub(super) fn main() {
     let secs: u64 = std::env::args()
         .nth(1)
         .and_then(|s| s.parse().ok())
@@ -111,3 +113,12 @@ fn main() {
         t.elapsed().as_secs_f64() * 1e6 / 10_000.0
     );
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

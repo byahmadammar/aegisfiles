@@ -3,6 +3,8 @@
 //! each, the time until the results on screen stop changing for a second.
 //! `cargo run --release -p rf-win --example search_vs -- <rustyfiles.exe> <folder> <query> <rounds>`
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -10,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use rf_win::bench::{AppKind, measure_change, measure_launch, place_on_top, windows_of};
 
-fn main() -> anyhow::Result<()> {
+pub(super) fn main() -> anyhow::Result<()> {
     let mut a = std::env::args().skip(1);
     let exe = PathBuf::from(a.next().expect("rustyfiles.exe"));
     let root = PathBuf::from(a.next().expect("folder"));
@@ -153,3 +155,12 @@ fn main() -> anyhow::Result<()> {
     }
     Ok(())
 }
+}
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

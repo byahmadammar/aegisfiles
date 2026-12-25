@@ -1325,6 +1325,7 @@ mod tests {
     }
 
     /// A change of the archive file, or of any volume of a split set, is a change of its contents; a lookalike name is not.
+    #[cfg(windows)]
     #[test]
     fn a_change_of_the_archive_or_any_volume_of_its_split_set_is_told() {
         let zip = Path::new(r"C:\data\p.zip");
@@ -1472,6 +1473,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_extract_button_inside_an_archive_finds_the_archive_file() {
         let zip = PathBuf::from(r"C:\x\Animatronic Eyes.zip");
@@ -1823,7 +1825,7 @@ mod tests {
             let dir = base.join(name);
             std::fs::create_dir_all(dir.join("inner")).unwrap();
             std::fs::write(dir.join("inner").join("copy.bin"), vec![7u8; 40]).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
         clean_temp_in(&base, 80);
         assert!(!base.join("oldest").exists());
@@ -1840,7 +1842,7 @@ mod tests {
         for name in ["cut", "middle", "newest"] {
             std::fs::create_dir_all(base.join(name)).unwrap();
             std::fs::write(base.join(name).join("copy.bin"), vec![7u8; 40]).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
         std::fs::write(base.join("cut").join(CUT_WAITS), b"").unwrap();
         clean_temp_in(&base, 40);

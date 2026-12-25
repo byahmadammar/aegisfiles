@@ -13,13 +13,15 @@
 //! - while the launching process lives, Photos' film strip has the one picture (the query finds all 13 here, Photos cannot use it);
 //!   `secure` does not change that. So no wait gives both: neighbours need the launcher gone, trust needs it alive.
 //! - `activate`: 0x80270254 (Photos is a packaged desktop app now; it has no file contract to activate).
+#[cfg(windows)]
+mod win_example {
 use windows::Storage::Search::{FolderDepth, QueryOptions};
 use windows::Storage::{StorageFile, StorageFolder};
 use windows::System::{Launcher, LauncherOptions};
 use windows::core::HSTRING;
 use windows_collections::IIterable;
 
-fn main() -> anyhow::Result<()> {
+pub(super) fn main() -> anyhow::Result<()> {
     let file = std::path::PathBuf::from(std::env::args().nth(1).expect("file"));
     let mode = std::env::args().nth(2).unwrap_or_else(|| "launcher".into());
     unsafe {
@@ -190,3 +192,12 @@ impl WideZ for std::ffi::OsStr {
         self.encode_wide().chain(std::iter::once(0)).collect()
     }
 }
+}
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

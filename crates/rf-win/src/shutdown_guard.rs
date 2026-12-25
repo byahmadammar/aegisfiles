@@ -36,18 +36,25 @@ impl ShutdownFlushReport {
 }
 
 type DurableHook = Arc<dyn Fn(Duration) -> Result<(), String> + Send + Sync>;
+type GlobalFlusher = Arc<dyn Fn() + Send + Sync>;
 
-static FLUSHER: OnceLock<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+#[derive(Default)]
+struct FlushGateState {
+    active: usize,
+    epoch: u64,
+}
+
+static FLUSHER: OnceLock<Mutex<Option<GlobalFlusher>>> = OnceLock::new();
 static SYNC_HOOKS: OnceLock<Mutex<HashMap<u64, DurableHook>>> = OnceLock::new();
 static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static HAS_UNRESOLVED_FLUSH_FAILURE: AtomicBool = AtomicBool::new(false);
 static LAST_FLUSH_REPORT: OnceLock<Mutex<ShutdownFlushReport>> = OnceLock::new();
-static FLUSH_GATE: OnceLock<(StdMutex<bool>, Condvar)> = OnceLock::new();
+static FLUSH_GATE: OnceLock<(StdMutex<FlushGateState>, Condvar)> = OnceLock::new();
 static LAST_MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
-fn flush_gate() -> &'static (StdMutex<bool>, Condvar) {
-    FLUSH_GATE.get_or_init(|| (StdMutex::new(false), Condvar::new()))
+fn flush_gate() -> &'static (StdMutex<FlushGateState>, Condvar) {
+    FLUSH_GATE.get_or_init(|| (StdMutex::new(FlushGateState::default()), Condvar::new()))
 }
 
 fn sync_hooks() -> &'static Mutex<HashMap<u64, DurableHook>> {
@@ -104,7 +111,7 @@ pub fn last_window_hwnd() -> isize {
 /// settings and folder history cleanly before process termination.
 pub fn set_flush_callback(cb: impl Fn() + Send + Sync + 'static) {
     let slot = FLUSHER.get_or_init(|| Mutex::new(None));
-    *slot.lock() = Some(Box::new(cb));
+    *slot.lock() = Some(Arc::new(cb));
 }
 
 /// Returns true once a session-end flush has begun.
@@ -113,13 +120,13 @@ pub fn is_shutting_down() -> bool {
 }
 
 /// Blocks active worker threads from beginning a new file replace/rename step while a
-/// `WM_QUERYENDSESSION` flush barrier is active. Returns immediately once flushing completes
-/// or if Windows cancels the shutdown (`WM_ENDSESSION(wparam=0)`).
+/// `WM_QUERYENDSESSION` flush barrier is active. Returns immediately once all overlapping flushes
+/// in the current epoch complete or if Windows cancels the shutdown (`WM_ENDSESSION(wparam=0)`).
 pub fn wait_if_flushing() {
     let (mu, cv) = flush_gate();
-    let Ok(mut flushing) = mu.lock() else { return };
-    while *flushing {
-        flushing = cv.wait(flushing).unwrap_or_else(|e| e.into_inner());
+    let Ok(mut state) = mu.lock() else { return };
+    while state.active > 0 {
+        state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -128,23 +135,34 @@ pub fn wait_if_flushing() {
 /// instead of silently skipping busy journals (A17).
 pub fn flush_for_shutdown_with_deadline(total_budget: Duration) -> ShutdownFlushReport {
     SHUTTING_DOWN.store(true, Ordering::Release);
-    struct FlushReset;
+    struct FlushReset {
+        epoch: u64,
+    }
     impl Drop for FlushReset {
         fn drop(&mut self) {
             let (mu, cv) = flush_gate();
-            if let Ok(mut flushing) = mu.lock() {
-                *flushing = false;
-                cv.notify_all();
+            if let Ok(mut state) = mu.lock() {
+                // Only decrement when still in the same cancel epoch so a cancelled flush exiting
+                // late can NEVER decrement and release a subsequent flush's barrier early.
+                if state.epoch == self.epoch {
+                    state.active = state.active.saturating_sub(1);
+                    if state.active == 0 {
+                        cv.notify_all();
+                    }
+                }
             }
         }
     }
-    {
+    let my_epoch = {
         let (mu, _) = flush_gate();
-        if let Ok(mut flushing) = mu.lock() {
-            *flushing = true;
+        if let Ok(mut state) = mu.lock() {
+            state.active = state.active.saturating_add(1);
+            state.epoch
+        } else {
+            0
         }
-    }
-    let _reset = FlushReset;
+    };
+    let _reset = FlushReset { epoch: my_epoch };
     let deadline = Instant::now() + total_budget;
     let hooks: Vec<DurableHook> = sync_hooks().lock().values().cloned().collect();
     let mut report = ShutdownFlushReport {
@@ -173,15 +191,14 @@ pub fn flush_for_shutdown_with_deadline(total_budget: Duration) -> ShutdownFlush
             }
         }
     }
-    if let Some(slot) = FLUSHER.get() {
-        let guard = slot.lock();
-        if let Some(cb) = guard.as_ref() {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb())).is_err() {
-                report.sync_failures += 1;
-                report
-                    .errors
-                    .push("global shutdown flusher panicked".to_string());
-            }
+    // Clone the `Arc` and drop `FLUSHER` lock BEFORE invoking the callback to avoid re-entrancy deadlock.
+    let global_cb = FLUSHER.get().and_then(|slot| slot.lock().clone());
+    if let Some(cb) = global_cb {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb())).is_err() {
+            report.sync_failures += 1;
+            report
+                .errors
+                .push("global shutdown flusher panicked".to_string());
         }
     }
     HAS_UNRESOLVED_FLUSH_FAILURE.store(!report.all_durable(), Ordering::Release);
@@ -205,12 +222,13 @@ pub fn flush_for_shutdown() {
 }
 
 /// Clears shutdown state when Windows cancels logoff/shutdown (`WM_ENDSESSION` with `wparam == 0`),
-/// waking any paused transfer/rename workers cleanly.
+/// advancing the barrier epoch and waking any paused transfer/rename workers cleanly.
 pub fn cancel_shutdown_state() {
     SHUTTING_DOWN.store(false, Ordering::Release);
     let (mu, cv) = flush_gate();
-    if let Ok(mut flushing) = mu.lock() {
-        *flushing = false;
+    if let Ok(mut state) = mu.lock() {
+        state.epoch = state.epoch.wrapping_add(1);
+        state.active = 0;
         cv.notify_all();
     }
 }
@@ -220,6 +238,7 @@ mod win32 {
     use parking_lot::Mutex;
     use std::collections::HashMap;
     use std::sync::OnceLock;
+    use std::sync::atomic::Ordering;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::core::PCWSTR;
 
@@ -234,6 +253,7 @@ mod win32 {
     unsafe extern "system" {
         fn ShutdownBlockReasonCreate(hwnd: HWND, pwsz_reason: PCWSTR) -> i32;
         fn ShutdownBlockReasonDestroy(hwnd: HWND) -> i32;
+        fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: HWND, index: i32, new_long: isize) -> isize;
         fn CallWindowProcW(
             prev: WndProc,
@@ -242,11 +262,17 @@ mod win32 {
             wparam: WPARAM,
             lparam: LPARAM,
         ) -> LRESULT;
+        fn DefWindowProcW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
     }
 
     fn prev_procs() -> &'static Mutex<HashMap<isize, isize>> {
         static MAP: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
         MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn install_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
     }
 
     unsafe extern "system" fn hook_proc(
@@ -267,12 +293,18 @@ mod win32 {
         let prev = prev_procs().lock().get(&key).copied().unwrap_or(0);
         if msg == WM_NCDESTROY {
             prev_procs().lock().remove(&key);
+            let _ = super::LAST_MAIN_HWND.compare_exchange(
+                key,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
         }
-        if prev != 0 {
+        if prev != 0 && prev != (hook_proc as *const () as isize) {
             let prev_fn: WndProc = unsafe { core::mem::transmute(prev) };
             unsafe { CallWindowProcW(prev_fn, hwnd, msg, wparam, lparam) }
         } else {
-            LRESULT(0)
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
     }
 
@@ -280,19 +312,30 @@ mod win32 {
         if hwnd_raw == 0 {
             return;
         }
-        let mut map = prev_procs().lock();
-        if map.contains_key(&hwnd_raw) {
+        // Serialize installation without holding `prev_procs()` across `SetWindowLongPtrW`
+        // (avoids deadlock if the GUI thread immediately dispatches `hook_proc`). Pre-insert
+        // the current `GWLP_WNDPROC` BEFORE calling `SetWindowLongPtrW` so messages dispatched
+        // mid-install never see `prev == 0`, and only update an existing entry afterward so a
+        // concurrent `WM_NCDESTROY` removal is never overwritten with a stale HWND.
+        let _install_guard = install_lock().lock();
+        if prev_procs().lock().contains_key(&hwnd_raw) {
             return;
         }
-        let old = unsafe {
-            SetWindowLongPtrW(
-                HWND(hwnd_raw as *mut core::ffi::c_void),
-                GWLP_WNDPROC,
-                hook_proc as *const () as isize,
-            )
-        };
-        if old != 0 {
-            map.insert(hwnd_raw, old);
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let self_ptr = hook_proc as *const () as isize;
+        let current = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+        if current == 0 || current == self_ptr {
+            return;
+        }
+        prev_procs().lock().insert(hwnd_raw, current);
+        let old = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, self_ptr) };
+        let mut map = prev_procs().lock();
+        if old == 0 {
+            map.remove(&hwnd_raw);
+        } else if old != self_ptr {
+            if let Some(slot) = map.get_mut(&hwnd_raw) {
+                *slot = old;
+            }
         }
     }
 
@@ -356,11 +399,18 @@ impl Drop for ShutdownBlockGuard {
 }
 
 #[cfg(test)]
+pub(crate) fn test_serial() -> &'static Mutex<()> {
+    static SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
+    SERIAL.get_or_init(|| Mutex::new(()))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a17_flush_barrier_runs_active_hooks_handles_panics_and_cancels_cleanly() {
+        let _guard = test_serial().lock();
         let global_hit = Arc::new(AtomicBool::new(false));
         let gcb = global_hit.clone();
         set_flush_callback(move || {
@@ -394,6 +444,121 @@ mod tests {
         drop(guard);
         flush_for_shutdown();
         assert!(!hook_hit.load(Ordering::SeqCst));
+        cancel_shutdown_state();
+    }
+
+    #[test]
+    fn redteam_overlapping_flush_barriers_and_reentrant_flusher_do_not_release_early_or_deadlock() {
+        let _guard = test_serial().lock();
+        // 1. Re-entrant `set_flush_callback` inside global flusher must NOT deadlock `FLUSHER`.
+        let reentrant_ok = Arc::new(AtomicBool::new(false));
+        let ok_ref = reentrant_ok.clone();
+        set_flush_callback(move || {
+            set_flush_callback(|| {});
+            ok_ref.store(true, Ordering::SeqCst);
+        });
+        let _ = flush_for_shutdown_with_deadline(Duration::from_millis(200));
+        assert!(reentrant_ok.load(Ordering::SeqCst));
+        cancel_shutdown_state();
+
+        // 2. Reference-counted `FLUSH_GATE`: overlapping flushes keep `wait_if_flushing()` blocked
+        //    until EVERY active flush has completed.
+        let entered = Arc::new(AtomicBool::new(false));
+        let release_slow = Arc::new(AtomicBool::new(false));
+        let e_ref = entered.clone();
+        let r_ref = release_slow.clone();
+        let _slow_hook = register_sync_hook(move || {
+            if !e_ref.swap(true, Ordering::SeqCst) {
+                while !r_ref.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+        let t_slow = std::thread::spawn(|| {
+            let _ = flush_for_shutdown_with_deadline(Duration::from_secs(2));
+        });
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Start a second overlapping flush that finishes quickly; workers must STILL stay blocked!
+        let _ = flush_for_shutdown_with_deadline(Duration::from_millis(200));
+        let worker_passed = Arc::new(AtomicBool::new(false));
+        let wp_ref = worker_passed.clone();
+        let t_worker = std::thread::spawn(move || {
+            wait_if_flushing();
+            wp_ref.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !worker_passed.load(Ordering::SeqCst),
+            "worker must remain blocked while first overlapping flush is still running"
+        );
+        release_slow.store(true, Ordering::SeqCst);
+        t_slow.join().unwrap();
+        t_worker.join().unwrap();
+        assert!(worker_passed.load(Ordering::SeqCst));
+        cancel_shutdown_state();
+
+        // 3. Epoch isolation: cancelling Flush A while in-flight, starting Flush B, then letting
+        //    Flush A exit MUST NOT drop Flush B's barrier early.
+        let a_entered = Arc::new(AtomicBool::new(false));
+        let a_release = Arc::new(AtomicBool::new(false));
+        let b_entered = Arc::new(AtomicBool::new(false));
+        let b_release = Arc::new(AtomicBool::new(false));
+        let call_num = Arc::new(AtomicU64::new(0));
+        let (ae, ar, be, br, cn) = (
+            a_entered.clone(),
+            a_release.clone(),
+            b_entered.clone(),
+            b_release.clone(),
+            call_num.clone(),
+        );
+        let _epoch_hook = register_sync_hook(move || {
+            let n = cn.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ae.store(true, Ordering::SeqCst);
+                while !ar.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else if n == 1 {
+                be.store(true, Ordering::SeqCst);
+                while !br.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+        let t_a = std::thread::spawn(|| {
+            let _ = flush_for_shutdown_with_deadline(Duration::from_secs(2));
+        });
+        while !a_entered.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        cancel_shutdown_state();
+        let t_b = std::thread::spawn(|| {
+            let _ = flush_for_shutdown_with_deadline(Duration::from_secs(2));
+        });
+        while !b_entered.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Release cancelled Flush A while Flush B is still active!
+        a_release.store(true, Ordering::SeqCst);
+        t_a.join().unwrap();
+
+        let worker_b = Arc::new(AtomicBool::new(false));
+        let wb_ref = worker_b.clone();
+        let t_wb = std::thread::spawn(move || {
+            wait_if_flushing();
+            wb_ref.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !worker_b.load(Ordering::SeqCst),
+            "Flush A from a cancelled epoch must never release Flush B's active barrier"
+        );
+        b_release.store(true, Ordering::SeqCst);
+        t_b.join().unwrap();
+        t_wb.join().unwrap();
+        assert!(worker_b.load(Ordering::SeqCst));
         cancel_shutdown_state();
     }
 }

@@ -4,13 +4,15 @@
 //! Pure arithmetic and a clock that is a counter: no window, no pipe, no file, nothing is changed.
 //! `cargo run --offline -p rf-win --example dock_size_live_probe`
 
+#[cfg(windows)]
+mod win_example {
 use std::time::{Duration, Instant};
 
 use rf_win::dock::layout::{self, Rect, Widths};
 use rf_win::dock::size::unit;
 use rf_win::dock::size_live::{self as live, Act, File, Live, Msg, Outbox};
 
-fn main() {
+pub(super) fn main() {
     let work = Rect::new(0, 0, 1920, 1032);
     let widths = Widths {
         left: 330.0,
@@ -241,3 +243,12 @@ fn main() {
         live::parse_message("size 7 1250 1")
     );
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

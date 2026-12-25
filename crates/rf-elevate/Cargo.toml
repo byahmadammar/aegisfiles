@@ -15,13 +15,13 @@ name = "rustyfiles-elevated"
 path = "src/main.rs"
 
 # (build time only: the version resource)
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
 
 # Tiny on purpose, like rf-shellguard: it runs with administrator rights, so the less code in it the better (std and the windows
 # crate, plus rayon for the file table reader below: rf-win's mft.rs is compiled in here by path, not rf-win itself, so none of its
 # many other dependencies (pictures, fonts, archives) end up in the elevated program).
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 rayon.workspace = true
 windows = { version = "0.62", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
