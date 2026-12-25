@@ -11,18 +11,43 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 const FILE_SHARE_READ: u32 = 1;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const ERROR_SHARING_VIOLATION: i32 = 32;
 
 pub struct Writer {
     out: BufWriter<File>,
 }
 
-fn line(fields: &[&str]) -> String {
+fn line(fields: &[&str]) -> std::io::Result<String> {
+    for field in fields {
+        if field.contains(['\t', '\n', '\r']) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "journal record field contains disallowed tab or newline",
+            ));
+        }
+    }
     let payload = fields.join("\t");
-    format!("{:08x}\t{payload}\n", crc32fast::hash(payload.as_bytes()))
+    Ok(format!(
+        "{:08x}\t{payload}\n",
+        crc32fast::hash(payload.as_bytes())
+    ))
+}
+
+fn reject_reparse_handle(file: &File, path: &Path) -> std::io::Result<()> {
+    let meta = file.metadata()?;
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing reparse-point journal '{}'", path.display()),
+        ));
+    }
+    Ok(())
 }
 
 impl Writer {
@@ -32,7 +57,9 @@ impl Writer {
             .write(true)
             .create_new(true)
             .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
+        reject_reparse_handle(&f, path)?;
         Ok(Self {
             out: BufWriter::with_capacity(64 << 10, f),
         })
@@ -43,14 +70,17 @@ impl Writer {
         let f = OpenOptions::new()
             .append(true)
             .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
+        reject_reparse_handle(&f, path)?;
         Ok(Self {
             out: BufWriter::with_capacity(64 << 10, f),
         })
     }
 
     pub fn record(&mut self, fields: &[&str]) -> std::io::Result<()> {
-        self.out.write_all(line(fields).as_bytes())
+        let encoded = line(fields)?;
+        self.out.write_all(encoded.as_bytes())
     }
 
     /// Everything written so far is on the disk when this returns.
@@ -72,8 +102,14 @@ pub struct ReadReport {
 /// Reads all intact prefix records of a journal and explicitly reports whether a corrupt or
 /// truncated tail followed them. Never silently treats a torn/corrupt journal as clean.
 pub fn read_checked(path: &Path) -> std::io::Result<ReadReport> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | 2)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    reject_reparse_handle(&f, path)?;
     let mut bytes = Vec::new();
-    File::open(path)?.read_to_end(&mut bytes)?;
+    f.read_to_end(&mut bytes)?;
     let mut records = Vec::new();
     let mut has_corrupt_tail = false;
     let mut rest = &bytes[..];
@@ -113,27 +149,52 @@ pub fn read(path: &Path) -> std::io::Result<Vec<Vec<String>>> {
 /// and returns a writer that appends to it. The new file is synced before it takes the old one's
 /// place, so a crash here leaves either the old journal or the new one, never neither.
 pub fn rewrite(path: &Path, records: &[Vec<String>]) -> std::io::Result<Writer> {
-    let tmp = path.with_extension("jrn-new");
-    let _ = std::fs::remove_file(&tmp);
+    static REWRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing reparse-point journal '{}'", path.display()),
+        ));
+    }
+    let seq = REWRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "journal".into());
+    let tmp = path.with_file_name(format!("{stem}.new-{}-{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
         let mut w = Writer::create(&tmp)?;
         for r in records {
             w.record(&r.iter().map(String::as_str).collect::<Vec<_>>())?;
         }
-        w.sync()?;
+        w.sync()
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Writer::append(path)
 }
 
 /// True while a writer has the journal open (its job is running, maybe in another process).
+/// Only `ERROR_SHARING_VIOLATION` counts as active; read-only or ACL-denied journals are NOT
+/// misclassified as running so discovery still surfaces them cleanly.
 pub fn in_use(path: &Path) -> bool {
-    OpenOptions::new()
+    match OpenOptions::new()
         .append(true)
         .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
-        .is_err()
-        && path.exists()
+    {
+        Ok(_) => false,
+        Err(e) => e.raw_os_error() == Some(ERROR_SHARING_VIOLATION),
+    }
 }
 
 #[cfg(test)]
@@ -159,9 +220,9 @@ mod tests {
         assert!(!in_use(&p));
         // a torn record (no newline) and garbage after a crash
         let mut f = OpenOptions::new().append(true).open(&p).unwrap();
-        f.write_all(line(&["F", "1"]).as_bytes()).unwrap();
+        f.write_all(line(&["F", "1"]).unwrap().as_bytes()).unwrap();
         f.write_all(b"deadbeef\tF\t2\n").unwrap();
-        f.write_all(line(&["F", "3"]).as_bytes()).unwrap();
+        f.write_all(line(&["F", "3"]).unwrap().as_bytes()).unwrap();
         f.write_all(b"0123").unwrap();
         drop(f);
         let r = read(&p).unwrap();
@@ -178,6 +239,34 @@ mod tests {
         w.record(&["F", "9"]).unwrap();
         w.sync().unwrap();
         drop(w);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn record_rejects_tabs_newlines_and_readonly_is_not_in_use() {
+        let p = tmp("sanitize-ro");
+        {
+            let mut w = Writer::create(&p).unwrap();
+            for bad in ["a\tb", "a\nb", "a\rb"] {
+                let err = w.record(&["E", "x", bad]).expect_err("must reject delimiter");
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            }
+            w.record(&["B", "c", "0", "0", r"C:\dst", r"C:\src"]).unwrap();
+            w.sync().unwrap();
+            assert!(in_use(&p));
+        }
+        assert!(!in_use(&p));
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&p, perms).unwrap();
+        assert!(
+            !in_use(&p),
+            "read-only journal must not be misclassified as actively in_use"
+        );
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&p, perms).unwrap();
         let _ = std::fs::remove_file(&p);
     }
 }

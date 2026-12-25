@@ -278,17 +278,19 @@ impl Source {
                 let r = tar_walk(*kind, archive, &mut |m, data, read| {
                     let is_dir = m.is_dir;
                     put(Msg::Member(m))?;
-                    while !is_dir {
-                        let mut chunk = Vec::with_capacity(CHUNK);
-                        let n = (&mut *data)
-                            .take(CHUNK as u64)
-                            .read_to_end(&mut chunk)
-                            .context(crate::tr::tr("Tar girdisi okunamadı"))?;
-                        packed.store(read.get(), Ordering::Relaxed);
-                        if n == 0 {
-                            break;
+                    if !is_dir {
+                        loop {
+                            let mut chunk = Vec::with_capacity(CHUNK);
+                            let n = (&mut *data)
+                                .take(CHUNK as u64)
+                                .read_to_end(&mut chunk)
+                                .context(crate::tr::tr("Tar girdisi okunamadı"))?;
+                            packed.store(read.get(), Ordering::Relaxed);
+                            if n == 0 {
+                                break;
+                            }
+                            put(Msg::Data(chunk))?;
                         }
-                        put(Msg::Data(chunk))?;
                     }
                     put(Msg::End)
                 });

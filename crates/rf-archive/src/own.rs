@@ -101,6 +101,7 @@ struct Shared<'a> {
     zone: Option<std::sync::Arc<[u8]>>,
     warnings: Option<crate::WarningLog>,
     recovery_dir: Option<PathBuf>,
+    approved_targets: Option<std::collections::HashMap<PathBuf, (u32, u32, u32)>>,
     done: AtomicU64,
     cancel: AtomicBool,
     stats: Mutex<ExtractStats>,
@@ -277,7 +278,7 @@ impl rarchive::Sink for DiskSink<'_> {
             })?;
         }
         let expected_id = if over {
-            match crate::lookup_approved_target_id(&wanted) {
+            match crate::lookup_approved_target_id_in(self.sh.approved_targets.as_ref(), &wanted) {
                 Ok((id, from_approval)) => {
                     if from_approval && id.is_none() {
                         return Err(self.fail(anyhow::anyhow!(
@@ -510,6 +511,7 @@ pub(crate) fn extract(
         zone: zone.clone(),
         warnings: warnings.clone(),
         recovery_dir,
+        approved_targets: crate::current_approved_targets(),
         done: AtomicU64::new(0),
         // a cancel that is already pending stops the first member
         cancel: AtomicBool::new(cancelled()),
