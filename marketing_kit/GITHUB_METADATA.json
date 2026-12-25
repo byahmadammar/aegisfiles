@@ -1,0 +1,37 @@
+{
+  "repository": "byahmadammar/aegisfiles",
+  "version": "1.3.2",
+  "description": "Crash-hardened, zero-footprint Portable Windows 11 file manager in Rust (GPUI + D3D11) with 1ms Everything IPC, Smart Arabic/RTL search, streaming SHA-256 verifier, transactional undo & read-only MCP.",
+  "homepage": "https://github.com/byahmadammar/aegisfiles/releases/latest",
+  "topics": [
+    "windows",
+    "windows-11",
+    "file-manager",
+    "rust",
+    "gpui",
+    "portable",
+    "everything-search",
+    "arabic",
+    "rtl",
+    "sha256",
+    "crash-recovery",
+    "mcp",
+    "mcp-server",
+    "scoop",
+    "zero-telemetry",
+    "security",
+    "direct3d11",
+    "open-source"
+  ],
+  "social_preview_image": "docs/social-preview-1280x640.png",
+  "upstream_attribution": {
+    "repository": "gelenmedya/rustyfiles",
+    "author": "Özer Güzel (gelenmedya)",
+    "license": "MIT",
+    "note": "Independent, unofficial crash-hardened Portable distribution built transparently on MIT-licensed gelenmedya/rustyfiles with surgical v1.3.2-v1.3.4 security/crash/RTL ports."
+  },
+  "release_tag": "v1.3.2",
+  "release_title": "AegisFiles v1.3.2 — Upstream Security/Crash Ports, Read-Only MCP & Zero-Write Doctor",
+  "release_notes_file": "marketing_kit/RELEASE_NOTES_v1.3.2.md",
+  "release_assets_local_dir": "release_publish_v132"
+}

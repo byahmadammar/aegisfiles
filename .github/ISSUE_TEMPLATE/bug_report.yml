@@ -1,39 +1,72 @@
 name: Bug report
-description: Something doesn't work or looks wrong
+description: Report a bug, crash, search issue, or unexpected behavior in AegisFiles
 labels: [bug]
 body:
   - type: markdown
     attributes:
-      value: Thanks for taking the time! A screenshot and the steps to make it happen help the most.
+      value: |
+        Thank you for reporting an issue in **AegisFiles** (`byahmadammar/aegisfiles`), an independent MIT-licensed Portable distribution built on [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles).
+
+        - **Security or data-integrity vulnerabilities:** Please do **not** open a public issue with exploit details. Report privately via **Security -> Advisories -> Report a vulnerability** (see `SECURITY.md`).
+        - **Upstream scope:** Do not submit AegisFiles-specific bug reports to `gelenmedya/rustyfiles` unless reproduced on an unmodified official upstream release.
+        - **Privacy:** Redact personal usernames, host paths, credentials, and sensitive filenames before pasting logs or screenshots.
   - type: textarea
     id: what
     attributes:
       label: What happened?
-      description: What did you expect, and what did rustyfiles do instead?
+      description: Describe what you expected and what AegisFiles did instead.
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
       label: Steps to reproduce
+      description: Minimal steps to reproduce the issue (synthetic folders/files or Windows Sandbox steps are ideal).
       placeholder: |
-        1. Open a folder with …
-        2. Press …
-        3. …
+        1. Launch AegisFiles Portable via Launch_AegisFiles_Portable.cmd (or scoop shim `aegisfiles`)
+        2. Navigate to ...
+        3. Trigger ...
+    validations:
+      required: true
   - type: input
     id: version
     attributes:
-      label: rustyfiles version
-      description: Settings → About shows it (for example "0.3.2 · 3fb55fc").
+      label: AegisFiles version and commit
+      description: Run `current\rustyfiles.exe --ce-version` or check `BUILD_MANIFEST.json` / Settings -> About.
+      placeholder: "1.3.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Distribution / launch method
+      options:
+        - Portable ZIP (Launch_AegisFiles_Portable.cmd)
+        - Scoop (scoop install aegisfiles)
+        - Built from source (--locked)
+        - Other
     validations:
       required: true
   - type: input
     id: windows
     attributes:
-      label: Windows version
-      placeholder: Windows 11 24H2
+      label: Windows edition and version
+      description: Note if running Windows 10/11 N or KN (without Media Feature Pack) or using voidtools Everything.
+      placeholder: Windows 11 24H2 x64 (Everything 1.4 running)
+    validations:
+      required: true
   - type: textarea
-    id: log
+    id: diagnostics
     attributes:
-      label: Log or screenshot
-      description: Settings → About → "Open log and settings folder" has the log. Paste the relevant lines or attach a screenshot.
+      label: Portable Health Doctor output, logs, or screenshots (redacted)
+      description: Optional output of `current\rustyfiles.exe --ce-doctor --json` or relevant lines from `data\rustyfiles.log` (redact personal paths first).
+      render: text
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Pre-submission check
+      options:
+        - label: I redacted personal paths, usernames, tokens, and private filenames from any logs or screenshots.
+          required: true
+        - label: This is not a sensitive security vulnerability (security reports go to Private Security Advisories).
+          required: true

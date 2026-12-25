@@ -1,61 +1,126 @@
-name: CI (Manual Opt-In)
+name: CI
 
-# Adapted from upstream gelenmedya/rustyfiles v1.3.1 (MIT License, Copyright (c) 2026 Özer Güzel).
-# Hardened for RustyFiles Community Enhanced (unofficial MIT fork):
+# Adapted from upstream gelenmedya/rustyfiles (MIT License, Copyright (c) 2026 Özer Güzel).
+# Hardened for AegisFiles (byahmadammar/aegisfiles — independent MIT-licensed Portable distribution):
 # - Explicit read-only least-privilege token (`permissions: contents: read`).
-# - Manual `workflow_dispatch` trigger only (zero automatic background runs on branch push).
-# - Compiles release binaries and test suites with `--locked --no-run` (filesystem/Registry
-#   integration suites are executed inside an offline Windows Sandbox rather than on shared runners).
-# - Includes `rf-startup` and upstream v1.3.1's informational Linux app check (`continue-on-error: true`).
+# - Automatic verification on `main` pushes and pull requests targeting `main`, plus manual `workflow_dispatch`.
+# - PR-scoped concurrency cancels superseded PR runs while never cancelling in-flight `main` builds.
+# - SHA-pinned third-party actions (`actions/checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`).
+# - Executes safe, zero-Registry / zero-GUI unit test suites with `--locked`, compiles full workspace
+#   test binaries (`--no-run`), builds locked x64 release binaries, and enforces 0 static `mf*.dll`
+#   imports via `scripts/verify_pe_delayload.ps1`. Full filesystem/Registry/Sandbox integration tests
+#   remain isolated inside an offline Windows Sandbox.
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  check-and-build-x64:
+  check-and-test-windows:
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
       - name: Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           targets: x86_64-pc-windows-msvc
-      - name: Compile locked unit & regression test binaries (no-run)
-        run: cargo test -p rf-core -p rf-startup -p rf-archive -p rf-convert -p rf-win -p rf-app --lib --no-run --locked
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: windows-x64
+
+      - name: Unit tests — rf-core
+        run: cargo test --locked -p rf-core --lib
+
+      - name: Unit tests — rf-archive
+        run: cargo test --locked -p rf-archive --lib
+
+      - name: Unit tests — rf-startup
+        run: cargo test --locked -p rf-startup --lib
+
+      - name: Unit tests — rf-convert
+        run: cargo test --locked -p rf-convert --lib
+
+      - name: Unit tests — rf-shellguard & rf-elevate
+        run: cargo test --locked -p rf-shellguard -p rf-elevate --lib
+
+      - name: Unit tests — rf-win (safe zero-Registry subset)
+        run: |
+          cargo test --locked -p rf-win --lib -- portable:: everything:: fastcopy:: ownfolder:: --test-threads=1
+
+      - name: Unit tests — rf-app (safe zero-GUI subset)
+        run: |
+          cargo test --locked -p rf-app --lib -- ce_doctor:: ce_mcp:: rtl:: installer:: bookmarks:: archive_view:: shell_view::
+
+      - name: Compile full workspace test binaries (no-run)
+        run: cargo test --workspace --locked --no-run
+
       - name: Build locked x64 release binaries
         run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
 
+      - name: Verify PE /DELAYLOAD invariants (0 static mf*.dll imports)
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_pe_delayload.ps1 -BinDir target/release
+
   check-linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
       - name: Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-gnu
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: linux-rf-linux
+
       - name: Check rf-linux
         run: cargo check --locked -p rf-linux --target x86_64-unknown-linux-gnu
+
       - name: Test rf-linux
         run: cargo test --locked -p rf-linux --target x86_64-unknown-linux-gnu
 
-  # Merged from upstream v1.3.1: rf-app for Linux (informational only; Wayland/X11 C deps).
+  # Retained from upstream gelenmedya/rustyfiles v1.3.1: rf-app for Linux (informational only; Wayland/X11 C deps).
   check-linux-app:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     continue-on-error: true
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
       - name: Build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfreetype-dev libfontconfig1-dev
+
       - name: Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-gnu
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: linux-rf-app
+
       - name: Check rf-app
         run: cargo check --locked -p rf-app --target x86_64-unknown-linux-gnu

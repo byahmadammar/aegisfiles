@@ -1,0 +1,41 @@
+name: Feature request
+description: Propose an improvement, hardening safeguard, CLI utility, or UX enhancement for AegisFiles
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Suggest an enhancement for **AegisFiles** (`byahmadammar/aegisfiles`), an independent MIT-licensed Portable distribution built on [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles).
+
+        AegisFiles prioritizes **data integrity, least privilege, strict Portable Mode isolation (`0` Registry / `0` `AppData`), zero telemetry / offline-by-default operation, Arabic/RTL parity, and clean upstream diffs**.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow gap
+      description: What real problem are you running into today, and why do current tools or flags fall short?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the requested feature, CLI flag, or UI behavior (including any Arabic/RTL or keyboard-accessibility considerations).
+    validations:
+      required: true
+  - type: dropdown
+    id: safety_scope
+    attributes:
+      label: Privilege, portability, and network scope
+      description: How would this feature interact with the host OS and network?
+      options:
+        - Standard-user Portable only (0 Registry / 0 AppData / fully offline)
+        - Opt-in local OS/IPC integration (disabled by default, cleanly reversible)
+        - Optional user-initiated network action (disabled by default, zero background calls)
+        - Unsure — needs security and portability review
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or upstream context
+      description: Mention workarounds you have tried or related issues/PRs in `gelenmedya/rustyfiles`, if applicable.

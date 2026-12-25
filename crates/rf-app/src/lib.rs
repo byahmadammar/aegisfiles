@@ -33,6 +33,7 @@ mod brand;
 mod bulk_rename;
 mod calc;
 pub mod ce_doctor;
+pub mod ce_mcp;
 #[cfg(windows)]
 mod clip_panel;
 mod command_palette;
@@ -1591,7 +1592,11 @@ pub fn main() {
                 .iter()
                 .any(|a| a == "--json" || a == "--ce-doctor-json");
             let trim_cache = args.iter().any(|a| a == "--trim-cache");
-            let report = ce_doctor::collect_health_report(trim_cache);
+            let report = if trim_cache {
+                ce_doctor::collect_health_report(true)
+            } else {
+                ce_doctor::collect_health_report_readonly()
+            };
             let output = if as_json {
                 report.to_json_pretty()
             } else {
@@ -1600,6 +1605,9 @@ pub fn main() {
             println!("{output}");
             let _ = std::io::stdout().flush();
             std::process::exit(if report.overall_healthy { 0 } else { 1 });
+        }
+        Some("--ce-mcp") => {
+            std::process::exit(ce_mcp::run_stdio());
         }
         Some(arg) if arg.starts_with("--ce-write-sha256=") => {
             use std::io::Write;

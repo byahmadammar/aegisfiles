@@ -1215,6 +1215,12 @@ pub struct Workspace {
 pub struct OpenWorkspaces(Vec<(AnyWindowHandle, WeakEntity<Workspace>)>);
 impl Global for OpenWorkspaces {}
 
+/// The windows that are an Open / Save dialog. Kept outside the workspaces on purpose: `browser_windows` runs while a workspace is
+/// being drawn or updated, and GPUI panics when an entity is read in that state (the program closed on its first frame, issue 4948).
+#[derive(Default)]
+struct PickerWindows(std::collections::HashSet<WindowId>);
+impl Global for PickerWindows {}
+
 #[derive(Clone)]
 struct MainPlacement {
     bounds: [f32; 5],
@@ -1619,14 +1625,15 @@ pub fn main_windows(cx: &App) -> Vec<AnyWindowHandle> {
 /// The browser windows that draw a transfer strip or card. A picker window draws neither.
 pub(crate) fn browser_windows(cx: &App) -> Vec<AnyWindowHandle> {
     let open = cx.windows();
+    let pickers = cx.try_global::<PickerWindows>();
     cx.try_global::<OpenWorkspaces>()
         .map(|g| {
             open.into_iter()
                 .filter(|w| {
-                    g.0.iter().any(|(h, ws)| {
-                        ws.upgrade().is_some_and(|ws| ws.read(cx).picker.is_none())
-                            && w.window_id() == h.window_id()
-                    })
+                    !pickers.is_some_and(|p| p.0.contains(&w.window_id()))
+                        && g.0
+                            .iter()
+                            .any(|(h, ws)| ws.upgrade().is_some() && w.window_id() == h.window_id())
                 })
                 .collect()
         })
@@ -3261,6 +3268,11 @@ impl Workspace {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(800))
                     .await;
+                // (a closed window's loop ends here: it only ended on a device switch before, so every window ever opened kept
+                // waking the process 1.25 times a second for its whole life)
+                if this.upgrade().is_none() {
+                    break;
+                }
                 let now = (
                     gpui_platform_windows::hybrid::switch_count(),
                     gpui_platform_windows::hybrid::mode(),
@@ -3592,6 +3604,9 @@ impl Workspace {
         // the keyboard starts in the file name box so a full path can be pasted at once (issue 1785)
         session.name.update(cx, |st, cx| st.focus(window, cx));
         self.picker = Some(session);
+        cx.default_global::<PickerWindows>()
+            .0
+            .insert(window.window_handle().window_id());
         cx.default_global::<MainPlacements>()
             .0
             .remove(&window.window_handle().window_id());
@@ -11654,7 +11669,9 @@ impl Workspace {
                 }
                 Err(e) => {
                     log::warn!("sidebar: {letter}: force stop failed: {e}");
-                    crate::prompt::notice(crate::i18n::t("Güvenle çıkar"), e, window, cx);
+                    if !e.is_empty() {
+                        crate::prompt::notice(crate::i18n::t("Güvenle çıkar"), e, window, cx);
+                    }
                 }
             });
         })
@@ -11691,7 +11708,14 @@ impl Workspace {
                     }
                     Err(e) => {
                         log::warn!("sidebar: {letter}: reconnect failed: {e}");
-                        crate::prompt::notice(crate::i18n::t("Bağlantı kesildi"), e, window, cx);
+                        if !e.is_empty() {
+                            crate::prompt::notice(
+                                crate::i18n::t("Bağlantı kesildi"),
+                                e,
+                                window,
+                                cx,
+                            );
+                        }
                     }
                 }
             });

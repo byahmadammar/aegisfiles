@@ -4,6 +4,51 @@ All notable security, data-integrity, privacy, search, localization, and usabili
 
 ---
 
+## [1.3.2] - 2026-12-25
+
+Hardened Portable release for **AegisFiles `v1.3.2`** (`byahmadammar/aegisfiles`), built on MIT-licensed [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) (Copyright (c) 2026 Özer Güzel) alongside Ahmed Ammar (`@byahmadammar`). Integrates 11 surgical security, crash-safety, and RTL fixes from upstream `v1.3.2`–`v1.3.4` without invasive GPUI churn, introduces a strictly read-only MCP stdio server (`--ce-mcp`), enforces literal zero-write Portable diagnostics, and upgrades CI & Scoop packaging.
+
+### Strictly Read-Only MCP Server & Headless Launcher (`--ce-mcp`, `--ce-doctor`)
+- **Strictly Read-Only MCP Stdio Server (`crates/rf-app/src/ce_mcp.rs`)**:
+  - Launches via `aegisfiles --ce-mcp` (or `current\rustyfiles.exe --ce-mcp`) with zero new crate dependencies.
+  - Supports both newline-delimited JSON-RPC 2.0 and `Content-Length: N\r\n\r\n` stdio framing with a strict `16 MiB` frame cap enforced before allocation.
+  - Negotiates MCP protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25` (default fallback `2025-11-25`).
+  - Exposes ONLY 3 strictly read-only tools (`search_everything`, `ce_doctor`, `verify_sha256`), each annotated with `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`. Never spawns `Everything.exe` and never mutates files, Registry, or `%APPDATA%`.
+- **Literal Zero-Write Portable Health Doctor (`crates/rf-app/src/ce_doctor.rs`)**:
+  - Added `collect_health_report_readonly()` using `rf_win::portable::data_dir_for` so `--ce-doctor [--json]` and MCP `ce_doctor` perform `0` directory creations or disk writes even on a freshly extracted portable folder with an empty `data\` directory.
+- **Synchronous Launcher `--ce-*` Stdio Pass-Through (`crates/rf-launcher/src/main.rs`)**:
+  - When invoked with any `--ce-*` flag (such as Scoop's `aegisfiles --ce-doctor --json`, `aegisfiles --ce-verify-sha256=...`, or `aegisfiles --ce-mcp`), `rustyfiles-launcher.exe` inherits stdin/stdout/stderr, waits synchronously, and forwards the exact exit code while preserving `SetDllDirectoryW("")` / `LOAD_LIBRARY_SEARCH_SYSTEM32` startup hardening.
+- **Standalone Release Feed & Version (`crates/rf-app/src/installer.rs`)**:
+  - Updated `CE_APP_VERSION` to `"1.3.2"` and pointed the opt-in manual update check (`auto_update = false` by default) to `byahmadammar/aegisfiles`.
+
+### Surgical Upstream `v1.3.2`–`v1.3.4` Security, Crash & RTL Ports (`gelenmedya/rustyfiles`)
+- **PDF Shell COM Crash Avoidance (`529abb241`, `crates/rf-win/src/thumbs.rs`)**: Avoids third-party PDF shell COM thumbnail handlers that can crash or destabilize the process.
+- **Checked Archive Timestamps (`5be46a1c8`, `crates/rf-archive/src/{timeconv.rs,lib.rs,iso.rs}`)**: Replaces unchecked timestamp conversions with overflow-safe helpers to prevent DoS panics on untrusted or malformed archives.
+- **Oversize Recycle Bin Safety (`fe8d7422c` + `535acf0d9`, `crates/rf-win/src/{fastrecycle.rs,fileops.rs}`)**: Pre-partitions items that exceed Recycle Bin capacity and guards empty passes so oversize items are never silently permanently deleted.
+- **COM Context-Menu Re-Entrancy Fix (`e5062cbfc`, `crates/rf-win/src/ctxmenu.rs`)**: Releases the `SESSIONS` `RefCell` borrow before invoking external COM shell handlers.
+- **Window Hide GPUI Re-Entrancy Fix (`885ad0761`, `crates/rf-win/src/window.rs`)**: Uses `SetWindowPos` with `SWP_HIDEWINDOW` to avoid synchronous `WM_SIZE` re-entrancy crashes on window hide.
+- **Async STA Menu Thread Startup (`576f0eec4`, `crates/rf-win/src/sta.rs`)**: Prevents UI stalls when initializing the Win32 STA context-menu worker.
+- **Sandboxie Git Status Guard (`3ce812533`, `crates/rf-win/src/git.rs`)**: Skips `git status` probing inside Sandboxie container paths.
+- **Cut-Temp Sentinel Data-Loss Protection (`7095c3a45`, `crates/rf-app/src/{archive_view.rs,shell_view.rs}`)**: Uses `.rustyfiles-cut-waits` sentinel tracking to prevent premature deletion of cut archive temp files.
+- **Elevated USB Confirmation & Helper Protocol v8 (`d74be9e40`, `crates/rf-elevate` + `crates/rf-app`)**: Adds an explicit confirmation `MessageBoxW` before elevated USB operations and bumps `HELPER_VERSION` (`7 -> 8`).
+- **GPUI Picker Window Re-Entrancy & Render I/O Fixes (`c4cd4e2eb`, `e060e5ac9`, `2ffd60ff4`, `199522472`)**: Fixes first-frame picker window re-entrancy (`PickerWindows`), removes synchronous `is_dir()` calls during properties render, and stops background place-watcher loops cleanly on window close.
+- **Arabic/RTL F2 Rename Hygiene (`88cf086a8`, `crates/rf-app/src/rtl.rs`)**: Strips invisible Unicode isolate marks (`U+2067` / `U+2069`) during F2 inline rename so filenames never acquire stray BiDi control characters.
+
+### CI, Verification & Binary Invariants
+- **Hardened Automated Read-Only CI (`.github/workflows/ci.yml`)**:
+  - Enabled automatic `push` and `pull_request` verification targeting `main` (plus `workflow_dispatch`) under strict top-level `permissions: contents: read`, PR-scoped `concurrency`, and SHA-pinned GitHub Actions (`actions/checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`).
+  - Runs safe, zero-Registry / zero-GUI `--locked` unit test suites on `windows-latest` across `rf-core`, `rf-archive`, `rf-startup`, `rf-convert`, `rf-shellguard`, `rf-elevate`, scoped `rf-win` modules (`portable::`, `everything::`, `fastcopy::`, `ownfolder::`), and scoped `rf-app` modules (`ce_doctor::`, `ce_mcp::`, `rtl::`, `installer::`, `bookmarks::`, `archive_view::`, `shell_view::`).
+  - Compiles full workspace test binaries (`cargo test --workspace --locked --no-run`), builds all locked x64 release binaries (`rf-app`, `rf-dialog`, `rf-shellguard`, `rf-elevate`, `rf-launcher`), and runs `scripts/verify_pe_delayload.ps1` to enforce `0` static `mfplat.dll` / `mf.dll` / `mfreadwrite.dll` imports.
+  - Preserves `check-linux` (`rf-linux` check & test) and informational `check-linux-app`, while keeping inherited upstream publishing/signing/VirusTotal/badge workflow stubs fail-closed and disabled.
+
+### Governance & Packaging Hygiene
+- **Workspace Version Bump (`Cargo.toml`)**: Bumped `[workspace.package] version` from `1.3.1` to `1.3.2` with zero unapproved dependency or `[patch.crates-io]` changes.
+- **AegisFiles Issue & PR Templates**: Updated `.github/ISSUE_TEMPLATE/bug_report.yml` and `.github/pull_request_template.md` for AegisFiles Portable diagnostics (`--ce-version`, `--ce-doctor --json`, Windows Sandbox verification, PII redaction, and upstream attribution), and added `.github/ISSUE_TEMPLATE/feature_request.yml`.
+- **Packaging Documentation (`packaging/PACKAGING_NOTES.md`)**: Documented AegisFiles binary-naming compatibility (`current\rustyfiles*.exe` / `directlook.exe` / `rustyfiles_dialog.dll`), the Scoop `aegisfiles` shim mapping to `current\rustyfiles-launcher.exe`, PE `/DELAYLOAD` and static CRT invariants, and why inherited upstream files (`packaging/msix/`, `packaging/linux/`, `scripts/install.ps1`) remain unmodified for minimal upstream merge diffs.
+- **Scoop Manifest (`packaging/scoop/aegisfiles.json`)**: Updated version, release ZIP URL, and `extract_dir` to `1.3.2` (`AegisFiles-v1.3.2-win-x64-Portable.zip` / `AegisFiles-v1.3.2-Portable`); final SHA-256 digest is stamped when the release ZIP is sealed.
+
+---
+
 ## [v1.3.1] — 2026-12-21 — AegisFiles v1.3.1 (Standalone Hardened Portable Release)
 
 - **Standalone Flagship Launch (`byahmadammar/aegisfiles`)**: Packaged the verified `df0f81d00c74e5818a016da920c8628f7d57911c` (`tree 3f5a4363225a8a40bf05c7b2a4778b5d27d2bacd`) release binaries byte-for-byte as **`AegisFiles-v1.3.1-win-x64-Portable.zip`** with `Launch_AegisFiles_Portable.cmd`, dual-copyright MIT `LICENSE` (`Özer Güzel / gelenmedya` & `Ahmed Ammar / @byahmadammar`), `14/14` bundled MPL-2.0 `.crate` corresponding sources, `34/34` `SHA256.txt` verification, `0` PII, and Microsoft Defender `exit 0`.

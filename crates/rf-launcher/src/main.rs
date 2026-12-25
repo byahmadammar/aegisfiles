@@ -12,13 +12,40 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::ffi::OsStr;
 use std::os::windows::process::CommandExt;
-use std::process::{Command, ExitCode};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
     fn SetDllDirectoryW(path_name: *const u16) -> i32;
+}
+
+/// Whether the first argument requests a headless AegisFiles `--ce-*` CLI command
+/// (e.g. `--ce-doctor`, `--ce-mcp`, `--ce-verify-sha256=...`, `--ce-version`) that must run
+/// synchronously with inherited stdio and forward its exit code.
+fn is_ce_headless_arg(first: Option<&OsStr>) -> bool {
+    first
+        .and_then(OsStr::to_str)
+        .is_some_and(|s| s.starts_with("--ce-"))
+}
+
+/// Resolves the direct target executable for portable / Inno Setup layouts and synchronous
+/// `--ce-*` CLI pass-through: prefers `<root>\current\rustyfiles.exe`, then
+/// `<root>\current\<same-name>`, then sibling `rustyfiles.exe` (never self-exec).
+fn resolve_direct_target(me: &Path) -> Option<PathBuf> {
+    let current_dir = me.parent().map(|d| d.join("current"));
+    let current_rusty = current_dir.as_ref().map(|d| d.join("rustyfiles.exe"));
+    let current_same = current_dir
+        .as_ref()
+        .and_then(|d| me.file_name().map(|n| d.join(n)));
+    let sibling_rusty = me.with_file_name("rustyfiles.exe");
+    current_rusty
+        .filter(|p| p.is_file() && p != me)
+        .or_else(|| current_same.filter(|p| p.is_file() && p != me))
+        .or_else(|| (sibling_rusty.is_file() && sibling_rusty != me).then_some(sibling_rusty))
 }
 
 fn main() -> ExitCode {
@@ -32,10 +59,28 @@ fn main() -> ExitCode {
     let Ok(me) = std::env::current_exe() else {
         return ExitCode::FAILURE;
     };
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+
+    // Headless `--ce-*` CLI commands run synchronously with inherited stdio and forward exit code.
+    if is_ce_headless_arg(args.first().map(|a| a.as_os_str())) {
+        let Some(target) = resolve_direct_target(&me) else {
+            return ExitCode::FAILURE;
+        };
+        return match Command::new(&target)
+            .args(&args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+        {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
+
     let update = me.with_file_name("Update.exe");
     // (no console window for Update.exe: it is a console program)
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
     let child = if update.is_file() {
         Command::new(&update)
             .arg("start")
@@ -44,18 +89,7 @@ fn main() -> ExitCode {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
     } else {
-        // Portable / Inno Setup CE layouts ship without Velopack Update.exe:
-        // prefer `<root>\current\rustyfiles.exe`, then sibling `rustyfiles.exe` (never self-exec).
-        let current_target = me
-            .parent()
-            .map(|d| d.join("current").join("rustyfiles.exe"));
-        let sibling_target = me.with_file_name("rustyfiles.exe");
-        let target = current_target
-            .filter(|p| p.is_file() && p != &me)
-            .or_else(|| {
-                (sibling_target.is_file() && sibling_target != me).then_some(sibling_target)
-            });
-        let Some(target) = target else {
+        let Some(target) = resolve_direct_target(&me) else {
             return ExitCode::FAILURE;
         };
         Command::new(&target).args(&args).spawn()
@@ -69,5 +103,24 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(_) => ExitCode::FAILURE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_ce_headless_arg;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn recognizes_ce_headless_flags_only() {
+        assert!(is_ce_headless_arg(Some(OsStr::new("--ce-doctor"))));
+        assert!(is_ce_headless_arg(Some(OsStr::new("--ce-mcp"))));
+        assert!(is_ce_headless_arg(Some(OsStr::new(
+            "--ce-verify-sha256=test.sha256"
+        ))));
+        assert!(is_ce_headless_arg(Some(OsStr::new("--ce-version"))));
+        assert!(!is_ce_headless_arg(None));
+        assert!(!is_ce_headless_arg(Some(OsStr::new("--pick"))));
+        assert!(!is_ce_headless_arg(Some(OsStr::new(r"C:\Users"))));
     }
 }

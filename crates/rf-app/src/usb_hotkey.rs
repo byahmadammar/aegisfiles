@@ -174,7 +174,9 @@ fn act(cx: &mut App, removable: Vec<(char, String)>) {
                         }
                         Err(e) => {
                             log::warn!("usb stop hotkey: {letter}: reconnect failed: {e}");
-                            notice(t!("Bağlantı kesildi"), e, cx);
+                            if !e.is_empty() {
+                                notice(t!("Bağlantı kesildi"), e, cx);
+                            }
                         }
                     }
                 });
@@ -220,7 +222,9 @@ fn act(cx: &mut App, removable: Vec<(char, String)>) {
                         }
                         Err(e) => {
                             log::warn!("usb stop hotkey: {letter}: force stop failed: {e}");
-                            notice(t!("Güvenle çıkar"), e, cx);
+                            if !e.is_empty() {
+                                notice(t!("Güvenle çıkar"), e, cx);
+                            }
                         }
                     }
                 });

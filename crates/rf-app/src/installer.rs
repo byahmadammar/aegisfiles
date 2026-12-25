@@ -433,10 +433,10 @@ pub fn verify_update_package_before_use(
 /// AppUserModelID of the installed CE app.
 pub const APP_ID: &str = "ByAhmadAmmar.RustyFilesCE";
 
-/// Official CE GitHub repository for opt-in manual release checks (never auto-installs unsigned updates).
+/// Official AegisFiles GitHub repository for opt-in manual release checks (never auto-installs unsigned updates).
 pub const CE_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/byahmadammar/rustyfiles-ce/releases/latest";
-pub const CE_RELEASES_PAGE_URL: &str = "https://github.com/byahmadammar/rustyfiles-ce/releases";
+    "https://api.github.com/repos/byahmadammar/aegisfiles/releases/latest";
+pub const CE_RELEASES_PAGE_URL: &str = "https://github.com/byahmadammar/aegisfiles/releases";
 
 /// The id this copy's windows have on the taskbar: each portable root gets a distinct deterministic hash suffix
 /// so Upstream, Installed CE, Portable A, and Portable B never group together on the taskbar.
@@ -455,7 +455,7 @@ pub fn window_app_id() -> &'static str {
     .as_str()
 }
 
-/// Outcome of an opt-in manual check against `byahmadammar/rustyfiles-ce`.
+/// Outcome of an opt-in manual check against `byahmadammar/aegisfiles`.
 /// Unsigned builds are NEVER auto-installed; HTTPS checksum comparisons are never labeled "publisher-verified".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManualReleaseCheck {
@@ -465,9 +465,8 @@ pub struct ManualReleaseCheck {
     pub settings_backup: Option<std::path::PathBuf>,
 }
 
-/// Authoritative Community Enhanced product version (keeps locked `Cargo.toml` at `"1.3.1"`
-/// so `--locked --offline` builds retain `Cargo.lock` parity, A15).
-pub const CE_APP_VERSION: &str = "1.3.1-ce.1";
+/// Authoritative AegisFiles product version.
+pub const CE_APP_VERSION: &str = "1.3.2";
 
 /// Strict RFC SemVer 2.0.0 version parser/comparator with explicit CE version handling (A15):
 /// - Rejects leading zeros in `major`, `minor`, `patch`, and numeric prerelease identifiers.
@@ -708,7 +707,7 @@ pub fn evaluate_ce_releases_feed_json(
     })
 }
 
-/// Performs an opt-in manual release check against GitHub Releases for `byahmadammar/rustyfiles-ce`,
+/// Performs an opt-in manual release check against GitHub Releases for `byahmadammar/aegisfiles`,
 /// taking a rolling snapshot of `settings.toml` first. Uses strict SemVer 2.0.0 ordering (`>`),
 /// never downloads or installs unsigned binaries.
 pub fn check_ce_release_manual_for_channel(
@@ -727,13 +726,13 @@ pub fn check_ce_release_manual_for_channel(
         .build()
         .into();
     let url = if allow_prerelease {
-        "https://api.github.com/repos/byahmadammar/rustyfiles-ce/releases?per_page=20"
+        "https://api.github.com/repos/byahmadammar/aegisfiles/releases?per_page=20"
     } else {
         CE_RELEASES_API_URL
     };
     let body = agent
         .get(url)
-        .header("User-Agent", "RustyFilesCE")
+        .header("User-Agent", "AegisFiles")
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| format!("Release check failed: {e}"))?
@@ -2067,7 +2066,8 @@ mod tests {
             "runtime UpdateManager must stay disabled until signer + feed are pinned"
         );
 
-        // Locate two distinct genuinely Authenticode-signed local PE binaries offline (works in Sandbox and dev workspace):
+        // Locate two distinct genuinely Authenticode-signed local PE binaries offline
+        // (works in air-gapped Sandbox, clean dev clones, and GitHub Actions windows-latest):
         let mut ev_candidates: Vec<std::path::PathBuf> = Vec::new();
         if let Some(env_ev) = std::env::var_os("RF_EVERYTHING_EXE") {
             ev_candidates.push(std::path::PathBuf::from(env_ev));
@@ -2086,15 +2086,35 @@ mod tests {
                     .join("Everything.exe"),
             );
         }
-        let ev_exe = ev_candidates
+        for fallback in [
+            r"C:\Program Files\Git\cmd\git.exe",
+            r"C:\Program Files\Git\mingw64\bin\git.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            r"C:\Program Files\GitHub CLI\gh.exe",
+            r"C:\Program Files\nodejs\node.exe",
+            r"C:\Program Files\7-Zip\7z.exe",
+        ] {
+            ev_candidates.push(std::path::PathBuf::from(fallback));
+        }
+        let (ev_bytes, trusted_test_signer) = ev_candidates
             .into_iter()
-            .find(|p| p.is_file())
-            .expect("Everything.exe present in Sandbox or tools/everything-portable");
-        let ev_sig =
-            rf_win::signature::read(&ev_exe).expect("Everything.exe carries embedded signature");
-        assert_eq!(ev_sig.verdict, Ok(()));
-        let trusted_test_signer = ev_sig.list[0].signer.clone();
-        let ev_bytes = std::fs::read(&ev_exe).expect("read Everything.exe bytes");
+            .find_map(|p| {
+                if !p.is_file() {
+                    return None;
+                }
+                let sig = rf_win::signature::read(&p)?;
+                if sig.verdict.is_ok() && !sig.list.is_empty() {
+                    let bytes = std::fs::read(&p).ok()?;
+                    Some((bytes, sig.list[0].signer.clone()))
+                } else {
+                    None
+                }
+            })
+            .expect(
+                "at least one embedded third-party Authenticode-signed PE binary on Windows \
+                 (Everything.exe, git.exe, chrome.exe, pwsh.exe, etc.)",
+            );
 
         let ms_candidates = [
             r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
@@ -2921,7 +2941,7 @@ mod tests {
             .build()
             .into();
         let body = agent
-            .get("https://api.github.com/repos/byahmadammar/rustyfiles-ce/releases?per_page=1")
+            .get("https://api.github.com/repos/byahmadammar/aegisfiles/releases?per_page=1")
             .call()
             .unwrap()
             .body_mut()
@@ -3220,7 +3240,7 @@ mod waiting_tests {
             CE_APP_VERSION, CeSemVer, evaluate_ce_release_tag, evaluate_ce_releases_feed_json,
             is_beta,
         };
-        assert_eq!(CE_APP_VERSION, "1.3.1-ce.1");
+        assert_eq!(CE_APP_VERSION, "1.3.2");
 
         // Stable CE versioning: >= 1.3.1 with `-ce.<digits>` is Stable, NOT beta/prerelease.
         assert!(!is_beta("1.3.1-ce.1"));
@@ -3262,9 +3282,9 @@ mod waiting_tests {
         assert!(!evaluate_ce_release_tag("1.3.1-ce.1", "1.3.1", false).unwrap());
 
         let stable_feed = r#"[
-            {"tag_name":"ce-1.3.1-beta.9","draft":false,"prerelease":true,"html_url":"https://github.com/byahmadammar/rustyfiles-ce/releases/tag/ce-1.3.1-beta.9"},
-            {"tag_name":"v1.3.1-ce.2","draft":false,"prerelease":false,"html_url":"https://github.com/byahmadammar/rustyfiles-ce/releases/tag/v1.3.1-ce.2"},
-            {"tag_name":"v1.3.1-ce.1","draft":false,"prerelease":false,"html_url":"https://github.com/byahmadammar/rustyfiles-ce/releases/tag/v1.3.1-ce.1"}
+            {"tag_name":"ce-1.3.1-beta.9","draft":false,"prerelease":true,"html_url":"https://github.com/byahmadammar/aegisfiles/releases/tag/ce-1.3.1-beta.9"},
+            {"tag_name":"v1.3.1-ce.2","draft":false,"prerelease":false,"html_url":"https://github.com/byahmadammar/aegisfiles/releases/tag/v1.3.1-ce.2"},
+            {"tag_name":"v1.3.1-ce.1","draft":false,"prerelease":false,"html_url":"https://github.com/byahmadammar/aegisfiles/releases/tag/v1.3.1-ce.1"}
         ]"#;
         let stable_upd = evaluate_ce_releases_feed_json(stable_feed, "1.3.1-ce.1", false).unwrap();
         assert_eq!(stable_upd.latest_tag, "v1.3.1-ce.2");
@@ -3303,10 +3323,10 @@ mod waiting_tests {
 
         // Offline GitHub API JSON array fixture: draft ignored, prerelease filtered by channel.
         let feed_array = r#"[
-            {"tag_name":"ce-1.3.0-beta.9","draft":true,"prerelease":true,"html_url":"https://github.com/byahmadammar/rustyfiles-ce/releases/tag/ce-1.3.0-beta.9"},
-            {"tag_name":"ce-1.3.0-beta.3","draft":false,"prerelease":true,"html_url":"https://github.com/byahmadammar/rustyfiles-ce/releases/tag/ce-1.3.0-beta.3"},
-            {"tag_name":"ce-1.3.0-beta.2","draft":false,"prerelease":true,"html_url":"https://github.com/byahmadammar/rustyfiles-ce/releases/tag/ce-1.3.0-beta.2"},
-            {"tag_name":"ce-1.2.9","draft":false,"prerelease":false,"html_url":"https://github.com/byahmadammar/rustyfiles-ce/releases/tag/ce-1.2.9"}
+            {"tag_name":"ce-1.3.0-beta.9","draft":true,"prerelease":true,"html_url":"https://github.com/byahmadammar/aegisfiles/releases/tag/ce-1.3.0-beta.9"},
+            {"tag_name":"ce-1.3.0-beta.3","draft":false,"prerelease":true,"html_url":"https://github.com/byahmadammar/aegisfiles/releases/tag/ce-1.3.0-beta.3"},
+            {"tag_name":"ce-1.3.0-beta.2","draft":false,"prerelease":true,"html_url":"https://github.com/byahmadammar/aegisfiles/releases/tag/ce-1.3.0-beta.2"},
+            {"tag_name":"ce-1.2.9","draft":false,"prerelease":false,"html_url":"https://github.com/byahmadammar/aegisfiles/releases/tag/ce-1.2.9"}
         ]"#;
         let beta = evaluate_ce_releases_feed_json(feed_array, "1.3.0-ce.2", true).unwrap();
         assert_eq!(beta.latest_tag, "ce-1.3.0-beta.3");

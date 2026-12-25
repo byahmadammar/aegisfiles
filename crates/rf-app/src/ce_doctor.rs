@@ -1,4 +1,4 @@
-//! Portable Health Doctor & Cache Trimmer (`RustyFiles CE`).
+//! Portable Health Doctor & Cache Trimmer (`AegisFiles`).
 //!
 //! Provides read-only diagnostics of Portable Edition isolation, unresolved durable
 //! recovery journals (`Recovery\`), configuration file readability/syntax sanity,
@@ -103,7 +103,7 @@ impl PortableHealthReport {
     pub fn to_text_summary(&self) -> String {
         let mut lines = Vec::new();
         lines.push(format!(
-            "RustyFiles CE Portable Health Doctor ({}, commit {})",
+            "AegisFiles Portable Health Doctor ({}, commit {})",
             self.ce_version, self.commit
         ));
         lines.push(format!(
@@ -322,7 +322,7 @@ fn check_isolation(
             "All settings, caches, and Recovery journals are isolated under portable data\\"
                 .to_string()
         } else {
-            "All settings, caches, and Recovery journals are isolated under RustyFilesCE profile"
+            "All settings, caches, and Recovery journals are isolated under AegisFiles profile"
                 .to_string()
         });
     }
@@ -400,6 +400,7 @@ pub fn inspect_recovery_dir(recovery_dir: &Path) -> RecoveryHealth {
     }
 
     let local_total = health.pending_jrn + health.pending_rnj + health.pending_rfaside_rec;
+    #[cfg(windows)]
     match rf_win::fastcopy::unresolved_recovery_count_strict(recovery_dir) {
         Ok(strict) => {
             health.total_unresolved = local_total.max(strict);
@@ -409,6 +410,10 @@ pub fn inspect_recovery_dir(recovery_dir: &Path) -> RecoveryHealth {
             health.total_unresolved = local_total.max(1);
             health.error = Some(e);
         }
+    }
+    #[cfg(not(windows))]
+    {
+        health.total_unresolved = local_total;
     }
     health
 }
@@ -503,7 +508,14 @@ pub fn probe_media_foundation() -> MediaFoundationHealth {
 }
 
 pub fn probe_everything_ipc() -> EverythingHealth {
+    #[cfg(windows)]
     let (available, latency_ms, detail) = rf_win::everything::probe_ipc_health();
+    #[cfg(not(windows))]
+    let (available, latency_ms, detail) = (
+        false,
+        None,
+        "Everything IPC is only available on Windows".to_string(),
+    );
     EverythingHealth {
         available,
         latency_ms,
@@ -860,17 +872,13 @@ pub fn trim_transient_caches_in(
     }
 }
 
-/// Collects a full Portable Health Doctor report for the running instance.
-pub fn collect_health_report(trim_cache: bool) -> PortableHealthReport {
-    let portable_root = rf_win::portable::data_dir();
-    let app_dir = crate::settings::app_dir();
-    let local_dir = crate::settings::local_data_dir();
-    let recovery_dir = crate::settings::recovery_dir();
-
-    if let Some(rec) = &recovery_dir {
-        rf_win::fastcopy::set_recovery_dirs(rec.clone(), crate::settings::legacy_ce_journal_dirs());
-    }
-
+fn build_health_report(
+    portable_root: Option<PathBuf>,
+    app_dir: Option<PathBuf>,
+    local_dir: Option<PathBuf>,
+    recovery_dir: Option<PathBuf>,
+    trim_cache: bool,
+) -> PortableHealthReport {
     let (isolation_ok, isolation_notes) = check_isolation(
         portable_root.as_deref(),
         app_dir.as_deref(),
@@ -955,6 +963,60 @@ pub fn collect_health_report(trim_cache: bool) -> PortableHealthReport {
         transient_cache,
         overall_healthy,
     }
+}
+
+/// Resolves portable/app/local/recovery directories for `exe` strictly read-only
+/// (never calling `create_dir_all` via `rf_win::portable::data_dir()` or `set_recovery_dirs`).
+pub(crate) fn collect_health_report_for_exe_readonly(exe: &Path) -> PortableHealthReport {
+    let portable_root = rf_win::portable::data_dir_for(exe, &|p| p.is_file());
+    let env_override = std::env::var_os("RUSTYFILES_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from);
+    let app_dir = env_override
+        .clone()
+        .or_else(|| portable_root.clone())
+        .or_else(|| dirs::config_dir().map(|d| d.join("RustyFilesCE")));
+    let local_dir = env_override
+        .or_else(|| portable_root.clone())
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("RustyFilesCE")));
+    let recovery_dir = local_dir.as_ref().map(|d| d.join("Recovery"));
+    build_health_report(portable_root, app_dir, local_dir, recovery_dir, false)
+}
+
+/// Strictly read-only Portable Health Doctor report: resolves the portable data directory
+/// via `rf_win::portable::data_dir_for` without calling `create_dir_all` and hard-codes
+/// `trim_cache = false`, causing zero filesystem writes even on a freshly extracted portable dir.
+pub fn collect_health_report_readonly() -> PortableHealthReport {
+    match std::env::current_exe() {
+        Ok(exe) => collect_health_report_for_exe_readonly(&exe),
+        Err(_) => {
+            let env_override = std::env::var_os("RUSTYFILES_CONFIG_DIR")
+                .filter(|d| !d.is_empty())
+                .map(PathBuf::from);
+            let app_dir = env_override
+                .clone()
+                .or_else(|| dirs::config_dir().map(|d| d.join("RustyFilesCE")));
+            let local_dir =
+                env_override.or_else(|| dirs::data_local_dir().map(|d| d.join("RustyFilesCE")));
+            let recovery_dir = local_dir.as_ref().map(|d| d.join("Recovery"));
+            build_health_report(None, app_dir, local_dir, recovery_dir, false)
+        }
+    }
+}
+
+/// Collects a full Portable Health Doctor report for the running instance.
+pub fn collect_health_report(trim_cache: bool) -> PortableHealthReport {
+    let portable_root = rf_win::portable::data_dir();
+    let app_dir = crate::settings::app_dir();
+    let local_dir = crate::settings::local_data_dir();
+    let recovery_dir = crate::settings::recovery_dir();
+
+    #[cfg(windows)]
+    if let Some(rec) = &recovery_dir {
+        rf_win::fastcopy::set_recovery_dirs(rec.clone(), crate::settings::legacy_ce_journal_dirs());
+    }
+
+    build_health_report(portable_root, app_dir, local_dir, recovery_dir, trim_cache)
 }
 
 #[cfg(test)]
@@ -1217,7 +1279,33 @@ mod tests {
         assert!(json.contains("\"n_kn_fallback_active\": true"));
         assert!(json.contains(crate::installer::CE_APP_VERSION));
         let text = rep.to_text_summary();
+        assert!(text.contains("AegisFiles Portable Health Doctor"));
+        assert!(!text.contains("RustyFiles CE"));
         assert!(text.contains("HEALTHY"));
         assert!(text.contains("Media Foundation"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn readonly_health_report_creates_zero_dirs_on_fresh_portable_extract() {
+        let root = temp_root("readonly-fresh");
+        let current = root.join("current");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(root.join(".portable"), b"").unwrap();
+        let exe = current.join("rustyfiles.exe");
+        std::fs::write(&exe, b"").unwrap();
+        let data_dir = root.join("data");
+        assert!(!data_dir.exists());
+
+        let rep = collect_health_report_for_exe_readonly(&exe);
+        assert!(rep.portable_mode);
+        assert!(!rep.transient_cache.trimmed);
+        assert_eq!(rep.transient_cache.freed_bytes, 0);
+        assert_eq!(rep.transient_cache.removed_files, 0);
+        assert!(
+            !data_dir.exists(),
+            "readonly doctor must NOT create portable data\\ directory"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,8 +1,8 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Security Advisories (Fork Scope)
-    url: https://github.com/byahmadammar/rustyfiles-ce/security/advisories/new
-    about: Privately report security or data-integrity vulnerabilities affecting RustyFiles Community Enhanced.
-  - name: Upstream Official Project (gelenmedya/rustyfiles — Do NOT report fork builds there)
+  - name: Security Advisories (AegisFiles Scope)
+    url: https://github.com/byahmadammar/aegisfiles/security/advisories/new
+    about: Privately report security or data-integrity vulnerabilities affecting AegisFiles.
+  - name: Upstream Official Project (gelenmedya/rustyfiles — Do NOT report AegisFiles builds there)
     url: https://github.com/gelenmedya/rustyfiles
     about: Original upstream project by Özer Güzel (MIT). Only report bugs there if reproduced on an unmodified official upstream release.
