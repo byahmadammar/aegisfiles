@@ -2840,6 +2840,85 @@ pub mod remote {
         )
     }
 
+    /// Snapshot identity of an open local file handle used by shared `sftp.rs` to detect mid-read mutation.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LocalHandleStamp {
+        pub volume_serial: u32,
+        pub file_index_high: u32,
+        pub file_index_low: u32,
+        pub byte_len: u64,
+        pub mtime_100ns: u64,
+    }
+
+    /// Captures `(dev, ino, byte_len, mtime_100ns)` directly from an open handle on Linux.
+    pub fn local_handle_stamp(file: &std::fs::File) -> std::io::Result<LocalHandleStamp> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        let dev = meta.dev();
+        let ino = meta.ino();
+        let mtime_100ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| (d.as_nanos() / 100) as u64);
+        Ok(LocalHandleStamp {
+            volume_serial: (dev ^ (dev >> 32)) as u32,
+            file_index_high: (ino >> 32) as u32,
+            file_index_low: ino as u32,
+            byte_len: meta.len(),
+            mtime_100ns,
+        })
+    }
+
+    /// Strips any `user[:pass]@` credentials from every remote URL (or bare authority string)
+    /// inside `url` before emitting it in errors or diagnostics, matching `rf-win/src/remote.rs` (P1-01).
+    pub fn redact_remote_url(url: &str) -> String {
+        let normalized = url.replace('\\', "/");
+        if !normalized.contains("://") {
+            let auth_end = normalized
+                .find(|c: char| c == '/' || c.is_whitespace())
+                .unwrap_or(normalized.len());
+            let (authority, suffix) = normalized.split_at(auth_end);
+            let hostport = match authority.rfind('@') {
+                Some(at) => &authority[at + 1..],
+                None => authority,
+            };
+            return format!("{hostport}{suffix}");
+        }
+        let mut out = String::with_capacity(normalized.len());
+        let mut rest = normalized.as_str();
+        while let Some(idx) = rest.find("://") {
+            out.push_str(&rest[..idx + 3]);
+            let after = &rest[idx + 3..];
+            let auth_end = after
+                .find(|c: char| c == '/' || c.is_whitespace())
+                .unwrap_or(after.len());
+            let (authority, suffix) = after.split_at(auth_end);
+            let hostport = match authority.rfind('@') {
+                Some(at) => &authority[at + 1..],
+                None => authority,
+            };
+            out.push_str(hostport);
+            rest = suffix;
+        }
+        out.push_str(rest);
+        out
+    }
+
+    pub fn exists(url: &str) -> std::io::Result<bool> {
+        if is_sftp(url) {
+            sftp::exists(url)
+        } else {
+            Err(unsupported())
+        }
+    }
+    pub fn dir_exists(url: &str) -> std::io::Result<bool> {
+        if is_sftp(url) {
+            sftp::dir_exists(url)
+        } else {
+            Err(unsupported())
+        }
+    }
     pub fn delete(url: &str, is_dir: bool) -> std::io::Result<()> {
         if is_sftp(url) {
             sftp::delete(url, is_dir)
@@ -2905,6 +2984,38 @@ pub mod remote {
             sftp::upload_tree(local, dir_url)
         } else {
             Err(unsupported())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn redact_remote_url_strips_special_char_credentials() {
+            assert_eq!(
+                redact_remote_url("sftp://user:p@ss?#123@host.example:2222/dir/a@b.txt"),
+                "sftp://host.example:2222/dir/a@b.txt"
+            );
+            assert_eq!(
+                redact_remote_url("sftp://host.example/pub/file.bin"),
+                "sftp://host.example/pub/file.bin"
+            );
+        }
+
+        #[test]
+        fn local_handle_stamp_detects_content_growth() {
+            let p = std::env::temp_dir().join(format!("rf-linux-stamp-{}.bin", std::process::id()));
+            std::fs::write(&p, b"abc").unwrap();
+            let f = std::fs::File::open(&p).unwrap();
+            let pre = local_handle_stamp(&f).unwrap();
+            assert_eq!(pre.byte_len, 3);
+            std::fs::write(&p, b"abcdef").unwrap();
+            let post = local_handle_stamp(&f).unwrap();
+            assert_ne!(pre, post);
+            assert_eq!(post.byte_len, 6);
+            drop(f);
+            let _ = std::fs::remove_file(&p);
         }
     }
 }

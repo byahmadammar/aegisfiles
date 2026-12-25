@@ -82,7 +82,10 @@ impl FtpUrl {
         if host.is_empty() {
             return None;
         }
-        let mut path = path.replace("//", "/");
+        let mut path = path.to_string();
+        while path.contains("//") {
+            path = path.replace("//", "/");
+        }
         while path.len() > 1 && path.ends_with('/') {
             path.pop();
         }
@@ -621,6 +624,7 @@ fn delete_on(conn: &Handle, path: &str, is_dir: bool, depth: u32) -> std::io::Re
 
 /// Renames `url` to `new_name` in the same directory.
 pub fn rename(url: &str, new_name: &str) -> std::io::Result<()> {
+    let new_name = safe_leaf_name(new_name)?;
     let u = parsed(url)?;
     let (_s, conn) = connect(&u)?;
     let parent = u
@@ -635,6 +639,7 @@ pub fn rename(url: &str, new_name: &str) -> std::io::Result<()> {
 
 /// Makes the directory `name` inside `dir_url`.
 pub fn make_dir(dir_url: &str, name: &str) -> std::io::Result<()> {
+    let name = safe_leaf_name(name)?;
     let u = parsed(dir_url)?;
     let (_s, conn) = connect(&u)?;
     let w = wide(join(&u.path, name));
@@ -649,39 +654,28 @@ fn safe_leaf_name(name: &str) -> std::io::Result<&str> {
         || name.ends_with(['.', ' '])
         || name
             .chars()
-            .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
+            .any(|c| matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control())
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("unsafe FTP entry name: {name:?}"),
         ));
     }
-    let stem = name.split('.').next().unwrap_or(name);
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let stem_chars: Vec<char> = stem.chars().collect();
+    let numbered = (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem_chars.len() == 4
+        && (stem_chars[3].is_ascii_digit() || matches!(stem_chars[3], '¹' | '²' | '³'));
     if matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    ) {
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("reserved FTP entry name: {name:?}"),
@@ -704,27 +698,54 @@ pub fn download_into(
         .filter(|n| !n.is_empty())
         .unwrap_or("ftp");
     let name = safe_leaf_name(raw_name)?.to_string();
-    let (_s, conn) = connect(&u)?;
     let local = dest_dir.join(&name);
+    if local.symlink_metadata().is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{name}: already exists"),
+        ));
+    }
+    let (_s, conn) = connect(&u)?;
     fetch(&conn, &u.path, is_dir, &local, 0)?;
     Ok(local)
 }
 
 fn fetch(conn: &Handle, path: &str, is_dir: bool, local: &Path, depth: u32) -> std::io::Result<()> {
     if !is_dir {
-        let (remote, l) = (wide(path), wide(local));
-        return unsafe {
+        static PART_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = PART_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let leaf = local
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "ftp".to_string());
+        let part = local.with_file_name(format!(
+            ".{leaf}.rfpart-{}-{nonce:x}.part",
+            std::process::id()
+        ));
+        let (remote, l) = (wide(path), crate::wide::long_path(&part));
+        // Stage into a unique non-existing `.rfpart` (`fFailIfExists = true`) and publish via
+        // non-replacing rename so partial transfers or case clashes never overwrite local files.
+        let got = unsafe {
             FtpGetFileW(
                 conn.0,
                 PCWSTR(remote.as_ptr()),
                 PCWSTR(l.as_ptr()),
-                false,
+                true,
                 0,
                 FTP_TRANSFER_TYPE_BINARY.0 | INTERNET_FLAG_RELOAD,
                 None,
             )
         }
         .map_err(|e| failed(crate::tr::tr("FTP indirme"), e));
+        if let Err(e) = got {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+        if let Err(e) = crate::fileops::rename_no_replace(&part, local) {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+        return Ok(());
     }
     if depth > 64 {
         return Err(std::io::Error::other(crate::tr::tr(
@@ -732,6 +753,7 @@ fn fetch(conn: &Handle, path: &str, is_dir: bool, local: &Path, depth: u32) -> s
         )));
     }
     std::fs::create_dir_all(local)?;
+    let mut taken = std::collections::HashSet::new();
     for e in list_on(conn, path)? {
         // a name that could step out of the folder or that Windows cannot make is left out, the rest is still downloaded
         // (one odd name on a Linux server, like "notes:1" or "aux.c", used to stop the whole download)
@@ -739,6 +761,10 @@ fn fetch(conn: &Handle, path: &str, is_dir: bool, local: &Path, depth: u32) -> s
             log::warn!("ftp download: left out {:?} in {path}", e.name);
             continue;
         };
+        if !taken.insert(leaf.to_lowercase()) {
+            log::warn!("ftp download: skipped case-colliding {:?} in {path}", e.name);
+            continue;
+        }
         fetch(
             conn,
             &join(path, leaf),
@@ -753,7 +779,20 @@ fn fetch(conn: &Handle, path: &str, is_dir: bool, local: &Path, depth: u32) -> s
 /// Uploads the local file or folder `local` into the remote directory `dir_url` (a folder with all it holds; one that is already
 /// there is written into).
 pub fn upload_tree(local: &Path, dir_url: &str) -> std::io::Result<()> {
-    if !local.is_dir() {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let meta = std::fs::symlink_metadata(local)?;
+    if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to upload symlink or reparse point '{}'",
+                local.display()
+            ),
+        ));
+    }
+    if !meta.is_dir() {
         return upload(local, dir_url);
     }
     let name = local
@@ -865,6 +904,8 @@ pub fn download(url: &str, dest: &Path) -> std::io::Result<()> {
 
 /// Uploads a local file into the remote directory `dir_url`.
 pub fn upload(local: &Path, dir_url: &str) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT_RAW: u32 = 0x0020_0000;
     let _u = FtpUrl::parse(dir_url).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -878,7 +919,12 @@ pub fn upload(local: &Path, dir_url: &str) -> std::io::Result<()> {
         )
     })?;
     let target_url = child_url(dir_url, &name.to_string_lossy());
-    let mut f = std::fs::File::open(local)?;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT_RAW)
+        .open(local)?;
+    let _ = crate::remote::local_handle_stamp(&f)?;
     upload_file_handle_hashed(&mut f, &target_url).map(|_| ())
 }
 

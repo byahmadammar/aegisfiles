@@ -59,16 +59,26 @@ pub fn local_handle_stamp(file: &std::fs::File) -> std::io::Result<LocalHandleSt
     }
     #[cfg(not(windows))]
     {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
         let meta = file.metadata()?;
         let mtime_100ns = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| (d.as_nanos() / 100) as u64);
+        #[cfg(unix)]
+        let (volume_serial, file_index_high, file_index_low) = (
+            meta.dev() as u32,
+            (meta.ino() >> 32) as u32,
+            meta.ino() as u32,
+        );
+        #[cfg(not(unix))]
+        let (volume_serial, file_index_high, file_index_low) = (0, 0, 0);
         Ok(LocalHandleStamp {
-            volume_serial: 0,
-            file_index_high: 0,
-            file_index_low: 0,
+            volume_serial,
+            file_index_high,
+            file_index_low,
             byte_len: meta.len(),
             mtime_100ns,
         })
@@ -148,7 +158,31 @@ fn open_local_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
     }
     #[cfg(not(windows))]
     {
-        std::fs::File::open(path)
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let lmeta = std::fs::symlink_metadata(path)?;
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to upload symlink or non-regular file",
+            ));
+        }
+        let f = std::fs::File::open(path)?;
+        let fmeta = f.metadata()?;
+        if !fmeta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "opened path is not a regular file",
+            ));
+        }
+        #[cfg(unix)]
+        if (lmeta.dev(), lmeta.ino()) != (fmeta.dev(), fmeta.ino()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "source path changed identity between symlink check and open",
+            ));
+        }
+        Ok(f)
     }
 }
 
@@ -239,24 +273,42 @@ pub fn find_existing_targets(
     Ok(existing)
 }
 
-/// Strips any `user[:pass]@` credentials from a remote URL or authority string before
-/// emitting it in errors or diagnostics, returning `scheme://host[:port]/path` (or
-/// `host[:port]/path` for bare authority strings). Match the FTP and SFTP parsers:
-/// only a normalized slash ends the authority. Both `?` and `#` can be part of a
-/// password before the last `@` (P1-01).
+/// Strips any `user[:pass]@` credentials from every remote URL (or bare authority string)
+/// inside `url` before emitting it in errors or diagnostics, returning `scheme://host[:port]/path`
+/// (or `host[:port]/path` for bare authority strings). Match the FTP and SFTP parsers:
+/// only a normalized slash ends the authority (and whitespace ends an embedded URL inside an
+/// error sentence). Both `?` and `#` can be part of a password before the last `@` (P1-01).
 pub fn redact_remote_url(url: &str) -> String {
     let normalized = url.replace('\\', "/");
-    let (prefix, rest) = match normalized.find("://") {
-        Some(idx) => (&normalized[..idx + 3], &normalized[idx + 3..]),
-        None => ("", normalized.as_str()),
-    };
-    let auth_end = rest.find('/').unwrap_or(rest.len());
-    let (authority, suffix) = rest.split_at(auth_end);
-    let hostport = match authority.rfind('@') {
-        Some(at) => &authority[at + 1..],
-        None => authority,
-    };
-    format!("{prefix}{hostport}{suffix}")
+    if !normalized.contains("://") {
+        let auth_end = normalized
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .unwrap_or(normalized.len());
+        let (authority, suffix) = normalized.split_at(auth_end);
+        let hostport = match authority.rfind('@') {
+            Some(at) => &authority[at + 1..],
+            None => authority,
+        };
+        return format!("{hostport}{suffix}");
+    }
+    let mut out = String::with_capacity(normalized.len());
+    let mut rest = normalized.as_str();
+    while let Some(idx) = rest.find("://") {
+        out.push_str(&rest[..idx + 3]);
+        let after = &rest[idx + 3..];
+        let auth_end = after
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .unwrap_or(after.len());
+        let (authority, suffix) = after.split_at(auth_end);
+        let hostport = match authority.rfind('@') {
+            Some(at) => &authority[at + 1..],
+            None => authority,
+        };
+        out.push_str(hostport);
+        rest = suffix;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Joins a child name onto an FTP or SFTP directory URL.
@@ -929,6 +981,16 @@ mod tests {
         assert_eq!(
             redact_remote_url("user:p@ss:123@host.example:21/path"),
             "host.example:21/path"
+        );
+        assert_eq!(
+            redact_remote_url(
+                "copy ftp://alice:s3cr3t@h1:21/a to sftp://bob:p@ss@h2:22/b failed"
+            ),
+            "copy ftp://h1:21/a to sftp://h2:22/b failed"
+        );
+        assert_eq!(
+            redact_remote_url("alice:secret@host.example:21 connection refused"),
+            "host.example:21 connection refused"
         );
     }
 

@@ -372,6 +372,15 @@ async fn connect(u: &SftpUrl) -> std::io::Result<Conn> {
         (Ok(_), KeyCheck::NotYet) => return Err(fail(crate::tr::tr("SFTP connection"))),
     };
     let user = u.user_name();
+    struct ClearPendingPassword(String);
+    impl Drop for ClearPendingPassword {
+        fn drop(&mut self) {
+            passwords().lock().unwrap().remove(&self.0);
+        }
+    }
+    // Always scrub any queued password for `target` once authentication runs (including when SSH
+    // keys succeed or the server rejects password auth), so credentials never linger in memory.
+    let _clear_pw = ClearPendingPassword(target.clone());
     let signed = sign_in(&mut handle, &user).await;
     if !signed.done {
         // A server that does not take a password (one that takes only keys) is not asked for one that cannot work: it says so
@@ -608,18 +617,17 @@ pub fn local_name_ok(name: &str) -> bool {
 
 #[cfg(windows)]
 pub fn local_name_ok(name: &str) -> bool {
-    const DEVICES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+    const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
     let stem = name
         .split('.')
         .next()
         .unwrap_or("")
         .trim_end()
         .to_ascii_uppercase();
+    let stem_chars: Vec<char> = stem.chars().collect();
     let numbered = (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && stem.len() == 4
-        && stem[3..]
-            .chars()
-            .all(|c| c.is_ascii_digit() || "¹²³".contains(c));
+        && stem_chars.len() == 4
+        && (stem_chars[3].is_ascii_digit() || matches!(stem_chars[3], '¹' | '²' | '³'));
     safe_name(name)
         && !name.ends_with(['.', ' '])
         && !name
@@ -808,22 +816,23 @@ pub fn move_into(urls: &[String], dir_url: &str) -> std::io::Result<()> {
                         crate::tr::tr("a folder cannot go into itself"),
                     ));
                 }
-                if sftp.symlink_metadata(to.as_str()).await.is_ok() {
-                    return Err(sftp_error(
-                        "SFTP move",
-                        &to,
-                        crate::tr::tr("already exists"),
-                    ));
+                match sftp.symlink_metadata(to.as_str()).await {
+                    Ok(_) => {
+                        return Err(sftp_error(
+                            "SFTP move",
+                            &to,
+                            crate::tr::tr("already exists"),
+                        ));
+                    }
+                    Err(russh_sftp::client::error::Error::Status(s))
+                        if s.status_code == russh_sftp::protocol::StatusCode::NoSuchFile => {}
+                    Err(e) => return Err(sftp_error("SFTP move", &to, e)),
                 }
-                if !sftp
-                    .posix_rename(path.as_str(), to.as_str())
+                // Use non-clobbering SFTP v3 `SSH_FXP_RENAME` instead of `posix-rename` so a
+                // concurrent file created at `to` after the metadata check can never be replaced.
+                sftp.rename(path.as_str(), to.as_str())
                     .await
-                    .map_err(|e| sftp_error("SFTP move", &path, e))?
-                {
-                    sftp.rename(path.as_str(), to.as_str())
-                        .await
-                        .map_err(|e| sftp_error("SFTP move", &path, e))?;
-                }
+                    .map_err(|e| sftp_error("SFTP move", &path, e))?;
                 Ok(())
             };
             if let Err(e) = moved.await {
@@ -886,7 +895,7 @@ pub fn new_file(dir_url: &str, name: &str) -> std::io::Result<()> {
 /// Downloads the file `url` to `dest`.
 pub fn download(url: &str, dest: &Path) -> std::io::Result<()> {
     on_server(url, async |sftp, path| {
-        fetch(sftp, path, false, dest, 0, &mut Vec::new()).await
+        fetch(sftp, path, false, dest, 0, true, &mut Vec::new()).await
     })
 }
 
@@ -934,7 +943,7 @@ pub fn download_checked(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Re
     }
     let left_out = on_server(url, async |sftp, path| {
         let mut left_out = Vec::new();
-        fetch(sftp, path, is_dir, &local, 0, &mut left_out)
+        fetch(sftp, path, is_dir, &local, 0, false, &mut left_out)
             .await
             .map(|()| left_out)
     })?;
@@ -962,32 +971,61 @@ async fn fetch(
     is_dir: bool,
     local: &Path,
     depth: u32,
+    allow_replace: bool,
     left_out: &mut Vec<String>,
 ) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt;
     if !is_dir {
+        static PART_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut from = sftp
             .open(path.as_str())
             .await
             .map_err(|e| sftp_error("SFTP download", &path, e))?;
-        // (inside a folder `create_new`: nothing is written over, so two names Windows takes for one cannot meet in one file; the
-        // item itself may replace its own earlier copy, as an opened file does)
-        let mut to = if depth == 0 {
-            std::fs::File::create(local)?
-        } else {
-            std::fs::File::create_new(local)?
-        };
+        // Stage into a unique sibling `.rfpart` file via `create_new` so partial downloads never
+        // corrupt or overwrite the final target, and publish atomically on completion.
+        let nonce = PART_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let leaf = local
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "download".to_string());
+        let part = local.with_file_name(format!(
+            ".{leaf}.rfpart-{}-{nonce:x}.part",
+            std::process::id()
+        ));
+        let mut to = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)?;
         let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            let n = from
-                .read(&mut buf)
-                .await
-                .map_err(|e| sftp_error("SFTP download", &path, e))?;
-            if n == 0 {
-                return Ok(());
+        let write_res: std::io::Result<()> = async {
+            loop {
+                let n = from
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| sftp_error("SFTP download", &path, e))?;
+                if n == 0 {
+                    break;
+                }
+                std::io::Write::write_all(&mut to, &buf[..n])?;
             }
-            std::io::Write::write_all(&mut to, &buf[..n])?;
+            to.sync_data()
         }
+        .await;
+        drop(to);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+        let pub_res = if allow_replace {
+            std::fs::rename(&part, local)
+        } else {
+            crate::fileops::rename_no_replace(&part, local)
+        };
+        if let Err(e) = pub_res {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+        return Ok(());
     }
     if depth > 64 {
         return Err(sftp_error("SFTP download", &path, "folders too deep"));
@@ -1031,6 +1069,7 @@ async fn fetch(
             dir,
             &local.join(&name),
             depth + 1,
+            false,
             left_out,
         ))
         .await?;
@@ -1253,13 +1292,39 @@ fn local_name(local: &Path) -> std::io::Result<String> {
         })
 }
 
+fn is_local_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 async fn put_tree(
     sftp: &SftpSession,
     local: &Path,
     remote: String,
     depth: u32,
 ) -> std::io::Result<()> {
-    if !local.is_dir() {
+    let meta = std::fs::symlink_metadata(local)?;
+    if is_local_reparse_or_symlink(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to upload symlink or reparse point '{}'",
+                local.display()
+            ),
+        ));
+    }
+    if !meta.is_dir() {
         return put(sftp, local, remote).await;
     }
     if depth > 64 {
@@ -1280,6 +1345,16 @@ async fn put_tree(
 async fn put(sftp: &SftpSession, local: &Path, remote: String) -> std::io::Result<()> {
     use russh_sftp::protocol::OpenFlags;
     use tokio::io::AsyncWriteExt;
+    let lmeta = std::fs::symlink_metadata(local)?;
+    if is_local_reparse_or_symlink(&lmeta) || !lmeta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to upload symlink or non-regular file '{}'",
+                local.display()
+            ),
+        ));
+    }
     let (parent, leaf) = match remote.rsplit_once('/') {
         Some(("", n)) => ("/", n),
         Some((p, n)) => (p, n),
@@ -1291,7 +1366,24 @@ async fn put(sftp: &SftpSession, local: &Path, remote: String) -> std::io::Resul
         parent,
         &format!(".{leaf}.rfstage-{}-{nonce:x}.part", std::process::id()),
     );
-    let mut from = std::fs::File::open(local)?;
+    #[cfg(windows)]
+    let mut from = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT_RAW: u32 = 0x0020_0000;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT_RAW)
+            .open(local)?;
+        let _ = crate::remote::local_handle_stamp(&f)?;
+        f
+    };
+    #[cfg(not(windows))]
+    let mut from = {
+        let f = std::fs::File::open(local)?;
+        let _ = crate::remote::local_handle_stamp(&f)?;
+        f
+    };
     let mut to = sftp
         .open_with_flags(
             stage.as_str(),
@@ -1332,6 +1424,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
     fn a_name_windows_would_read_otherwise_is_not_downloaded_as_it_is() {
         for ok in [
             "readme.txt",
@@ -1487,6 +1580,26 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn on_linux_every_name_that_stays_in_the_folder_comes_down() {
+        let mut taken = std::collections::HashSet::new();
+        for ok in [
+            "CON",
+            "aux.txt",
+            "trailing.",
+            "what?.txt",
+            "File.txt",
+            "file.txt",
+        ] {
+            assert!(comes_down(ok, &mut taken), "{ok}");
+        }
+        for bad in ["", "..", "a/b", "x\0y"] {
+            assert!(!comes_down(bad, &mut taken), "{bad:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn a_folder_comes_down_without_names_windows_takes_for_one() {
         let mut taken = std::collections::HashSet::new();
         assert!(comes_down("File.txt", &mut taken));
@@ -1502,6 +1615,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn an_item_whose_own_name_cannot_come_down_is_an_error_not_another_name() {
         // (refused before any connection: the port is never asked)
         let dest = std::env::temp_dir().join(format!("rf-sftp-names-{}", std::process::id()));
