@@ -5473,6 +5473,8 @@ pub mod recycle {
         pub done: usize,
         pub gone: usize,
         pub taken: Vec<(PathBuf, PathBuf)>,
+        pub cancelled: bool,
+        pub remaining: Vec<(PathBuf, PathBuf)>,
     }
 
     /// The trash the bin works with: the home trash (`$XDG_DATA_HOME/Trash`, else
@@ -5682,8 +5684,10 @@ pub mod recycle {
         cancel: &dyn Fn() -> bool,
     ) -> Restored {
         let mut out = Restored::default();
-        for (orig, bin) in pairs {
+        for (idx, (orig, bin)) in pairs.iter().enumerate() {
             if cancel() {
+                out.cancelled = true;
+                out.remaining.extend_from_slice(&pairs[idx..]);
                 break;
             }
             if std::fs::symlink_metadata(bin).is_err() {

@@ -99,30 +99,37 @@ impl HashPanel {
         self._subs.clear();
 
         let (tx, mut rx) = mpsc::unbounded::<Ev>();
-        std::thread::Builder::new()
-            .name("rf-hash".into())
-            .spawn(move || {
-                let last = std::cell::Cell::new(Instant::now() - Duration::from_secs(1));
-                let ptx = tx.clone();
-                let c2 = cancel.clone();
-                let r = rf_win::hash::compute(
-                    &path,
-                    &mut |d, t| {
-                        if last.get().elapsed() >= Duration::from_millis(80) || d >= t {
-                            last.set(Instant::now());
-                            let _ = ptx.unbounded_send(Ev::Progress(d, t));
-                        }
-                    },
-                    &move || c2.load(Ordering::Relaxed),
-                );
-                let (res, cancelled) = match r {
-                    Ok(h) => (Ok(h), false),
-                    Err(e) if e.downcast_ref::<Cancelled>().is_some() => (Err(String::new()), true),
-                    Err(e) => (Err(format!("{e:#}")), false),
-                };
-                let _ = tx.unbounded_send(Ev::Done(res, cancelled));
-            })
-            .ok();
+        let spawn_tx = tx.clone();
+        if let Err(e) = std::thread::Builder::new().name("rf-hash".into()).spawn(move || {
+            let last = std::cell::Cell::new(None::<Instant>);
+            let ptx = tx.clone();
+            let c2 = cancel.clone();
+            let r = rf_win::hash::compute(
+                &path,
+                &mut |d, t| {
+                    if last
+                        .get()
+                        .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(80))
+                        || d >= t
+                    {
+                        last.set(Some(Instant::now()));
+                        let _ = ptx.unbounded_send(Ev::Progress(d, t));
+                    }
+                },
+                &move || c2.load(Ordering::Relaxed),
+            );
+            let (res, cancelled) = match r {
+                Ok(h) => (Ok(h), false),
+                Err(e) if e.downcast_ref::<Cancelled>().is_some() => (Err(String::new()), true),
+                Err(e) => (Err(format!("{e:#}")), false),
+            };
+            let _ = tx.unbounded_send(Ev::Done(res, cancelled));
+        }) {
+            let _ = spawn_tx.unbounded_send(Ev::Done(
+                Err(format!("failed starting hash worker: {e}")),
+                false,
+            ));
+        }
 
         self._task = Some(cx.spawn(async move |this, cx| {
             while let Some(first) = rx.next().await {
@@ -222,6 +229,51 @@ fn diff_marks(computed: &str, typed: &str) -> Vec<(Option<char>, bool)> {
     (0..a.len().max(b.len()))
         .map(|i| (b.get(i).copied(), a.get(i) != b.get(i)))
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffKind {
+    Missing,
+    Differs,
+    Matches,
+}
+
+/// Coalesces per-character diff marks into bounded contiguous runs so pasting a huge string into
+/// the compare box never creates thousands of GPUI `div()` elements on the UI thread.
+fn diff_runs(computed: &str, typed: &str) -> (Vec<(DiffKind, String)>, usize) {
+    let max_chars = computed.chars().count().max(128) + 64;
+    let mut a = computed.chars();
+    let mut b = typed.chars();
+    let mut runs: Vec<(DiffKind, String)> = Vec::new();
+    let mut shown = 0usize;
+    let mut truncated = 0usize;
+    loop {
+        let ca = a.next();
+        let cb = b.next();
+        if ca.is_none() && cb.is_none() {
+            break;
+        }
+        if shown >= max_chars {
+            truncated += 1;
+            continue;
+        }
+        shown += 1;
+        let (kind, ch) = match (ca, cb) {
+            (_, None) => (DiffKind::Missing, '·'),
+            (Some(x), Some(y)) if x == y => (DiffKind::Matches, y),
+            (_, Some(y)) => (DiffKind::Differs, y),
+        };
+        if let Some((last_kind, text)) = runs.last_mut()
+            && *last_kind == kind
+        {
+            text.push(ch);
+        } else {
+            let mut s = String::new();
+            s.push(ch);
+            runs.push((kind, s));
+        }
+    }
+    (runs, truncated)
 }
 
 /// Lowercases and strips whitespace / `0x` so pasted hashes compare cleanly.
@@ -424,21 +476,27 @@ impl Render for HashPanel {
                     )
                     // where a pasted hash differs: its characters, the different ones in red, missing ones as a faint dot
                     .when(verdict == Some(false), |c| {
-                        let marks = diff_marks(value.as_deref().unwrap_or_default(), &typed);
+                        let (runs, truncated) =
+                            diff_runs(value.as_deref().unwrap_or_default(), &typed);
                         c.child(
                             h_flex()
                                 .flex_wrap()
                                 .text_xs()
                                 .font_family("Consolas")
-                                .children(marks.into_iter().map(|(ch, differs)| {
-                                    let shown =
-                                        ch.map_or_else(|| "·".to_string(), |c| c.to_string());
-                                    div().child(shown).text_color(match (ch, differs) {
-                                        (None, _) => p.text_tertiary,
-                                        (Some(_), true) => p.danger,
-                                        (Some(_), false) => p.text_secondary,
+                                .children(runs.into_iter().map(|(kind, text)| {
+                                    div().child(text).text_color(match kind {
+                                        DiffKind::Missing => p.text_tertiary,
+                                        DiffKind::Differs => p.danger,
+                                        DiffKind::Matches => p.text_secondary,
                                     })
-                                })),
+                                }))
+                                .when(truncated > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .text_color(p.text_tertiary)
+                                            .child(format!("… (+{truncated})")),
+                                    )
+                                }),
                         )
                     }),
             );
@@ -483,5 +541,11 @@ mod diff_tests {
             long,
             vec![(Some('a'), false), (Some('b'), false), (Some('z'), true)]
         );
+
+        // Coalescing and cap: a huge pasted string produces bounded runs and truncation count.
+        let huge = "a".repeat(10_000);
+        let (runs, truncated) = super::diff_runs("abcd", &huge);
+        assert!(truncated > 9_000, "expected huge paste to be capped");
+        assert!(runs.len() <= 3, "contiguous identical states must coalesce: {runs:?}");
     }
 }

@@ -200,11 +200,20 @@ pub(crate) fn execute_verified_copy_undo(
     let mut retryable: Vec<CopiedItemStamp> = Vec::new();
     let mut cancelled = false;
 
+    #[cfg(windows)]
+    let mut session = recycle_override
+        .is_none()
+        .then(rf_win::fastrecycle::VerifiedRecycleSession::new);
+
     for (idx, s) in file_stamps.iter().enumerate() {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             cancelled = true;
             retryable.extend_from_slice(&file_stamps[idx..]);
             retryable.extend(dir_stamps.iter().cloned());
+            #[cfg(windows)]
+            if let Some(sess) = session {
+                sess.finish();
+            }
             return (recycled, preserved, retryable, cancelled);
         }
         // Overwritten destinations cannot be undone by recycling because the original file is gone.
@@ -215,6 +224,14 @@ pub(crate) fn execute_verified_copy_undo(
             ));
             continue;
         }
+        // Fail closed: NEVER recycle a file stamp that lacks a verified SHA-256 digest.
+        let Some(expected_sha256) = s.sha256 else {
+            preserved.push((
+                s.dst.clone(),
+                "missing SHA-256 verification digest; preserved".to_string(),
+            ));
+            continue;
+        };
         #[cfg(windows)]
         {
             let spec = rf_win::fastrecycle::VerifiedCopyFileSpec {
@@ -224,11 +241,14 @@ pub(crate) fn execute_verified_copy_undo(
                 file_index_low: s.file_index_low,
                 byte_len: s.byte_len,
                 mtime_100ns: s.mtime_100ns,
-                sha256: s.sha256,
+                sha256: expected_sha256,
             };
             let outcome = match recycle_override {
                 Some(f) => f(&spec),
-                None => rf_win::fastrecycle::recycle_verified_file_handle_bound(&spec),
+                None => session
+                    .as_mut()
+                    .expect("session initialized when override is None")
+                    .recycle_verified_file(&spec),
             };
             match outcome {
                 rf_win::fastrecycle::VerifiedRecycleOutcome::Recycled { .. } => recycled += 1,
@@ -242,6 +262,13 @@ pub(crate) fn execute_verified_copy_undo(
                 }
             }
         }
+        #[cfg(not(windows))]
+        let _ = expected_sha256;
+    }
+
+    #[cfg(windows)]
+    if let Some(sess) = session {
+        sess.finish();
     }
 
     for d in &dir_stamps {
@@ -262,6 +289,9 @@ pub(crate) fn execute_verified_copy_undo(
                     d.dst.clone(),
                     "directory is not empty (contains unrelated or preserved files)".to_string(),
                 ));
+                if retryable.iter().any(|r| r.dst.starts_with(&d.dst)) {
+                    retryable.push(d.clone());
+                }
             }
             rf_win::fastrecycle::VerifiedDirRemovalOutcome::ConflictPreserved(reason) => {
                 preserved.push((d.dst.clone(), reason));
@@ -291,6 +321,10 @@ pub fn partition_verified_copy_undo(stamps: &[CopiedItemStamp]) -> CopyUndoPlan 
             plan.skipped_modified.push(s.dst.clone());
             continue;
         }
+        let Some(exp_sha) = s.sha256 else {
+            plan.skipped_modified.push(s.dst.clone());
+            continue;
+        };
         #[cfg(windows)]
         {
             let mut f = match open_handle_for_stamp(&s.dst, false) {
@@ -301,12 +335,12 @@ pub fn partition_verified_copy_undo(stamps: &[CopiedItemStamp]) -> CopyUndoPlan 
                     continue;
                 }
             };
-            match file_info_and_optional_hash(&mut f, false, s.sha256.is_some()) {
+            match file_info_and_optional_hash(&mut f, false, true) {
                 Ok((id, byte_len, mtime_100ns, sha256))
                     if id == (s.volume_serial, s.file_index_high, s.file_index_low)
                         && byte_len == s.byte_len
                         && mtime_100ns == s.mtime_100ns
-                        && s.sha256.is_none_or(|exp| exp == sha256) =>
+                        && exp_sha == sha256 =>
                 {
                     plan.recycle_files.push(s.dst.clone());
                 }
@@ -487,6 +521,12 @@ pub fn push(op: UndoOp) {
     }
 }
 
+/// Records an operation produced by a Redo replay onto `STACK` without discarding the remaining
+/// `REDO` stack entries.
+pub fn push_preserving_redo(op: UndoOp) {
+    commit_transition(&STACK, op, true);
+}
+
 /// Pure testable helper (Codex A07): pushes `op` to `target` stack ONLY when `succeeded == true`.
 fn commit_transition(target: &Mutex<Vec<UndoOp>>, op: UndoOp, succeeded: bool) {
     if succeeded {
@@ -620,9 +660,22 @@ pub fn forget_organized(token: u64) -> bool {
 fn undo_op(op: UndoOp, cx: &mut App) {
     let redo_candidate =
         (!matches!(op, UndoOp::Created { .. } | UndoOp::CreatedAll { .. })).then(|| op.clone());
-    let push_redo_if_ok = move |ok: bool| {
+    let settle_simple_undo = move |ok: bool| {
         if let Some(ref c) = redo_candidate {
-            commit_transition(&REDO, c.clone(), ok);
+            if ok {
+                commit_transition(&REDO, c.clone(), true);
+            } else {
+                commit_transition(&STACK, c.clone(), true);
+            }
+        }
+    };
+    let push_redo_if_ok = {
+        let redo_only = (!matches!(op, UndoOp::Created { .. } | UndoOp::CreatedAll { .. }))
+            .then(|| op.clone());
+        move |ok: bool| {
+            if let Some(ref c) = redo_only {
+                commit_transition(&REDO, c.clone(), ok);
+            }
         }
     };
     match op {
@@ -635,7 +688,7 @@ fn undo_op(op: UndoOp, cx: &mut App) {
                 cx,
                 format!("{} {name}", t!("Geri alınıyor: yeniden adlandırma →")),
                 move |_| rf_win::fileops::rename(&to, &name),
-                Some(Box::new(move |ok, _| push_redo_if_ok(ok))),
+                Some(Box::new(move |ok, _| settle_simple_undo(ok))),
             );
         }
         UndoOp::BatchRenamed { dir, pairs } => {
@@ -652,7 +705,7 @@ fn undo_op(op: UndoOp, cx: &mut App) {
                     anyhow::ensure!(errs.is_empty(), "{}", errs.join("\n"));
                     Ok(true)
                 },
-                Some(Box::new(move |ok, _| push_redo_if_ok(ok))),
+                Some(Box::new(move |ok, _| settle_simple_undo(ok))),
             );
         }
         UndoOp::Created { path } => {
@@ -686,6 +739,32 @@ fn undo_op(op: UndoOp, cx: &mut App) {
             );
         }
         UndoOp::Copied { pairs, stamps } => {
+            // Fail closed: if copy pairs exist without verification stamps (e.g. a shell/network
+            // fallback that could not capture handles), refuse silent no-op `Ok(true)`.
+            if !pairs.is_empty() && stamps.is_empty() {
+                let msg = if crate::i18n::active().is_rtl() {
+                    format!(
+                        "تم تخطي التراجع التلقائي عن {} عنصر لأن بصمات التحقق غير متوفرة لحماية ملفاتك.",
+                        pairs.len()
+                    )
+                } else {
+                    format!(
+                        "Skipped automatic Copy Undo for {} item(s) because identity/SHA-256 verification stamps were unavailable.",
+                        pairs.len()
+                    )
+                };
+                if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+                    let _ = w.update(cx, |_, window, cx| {
+                        crate::prompt::notice(
+                            t!("Geri alma uyarısı").to_string(),
+                            msg,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+                return;
+            }
             let skipped_slot = std::sync::Arc::new(Mutex::new(Vec::<PathBuf>::new()));
             let skipped_ui = skipped_slot.clone();
             let title = format!(
@@ -814,6 +893,8 @@ fn undo_op(op: UndoOp, cx: &mut App) {
         }
         UndoOp::Recycled { pairs } => {
             let n = pairs.len();
+            let handled_retry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let handled_retry_done = handled_retry.clone();
             crate::status_center::start_with(
                 cx,
                 format!(
@@ -826,6 +907,19 @@ fn undo_op(op: UndoOp, cx: &mut App) {
                     let r = rf_win::recycle::restore_moved(&pairs, &|| {
                         cancel.load(std::sync::atomic::Ordering::Relaxed)
                     });
+                    if r.cancelled {
+                        let mut retry_pairs = r.taken;
+                        retry_pairs.extend(r.remaining);
+                        if !retry_pairs.is_empty() {
+                            commit_transition(
+                                &STACK,
+                                UndoOp::Recycled { pairs: retry_pairs },
+                                true,
+                            );
+                        }
+                        handled_retry.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(false);
+                    }
                     if !r.taken.is_empty() {
                         let wanted: Vec<String> = r
                             .taken
@@ -845,7 +939,11 @@ fn undo_op(op: UndoOp, cx: &mut App) {
                     );
                     Ok(true)
                 },
-                Some(Box::new(move |ok, _| push_redo_if_ok(ok))),
+                Some(Box::new(move |ok, _| {
+                    if ok || !handled_retry_done.load(std::sync::atomic::Ordering::Relaxed) {
+                        settle_simple_undo(ok);
+                    }
+                })),
             );
         }
         UndoOp::Flattened { dir, rec } => {
@@ -854,7 +952,7 @@ fn undo_op(op: UndoOp, cx: &mut App) {
                 cx,
                 format!("{} {name}", t!("Geri alınıyor: düzleştirme →")),
                 move |_| crate::ops::unflatten(&rec),
-                Some(Box::new(move |ok, _| push_redo_if_ok(ok))),
+                Some(Box::new(move |ok, _| settle_simple_undo(ok))),
             );
         }
         UndoOp::Organized { rec } => {
@@ -879,8 +977,12 @@ fn undo_op(op: UndoOp, cx: &mut App) {
 pub fn redo(cx: &mut App) {
     let Some(op) = REDO.lock().pop() else { return };
     let stack_candidate = op.clone();
-    let push_stack_if_ok = move |ok: bool| {
-        commit_transition(&STACK, stack_candidate.clone(), ok);
+    let settle_simple_redo = move |ok: bool| {
+        if ok {
+            commit_transition(&STACK, stack_candidate.clone(), true);
+        } else {
+            commit_transition(&REDO, stack_candidate.clone(), true);
+        }
     };
     match op {
         UndoOp::Renamed { from, to } => {
@@ -892,7 +994,7 @@ pub fn redo(cx: &mut App) {
                 cx,
                 format!("{} {name}", t!("Yineleniyor: yeniden adlandırma →")),
                 move |_| rf_win::fileops::rename(&from, &name),
-                Some(Box::new(move |ok, _| push_stack_if_ok(ok))),
+                Some(Box::new(move |ok, _| settle_simple_redo(ok))),
             );
         }
         UndoOp::BatchRenamed { dir, pairs } => {
@@ -905,14 +1007,13 @@ pub fn redo(cx: &mut App) {
                     anyhow::ensure!(errs.is_empty(), "{}", errs.join("\n"));
                     Ok(true)
                 },
-                Some(Box::new(move |ok, _| push_stack_if_ok(ok))),
+                Some(Box::new(move |ok, _| settle_simple_redo(ok))),
             );
         }
         UndoOp::Created { .. } | UndoOp::CreatedAll { .. } => {}
         UndoOp::Copied { pairs, stamps: _ } => {
-            // `transfer_ex_with_done(..., record = true, ...)` records fresh `UndoOp::Copied`
-            // stamps for the newly created files onto `STACK` automatically! Do NOT push stale
-            // recycled-file `stamps` onto `STACK`; only re-queue on `REDO` if any group fails.
+            // `transfer_ex_for_redo` records fresh `UndoOp::Copied` stamps onto `STACK` while
+            // preserving any remaining entries on `REDO`. Only re-queue on `REDO` if a group fails.
             let retry_op = UndoOp::Copied {
                 pairs: pairs.clone(),
                 stamps: Vec::new(),
@@ -929,12 +1030,11 @@ pub fn redo(cx: &mut App) {
             let agg = std::sync::Arc::new(Mutex::new((groups.len(), true, Some(retry_op))));
             for (dir, items) in groups {
                 let agg_cb = agg.clone();
-                crate::status_center::transfer_ex_with_done(
+                crate::status_center::transfer_ex_for_redo(
                     cx,
                     Transfer::Copy,
                     items,
                     dir,
-                    true,
                     Some(Box::new(move |ok, _| {
                         let mut g = agg_cb.lock();
                         if !ok {
@@ -981,19 +1081,16 @@ pub fn redo(cx: &mut App) {
             }
         }
         UndoOp::Recycled { pairs } => {
-            let full_op = UndoOp::Recycled {
+            let retry_op = UndoOp::Recycled {
                 pairs: pairs.clone(),
             };
-            let retry_op = full_op.clone();
-            crate::status_center::delete_ex_with_done(
+            // Re-recycling assigns brand-new `$R...` Recycle Bin slot names; record those fresh
+            // pairs directly onto `STACK` (preserving `REDO`) rather than pushing stale paths.
+            crate::status_center::delete_ex_for_redo(
                 cx,
                 pairs.into_iter().map(|(orig, _)| orig).collect(),
-                false,
-                false,
                 Some(Box::new(move |ok, _| {
-                    if ok {
-                        commit_transition(&STACK, full_op.clone(), true);
-                    } else {
+                    if !ok {
                         commit_transition(&REDO, retry_op.clone(), true);
                     }
                 })),
@@ -1005,7 +1102,7 @@ pub fn redo(cx: &mut App) {
                 cx,
                 format!("{} {name}", t!("Yineleniyor: düzleştirme →")),
                 move |_| crate::ops::reflatten(&rec),
-                Some(Box::new(move |ok, _| push_stack_if_ok(ok))),
+                Some(Box::new(move |ok, _| settle_simple_redo(ok))),
             );
         }
         UndoOp::Organized { rec } => {
@@ -1172,7 +1269,7 @@ mod tests {
 mod a07_a08_v3_tests {
     use super::*;
     use core::prelude::v1::test;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn a07_v3_multi_group_aggregator_preserves_retryable_on_second_group_failure() {
@@ -1375,6 +1472,17 @@ mod a07_a08_v3_tests {
             user_extra.is_file(),
             "extra user file untouched in large batch"
         );
+
+        // Missing SHA-256 stamp must fail closed (NEVER skip hash verification and recycle).
+        let no_hash_file = dir.join("missing_sha.txt");
+        std::fs::write(&no_hash_file, b"MUST-PRESERVE-NO-SHA").unwrap();
+        let mut bad_stamp = stamps_from_artifacts(&[make_art(&no_hash_file, false)]);
+        bad_stamp[0].sha256 = None;
+        let (r_nh, p_nh, _, _) =
+            execute_verified_copy_undo(&bad_stamp, &AtomicBool::new(false), None);
+        assert_eq!(r_nh, 0, "missing sha256 stamp must never recycle");
+        assert_eq!(p_nh.len(), 1);
+        assert!(no_hash_file.is_file());
 
         let _ = std::fs::remove_dir_all(&root);
     }

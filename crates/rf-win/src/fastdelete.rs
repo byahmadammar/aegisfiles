@@ -381,8 +381,8 @@ pub fn inspect_file_streams_of_handle(
     const MAX_STREAM_INFO_BYTES: usize = 4 << 20; // 4 MiB safety ceiling
 
     let mut cap: usize = 4096;
-    let buf_bytes = loop {
-        // Allocate `u64`-aligned backing buffer and pass as mutable bytes to kernel.
+    loop {
+        // Allocate `u64`-aligned backing buffer and borrow it directly as `&[u8]` without copying.
         let mut words = vec![0u64; cap.div_ceil(8)];
         let byte_len = words.len() * 8;
         let ok = unsafe {
@@ -394,11 +394,14 @@ pub fn inspect_file_streams_of_handle(
             )
         };
         if ok != 0 {
-            let mut bytes = Vec::with_capacity(byte_len);
-            for w in words {
-                bytes.extend_from_slice(&w.to_le_bytes());
-            }
-            break bytes;
+            let buf_bytes =
+                unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, byte_len) };
+            let (named_data, unsupported_raw) = parse_file_stream_info_buffer(buf_bytes)?;
+            return Ok(FileStreamInventory {
+                fs_supports_streams: true,
+                named_data,
+                unsupported_raw,
+            });
         }
         let err = windows::core::Error::from_thread();
         let win32 = (err.code().0 as u32) & 0xFFFF;
@@ -431,14 +434,28 @@ pub fn inspect_file_streams_of_handle(
             }
             _ => return Err(std::io::Error::from_raw_os_error(win32 as i32)),
         }
-    };
+    }
+}
 
-    let (named_data, unsupported_raw) = parse_file_stream_info_buffer(&buf_bytes)?;
-    Ok(FileStreamInventory {
-        fs_supports_streams: true,
-        named_data,
-        unsupported_raw,
-    })
+/// Queries the volume's `FILE_NAMED_STREAMS` (`0x0004_0000`) capability directly from an open
+/// handle so genuinely streamless filesystems (FAT32/exFAT) are distinguished from NTFS/ReFS
+/// volumes where `FileStreamInfo` unexpectedly failed.
+fn volume_supports_named_streams(file: &std::fs::File) -> Option<bool> {
+    use windows::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
+    let mut fs_flags = 0u32;
+    unsafe {
+        GetVolumeInformationByHandleW(
+            HANDLE(file.as_raw_handle()),
+            None,
+            None,
+            None,
+            Some(&mut fs_flags),
+            None,
+        )
+    }
+    .ok()?;
+    Some((fs_flags & FILE_NAMED_STREAMS) != 0)
 }
 
 pub(crate) fn build_stream_data_path(base_path: &Path, stream_name: &str) -> PathBuf {
@@ -511,8 +528,13 @@ pub(crate) fn verify_and_pin_named_streams(
         ));
     }
     // Fail closed on destructive source commit (`caller_holds_src_fcb_delete`) if the source
-    // filesystem cannot even report `FileStreamInfo` inventory assurance!
-    if caller_holds_src_fcb_delete && !src_inv.fs_supports_streams {
+    // volume advertises `FILE_NAMED_STREAMS` (or cannot be queried) yet `FileStreamInfo` failed.
+    // Genuinely streamless volumes (FAT32/exFAT, `FILE_NAMED_STREAMS == 0`) have no named streams
+    // to lose, so cross-volume Moves from removable drives succeed safely.
+    if caller_holds_src_fcb_delete
+        && !src_inv.fs_supports_streams
+        && volume_supports_named_streams(src_file) != Some(false)
+    {
         return Err(format!(
             "source filesystem for '{}' cannot provide FileStreamInfo inventory assurance for destructive delete",
             src_path.display()
@@ -863,13 +885,17 @@ impl CleanupReport {
 }
 
 /// Compare two open handles byte-for-byte from offset 0 (`dst_file` may be opened with
-/// `FILE_FLAG_NO_BUFFERING`, so `bb` is 4096-byte page-aligned).
+/// `FILE_FLAG_NO_BUFFERING`, so `bb` is 4096-byte page-aligned and sized to the file).
 fn same_locked_file_bytes(
     src_file: &mut std::fs::File,
     dst_file: &mut std::fs::File,
+    expected_size: u64,
 ) -> std::io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
     const CHUNK: usize = 1 << 20;
+    let chunk = (expected_size.min(CHUNK as u64) as usize)
+        .next_multiple_of(4096)
+        .clamp(4096, CHUNK);
 
     struct Aligned(*mut u8, std::alloc::Layout);
     impl Drop for Aligned {
@@ -881,8 +907,8 @@ fn same_locked_file_bytes(
     src_file.seek(SeekFrom::Start(0))?;
     dst_file.seek(SeekFrom::Start(0))?;
 
-    let layout = std::alloc::Layout::from_size_align(CHUNK, 4096)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let layout = std::alloc::Layout::from_size_align(chunk, 4096)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     let ptr = unsafe { std::alloc::alloc(layout) };
     if ptr.is_null() {
         return Err(std::io::Error::new(
@@ -891,8 +917,8 @@ fn same_locked_file_bytes(
         ));
     }
     let _guard = Aligned(ptr, layout);
-    let bb = unsafe { std::slice::from_raw_parts_mut(ptr, CHUNK) };
-    let mut ba = vec![0u8; CHUNK];
+    let bb = unsafe { std::slice::from_raw_parts_mut(ptr, chunk) };
+    let mut ba = vec![0u8; chunk];
 
     loop {
         let n = dst_file.read(bb)?;
@@ -1077,7 +1103,7 @@ fn remove_verified_file_handle(
         };
     }
 
-    match same_locked_file_bytes(&mut file, &mut dst_file) {
+    match same_locked_file_bytes(&mut file, &mut dst_file, actual.size) {
         Ok(true) => {}
         Ok(false) => {
             return FileCleanupOutcome::SkippedChangedIdentity {
@@ -1147,8 +1173,12 @@ fn remove_verified_file_handle(
         }
     };
     if readonly && can_write_attrs {
-        let cleared =
-            (info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY.0).max(FILE_ATTRIBUTE_NORMAL.0);
+        let raw_cleared = info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY.0;
+        let cleared = if raw_cleared == 0 {
+            FILE_ATTRIBUTE_NORMAL.0
+        } else {
+            raw_cleared
+        };
         let basic = FILE_BASIC_INFO {
             CreationTime: 0,
             LastAccessTime: 0,
@@ -1531,30 +1561,82 @@ fn remove_file(p: &Path) -> std::io::Result<()> {
 
 /// A folder entry: links / junctions to folders are removed with `remove_dir` (the link only).
 fn remove_link_or_dir(p: &Path) -> std::io::Result<()> {
-    std::fs::remove_dir(p).or_else(|e| {
-        // a read-only folder can't be removed either
-        let mut perm = std::fs::symlink_metadata(p)?.permissions();
-        if !perm.readonly() {
-            return Err(e);
+    match std::fs::remove_dir(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // a read-only folder can't be removed either; only clear READONLY on PermissionDenied
+            // and restore it if removal still fails (e.g. non-empty or ACL-denied).
+            let mut perm = std::fs::symlink_metadata(p)?.permissions();
+            if !perm.readonly() {
+                return Err(e);
+            }
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            std::fs::set_permissions(p, perm.clone())?;
+            if let Err(e2) = std::fs::remove_dir(p) {
+                perm.set_readonly(true);
+                let _ = std::fs::set_permissions(p, perm);
+                return Err(e2);
+            }
+            Ok(())
         }
-        #[allow(clippy::permissions_set_readonly_false)]
-        perm.set_readonly(false);
-        std::fs::set_permissions(p, perm)?;
-        std::fs::remove_dir(p)
-    })
+        r => r,
+    }
+}
+
+/// Opens `dir` without following reparse points to verify it is still a real directory right before
+/// enumerating its children, preventing a concurrent symlink/junction swap from redirecting delete.
+fn verify_non_reparse_dir_open(dir: &Path) -> std::io::Result<std::fs::File> {
+    let f = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES_RIGHT | FILE_LIST_DIRECTORY_RIGHT)
+        .share_mode(1 | 2)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS_RAW | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory became a reparse point or non-directory during walk",
+        ));
+    }
+    Ok(f)
+}
+
+fn wait_if_paused(tracker: &Tracker) -> bool {
+    while tracker.paused.load(Ordering::Relaxed) && !tracker.cancel.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    tracker.cancel.load(Ordering::Relaxed)
 }
 
 /// Walks `root` without following links: files (including links to files), folder links,
 /// and real folders in walk order (parents before children).
 fn walk(
     root: &Path,
+    tracker: &Tracker,
     files: &mut Vec<PathBuf>,
     links: &mut Vec<PathBuf>,
     dirs: &mut Vec<PathBuf>,
 ) -> std::io::Result<()> {
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
+        if wait_if_paused(tracker) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        let _pinned = verify_non_reparse_dir_open(&d)?;
         for e in std::fs::read_dir(&d)? {
+            if wait_if_paused(tracker) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "cancelled",
+                ));
+            }
             let e = e?;
             let m = e.metadata()?;
             let p = e.path();
@@ -1709,6 +1791,9 @@ fn delete_inner(
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut to_shell = Vec::new();
     for p in paths {
+        if wait_if_paused(&tracker) {
+            return Ok(false);
+        }
         let m = match std::fs::symlink_metadata(p) {
             Ok(m) => m,
             // with no shell to hand it to, an item that is already gone is simply done
@@ -1726,10 +1811,14 @@ fn delete_inner(
             }
         } else if m.is_dir() {
             let (mut f, mut l, mut d) = (Vec::new(), Vec::new(), Vec::new());
-            if walk(p, &mut f, &mut l, &mut d).is_err() {
-                // can't list it all (access denied somewhere): the shell handles the whole item
-                to_shell.push(p.clone());
-                continue;
+            match walk(p, &tracker, &mut f, &mut l, &mut d) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(false),
+                Err(_) => {
+                    // can't list it all (access denied or reparse swap somewhere): the shell handles the whole item
+                    to_shell.push(p.clone());
+                    continue;
+                }
+                Ok(()) => {}
             }
             files.extend(f);
             links.extend(l);
@@ -1748,7 +1837,7 @@ fn delete_inner(
     std::thread::scope(|s| {
         for _ in 0..threads.clamp(1, files.len().max(1)) {
             s.spawn(|| {
-                while !tracker.cancel.load(Ordering::Relaxed) {
+                while !wait_if_paused(&tracker) {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(f) = files.get(i) else { return };
                     if let Err(e) = remove_file(f) {
@@ -1766,6 +1855,9 @@ fn delete_inner(
         return Ok(false);
     }
     for l in &links {
+        if wait_if_paused(&tracker) {
+            return Ok(false);
+        }
         if let Err(e) = remove_link_or_dir(l) {
             log::info!("fastdelete: link {} ({e})", l.display());
         }
@@ -1773,6 +1865,9 @@ fn delete_inner(
     }
     // deepest first: walk order puts parents before their children
     for d in dirs.iter().rev() {
+        if wait_if_paused(&tracker) {
+            return Ok(false);
+        }
         if let Err(e) = remove_link_or_dir(d) {
             log::info!("fastdelete: dir {} ({e})", d.display());
         }

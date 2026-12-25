@@ -1174,7 +1174,7 @@ pub fn transfer_then(
     dest: std::path::PathBuf,
     after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static,
 ) {
-    transfer_inner(cx, kind, sources, dest, true, Some(Box::new(after)), None);
+    transfer_inner(cx, kind, sources, dest, true, false, Some(Box::new(after)), None);
 }
 
 /// Pastes the clipboard's VIRTUAL files into `dest`: files that exist only in the program that copied them, which hands their bytes
@@ -1374,7 +1374,7 @@ pub fn transfer_ex(
     dest: std::path::PathBuf,
     record: bool,
 ) {
-    transfer_inner(cx, kind, sources, dest, record, None, None);
+    transfer_inner(cx, kind, sources, dest, record, false, None, None);
 }
 
 pub fn transfer_ex_with_done(
@@ -1385,7 +1385,19 @@ pub fn transfer_ex_with_done(
     record: bool,
     done_cb: Option<OnDone>,
 ) {
-    transfer_inner(cx, kind, sources, dest, record, None, done_cb);
+    transfer_inner(cx, kind, sources, dest, record, false, None, done_cb);
+}
+
+/// Like [`transfer_ex_with_done`] with `record = true`, but preserves any remaining entries on the
+/// `REDO` stack when pushing the fresh `UndoOp` onto `STACK` (used by Copy Redo).
+pub fn transfer_ex_for_redo(
+    cx: &mut App,
+    kind: Transfer,
+    sources: Vec<std::path::PathBuf>,
+    dest: std::path::PathBuf,
+    done_cb: Option<OnDone>,
+) {
+    transfer_inner(cx, kind, sources, dest, true, true, None, done_cb);
 }
 
 pub(crate) fn phase_from_done_result(r: Result<bool, String>) -> OpPhase {
@@ -1445,6 +1457,7 @@ pub fn undo_move_group_with_done(
             sources,
             dest,
             false,
+            false,
             None,
             Some(make_undo_post_pairs(expected)),
             true,
@@ -1453,13 +1466,14 @@ pub fn undo_move_group_with_done(
     });
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn transfer_inner(
     cx: &mut App,
     kind: Transfer,
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
     record: bool,
+    preserve_redo: bool,
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
     done_cb: Option<OnDone>,
 ) {
@@ -1468,12 +1482,32 @@ fn transfer_inner(
         cx.defer(move |cx| {
             crate::workspace::release_paths(&sources, cx);
             transfer_now_with_post_opts(
-                cx, kind, sources, dest, record, after, None, false, done_cb,
+                cx,
+                kind,
+                sources,
+                dest,
+                record,
+                preserve_redo,
+                after,
+                None,
+                false,
+                done_cb,
             );
         });
         return;
     }
-    transfer_now_with_post_opts(cx, kind, sources, dest, record, after, None, false, done_cb);
+    transfer_now_with_post_opts(
+        cx,
+        kind,
+        sources,
+        dest,
+        record,
+        preserve_redo,
+        after,
+        None,
+        false,
+        done_cb,
+    );
 }
 
 /// Entries of an archive into the folder `dest`: extracted (only those entries) with progress, then copied into place. WHY
@@ -1521,7 +1555,9 @@ fn transfer_now(
     record: bool,
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
 ) {
-    transfer_now_with_post_opts(cx, kind, sources, dest, record, after, None, false, None);
+    transfer_now_with_post_opts(
+        cx, kind, sources, dest, record, false, after, None, false, None,
+    );
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -1531,6 +1567,7 @@ fn transfer_now_with_post_opts(
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
     record: bool,
+    preserve_redo: bool,
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
     post_pairs: Option<PostPairs>,
     non_clobbering_collisions: bool,
@@ -1671,7 +1708,7 @@ fn transfer_now_with_post_opts(
             );
             let _arriving = Arriving::bringing(&dest, &sources);
             noted.note(kind, &sources, &dest);
-            let r = execute_tracked_transfer_worker(
+            let r = execute_tracked_transfer_worker_inner(
                 kind,
                 &sources,
                 &top,
@@ -1679,6 +1716,7 @@ fn transfer_now_with_post_opts(
                 verify,
                 limit,
                 record,
+                preserve_redo,
                 non_clobbering_collisions,
                 &t,
                 &landed,
@@ -1710,6 +1748,41 @@ pub(crate) fn execute_tracked_transfer_worker(
     verify: rf_win::fastcopy::Verify,
     limit: u64,
     record: bool,
+    non_clobbering_collisions: bool,
+    t: &Arc<Tracker>,
+    landed: &Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
+    marker: &Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    post_pairs: Option<PostPairs>,
+    is_same_vol: impl Fn(&Path, &Path) -> bool,
+) -> anyhow::Result<bool> {
+    execute_tracked_transfer_worker_inner(
+        kind,
+        sources,
+        top,
+        fast,
+        verify,
+        limit,
+        record,
+        false,
+        non_clobbering_collisions,
+        t,
+        landed,
+        marker,
+        post_pairs,
+        is_same_vol,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_tracked_transfer_worker_inner(
+    kind: Transfer,
+    sources: &[std::path::PathBuf],
+    top: &Path,
+    fast: bool,
+    verify: rf_win::fastcopy::Verify,
+    limit: u64,
+    record: bool,
+    preserve_redo: bool,
     non_clobbering_collisions: bool,
     t: &Arc<Tracker>,
     landed: &Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
@@ -1781,7 +1854,11 @@ pub(crate) fn execute_tracked_transfer_worker(
         } else {
             crate::undo::UndoOp::Transferred { kind, pairs }
         };
-        crate::undo::push(op);
+        if preserve_redo {
+            crate::undo::push_preserving_redo(op);
+        } else {
+            crate::undo::push(op);
+        }
     }
     match (r, post_res) {
         (res, Ok(())) => res,
@@ -3180,7 +3257,20 @@ pub fn delete_ex_with_done(
     // every window
     cx.defer(move |cx| {
         crate::workspace::release_paths(&paths, cx);
-        delete_now(cx, paths, permanent, record, done_cb);
+        delete_now(cx, paths, permanent, record, false, done_cb);
+    });
+}
+
+/// Re-recycles items for Redo, recording the fresh `(original, $R...)` Recycle Bin paths onto
+/// `STACK` without discarding any remaining entries on `REDO`.
+pub fn delete_ex_for_redo(
+    cx: &mut App,
+    paths: Vec<std::path::PathBuf>,
+    done_cb: Option<OnDone>,
+) {
+    cx.defer(move |cx| {
+        crate::workspace::release_paths(&paths, cx);
+        delete_now(cx, paths, false, true, true, done_cb);
     });
 }
 
@@ -3189,6 +3279,7 @@ fn delete_now(
     paths: Vec<std::path::PathBuf>,
     permanent: bool,
     record: bool,
+    preserve_redo: bool,
     done_cb: Option<OnDone>,
 ) {
     // a pinned folder that is deleted leaves the sidebar (its question was answered before this)
@@ -3262,7 +3353,12 @@ fn delete_now(
             let pairs = t.results.lock().unwrap().clone();
             if record && !permanent && !pairs.is_empty() {
                 *marker.lock().unwrap() = pairs.first().map(|(_, bin)| bin.clone());
-                crate::undo::push(crate::undo::UndoOp::Recycled { pairs });
+                let op = crate::undo::UndoOp::Recycled { pairs };
+                if preserve_redo {
+                    crate::undo::push_preserving_redo(op);
+                } else {
+                    crate::undo::push(op);
+                }
             }
             r
         },
