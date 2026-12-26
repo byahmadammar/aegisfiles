@@ -4475,26 +4475,69 @@ mod tests {
             "unexpected SID: {current_sid}"
         );
 
-        // 5a. Attribute-only file (`inheritance:r`, grant ONLY `(RA,RC,DE)` — `symlink_metadata` succeeds, `FILE_READ_DATA` fails!)
+        // 5a. Attribute-only file (protected DACL granting ONLY `(RA,RC,DE)` to `current_sid` —
+        // `symlink_metadata` succeeds, `FILE_READ_DATA` fails). Strip explicit well-known group
+        // grants (such as `BUILTIN\Administrators` materialized on elevated Windows CI runners)
+        // and apply `/inheritance:r` last so `D:P` stays protected.
         let attr_only_file = scope_root.join("attr_only.txt");
         std::fs::write(&attr_only_file, b"ATTRIBUTE-ONLY-PAYLOAD").unwrap();
-        let ic_attr = std::process::Command::new("icacls")
+        let ic_attr_reset = std::process::Command::new("icacls")
+            .arg(&attr_only_file)
+            .args(["/reset"])
+            .output()
+            .unwrap();
+        assert!(
+            ic_attr_reset.status.success(),
+            "icacls attr_only /reset failed: {}",
+            String::from_utf8_lossy(&ic_attr_reset.stderr)
+        );
+        let ic_attr_grant = std::process::Command::new("icacls")
             .arg(&attr_only_file)
             .args([
-                "/inheritance:r",
+                "/remove:g",
+                "*S-1-5-32-544",
+                "/remove:g",
+                "*S-1-5-32-545",
+                "/remove:g",
+                "*S-1-5-11",
+                "/remove:g",
+                "*S-1-1-0",
+                "/remove:g",
+                "*S-1-5-18",
                 "/grant:r",
                 &format!("*{current_sid}:(RA,RC,DE)"),
             ])
             .output()
             .unwrap();
         assert!(
-            ic_attr.status.success(),
-            "icacls attr_only failed: {}",
-            String::from_utf8_lossy(&ic_attr.stderr)
+            ic_attr_grant.status.success(),
+            "icacls attr_only grant failed: {}",
+            String::from_utf8_lossy(&ic_attr_grant.stderr)
+        );
+        let ic_attr_inh = std::process::Command::new("icacls")
+            .arg(&attr_only_file)
+            .args(["/inheritance:r"])
+            .output()
+            .unwrap();
+        assert!(
+            ic_attr_inh.status.success(),
+            "icacls attr_only /inheritance:r failed: {}",
+            String::from_utf8_lossy(&ic_attr_inh.stderr)
         );
         assert!(
             std::fs::symlink_metadata(&attr_only_file).is_ok(),
             "fixture sanity: symlink_metadata still succeeds with (RA)"
+        );
+        assert!(
+            std::fs::File::open(&attr_only_file).is_err(),
+            "fixture sanity: FILE_READ_DATA must be denied by (RA,RC,DE)-only ACL (icacls: {})",
+            String::from_utf8_lossy(
+                &std::process::Command::new("icacls")
+                    .arg(&attr_only_file)
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
         );
         assert!(
             validate_and_build_hit_scoped(
