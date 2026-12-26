@@ -503,6 +503,15 @@ async fn connect(u: &SftpUrl) -> std::io::Result<Conn> {
         (Ok(_), KeyCheck::NotYet) => return Err(fail(crate::tr::tr("SFTP connection"))),
     };
     let user = u.user_name();
+    struct ClearPendingPassword(String);
+    impl Drop for ClearPendingPassword {
+        fn drop(&mut self) {
+            passwords().lock().unwrap().remove(&self.0);
+        }
+    }
+    // Always scrub any queued password for `target` once authentication runs (including when SSH
+    // keys succeed or the server rejects password auth), so credentials never linger in memory.
+    let _clear_pw = ClearPendingPassword(target.clone());
     let signed = sign_in(&mut handle, &user).await;
     if !signed.done {
         // A server that does not take a password (one that takes only keys) is not asked for one that cannot work: it says so
@@ -1011,22 +1020,23 @@ pub fn move_into(urls: &[String], dir_url: &str) -> std::io::Result<()> {
                         crate::tr::tr("a folder cannot go into itself"),
                     ));
                 }
-                if sftp.symlink_metadata(to.as_str()).await.is_ok() {
-                    return Err(sftp_error(
-                        "SFTP move",
-                        &to,
-                        crate::tr::tr("already exists"),
-                    ));
+                match sftp.symlink_metadata(to.as_str()).await {
+                    Ok(_) => {
+                        return Err(sftp_error(
+                            "SFTP move",
+                            &to,
+                            crate::tr::tr("already exists"),
+                        ));
+                    }
+                    Err(russh_sftp::client::error::Error::Status(s))
+                        if s.status_code == russh_sftp::protocol::StatusCode::NoSuchFile => {}
+                    Err(e) => return Err(sftp_error("SFTP move", &to, e)),
                 }
-                if !sftp
-                    .posix_rename(path.as_str(), to.as_str())
+                // Use non-clobbering SFTP v3 `SSH_FXP_RENAME` instead of `posix-rename` so a
+                // concurrent file created at `to` after the metadata check can never be replaced.
+                sftp.rename(path.as_str(), to.as_str())
                     .await
-                    .map_err(|e| sftp_error("SFTP move", &path, e))?
-                {
-                    sftp.rename(path.as_str(), to.as_str())
-                        .await
-                        .map_err(|e| sftp_error("SFTP move", &path, e))?;
-                }
+                    .map_err(|e| sftp_error("SFTP move", &path, e))?;
                 Ok(())
             };
             if let Err(e) = moved.await {
@@ -1219,34 +1229,31 @@ async fn fetch(
 ) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt;
     if !is_dir {
-        let created_new = !allow_overwrite_root || depth > 0;
-        if !created_new {
+        let allow_replace = allow_overwrite_root && depth == 0;
+        if allow_replace {
             reject_non_regular_dest(local)?;
+        } else if local.symlink_metadata().is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{}: already exists", local.display()),
+            ));
         }
         let mut from = sftp
             .open(path.as_str())
             .await
             .map_err(|e| sftp_error("SFTP download", &path, e))?;
-        // Use atomic `create_new` directly for `download_checked` & nested items, or stage into a
-        // unique `create_new` sibling file + atomic rename when `download` may refresh a regular
-        // cached file — never following symlinks and always cleaning up partial files on error.
-        let (mut to, write_target, staged) = if created_new {
-            if depth == 0
-                && let Some(parent) = local.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            (std::fs::File::create_new(local)?, local.to_path_buf(), false)
-        } else {
-            let parent = local
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
+        // Always stage into a unique CSPRNG `create_new` sibling file so partial downloads never
+        // corrupt or expose half-written targets, and publish atomically on completion (`rename`
+        // after re-verifying non-symlink/regular target when `allow_replace`, or `rename_no_replace`
+        // for `download_checked` and nested tree entries).
+        let parent = local
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if depth == 0 {
             std::fs::create_dir_all(parent)?;
-            let (f, stage_path) = rf_core::sec::create_unique_temp_file(parent, ".rf-sftp-dl")?;
-            (f, stage_path, true)
-        };
+        }
+        let (mut to, write_target) = rf_core::sec::create_unique_temp_file(parent, ".rf-sftp-dl")?;
         let mut buf = vec![0u8; 256 * 1024];
         let copy_res: std::io::Result<()> = async {
             loop {
@@ -1268,17 +1275,16 @@ async fn fetch(
             let _ = std::fs::remove_file(&write_target);
             return Err(e);
         }
-        if staged {
-            if let Err(e) = reject_non_regular_dest(local) {
-                let _ = std::fs::remove_file(&write_target);
-                return Err(e);
-            }
-            if let Err(e) = std::fs::rename(&write_target, local) {
-                let _ = std::fs::remove_file(&write_target);
-                return Err(e);
-            }
-            let _ = rf_core::sec::sync_parent_dir(local);
+        let pub_res = if allow_replace {
+            reject_non_regular_dest(local).and_then(|()| std::fs::rename(&write_target, local))
+        } else {
+            crate::fileops::rename_no_replace(&write_target, local)
+        };
+        if let Err(e) = pub_res {
+            let _ = std::fs::remove_file(&write_target);
+            return Err(e);
         }
+        let _ = rf_core::sec::sync_parent_dir(local);
         return Ok(());
     }
     if depth > 64 {
@@ -1606,6 +1612,22 @@ fn local_name(local: &Path) -> std::io::Result<String> {
     Ok(name)
 }
 
+fn is_local_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 async fn put_tree(
     sftp: &SftpSession,
     local: &Path,
@@ -1613,10 +1635,13 @@ async fn put_tree(
     depth: u32,
 ) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(local)?;
-    if meta.file_type().is_symlink() {
+    if is_local_reparse_or_symlink(&meta) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("refusing to upload symlink: {}", local.display()),
+            format!(
+                "refusing to upload symlink or reparse point '{}'",
+                local.display()
+            ),
         ));
     }
     if !meta.is_dir() {
@@ -1644,6 +1669,16 @@ async fn put(sftp: &SftpSession, local: &Path, remote: String) -> std::io::Resul
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "cannot upload a file onto SFTP root '/'",
+        ));
+    }
+    let lmeta = std::fs::symlink_metadata(local)?;
+    if is_local_reparse_or_symlink(&lmeta) || !lmeta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to upload symlink or non-regular file '{}'",
+                local.display()
+            ),
         ));
     }
     let (parent, leaf) = match remote.rsplit_once('/') {
@@ -2036,6 +2071,25 @@ mod tests {
             (0, 0),
             "a folder's own size is the server's block, not what it holds"
         );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn on_linux_every_name_that_stays_in_the_folder_comes_down() {
+        let mut taken = std::collections::HashSet::new();
+        for ok in [
+            "CON",
+            "aux.txt",
+            "trailing.",
+            "what?.txt",
+            "File.txt",
+            "file.txt",
+        ] {
+            assert!(comes_down(ok, &mut taken), "{ok}");
+        }
+        for bad in ["", "..", "a/b", "x\0y"] {
+            assert!(!comes_down(bad, &mut taken), "{bad:?}");
+        }
     }
 
     #[test]

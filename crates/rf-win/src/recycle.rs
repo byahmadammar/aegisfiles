@@ -257,6 +257,10 @@ pub struct Restored {
     pub gone: usize,
     /// Their old place is taken: left in the bin for the shell's restore, which asks what to do (original, item in the bin).
     pub taken: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    /// Stopped early because the caller requested cancellation.
+    pub cancelled: bool,
+    /// Pairs not yet attempted when cancelled (kept so Undo can re-queue them).
+    pub remaining: Vec<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 /// Puts items the app itself deleted back where they were, by moving each one's `$R` entry back to its old path and removing the
@@ -269,9 +273,12 @@ pub fn restore_moved(
     pairs: &[(std::path::PathBuf, std::path::PathBuf)],
     cancel: &dyn Fn() -> bool,
 ) -> Restored {
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
     let mut out = Restored::default();
-    for (orig, bin) in pairs {
+    for (idx, (orig, bin)) in pairs.iter().enumerate() {
         if cancel() {
+            out.cancelled = true;
+            out.remaining.extend_from_slice(&pairs[idx..]);
             break;
         }
         if std::fs::symlink_metadata(bin).is_err() {
@@ -285,14 +292,24 @@ pub fn restore_moved(
         if let Some(dir) = orig.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        match std::fs::rename(bin, orig) {
+        let from = crate::wide::long_path(bin);
+        let to = crate::wide::long_path(orig);
+        // Non-replacing Win32 move (MOVE_FILE_FLAGS(0)) closes the TOCTOU window where an
+        // unrelated file is created at `orig` between the existence probe and rename.
+        match unsafe {
+            MoveFileExW(
+                PCWSTR(from.as_ptr()),
+                PCWSTR(to.as_ptr()),
+                MOVE_FILE_FLAGS(0),
+            )
+        } {
             Ok(()) => {
                 out.done += 1;
                 if let Some(info) = info_record_of(bin) {
                     let _ = std::fs::remove_file(info);
                 }
             }
-            // (another volume, a lock: the shell's restore may still manage it)
+            // (already exists, another volume, or a lock: the shell's restore may still manage it)
             Err(e) => {
                 log::warn!("restore {}: {e}", orig.display());
                 out.taken.push((orig.clone(), bin.clone()));
@@ -1144,13 +1161,20 @@ mod tests {
             b"new c",
             "a taken place is left alone"
         );
-        // cancelled before the first item: nothing moves
+        // cancelled before the first item: nothing moves, and remaining pairs stay retryable
         std::fs::write(bin.join("$RE5.txt"), b"e").unwrap();
-        let r = restore_moved(
-            &[(root.join("here").join("e.txt"), bin.join("$RE5.txt"))],
-            &|| true,
+        let cancelled_pair = (root.join("here").join("e.txt"), bin.join("$RE5.txt"));
+        let r = restore_moved(std::slice::from_ref(&cancelled_pair), &|| true);
+        assert_eq!(
+            r,
+            Restored {
+                done: 0,
+                gone: 0,
+                taken: Vec::new(),
+                cancelled: true,
+                remaining: vec![cancelled_pair],
+            }
         );
-        assert_eq!(r, Restored::default());
         let _ = std::fs::remove_dir_all(&root);
     }
 

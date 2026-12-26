@@ -187,14 +187,30 @@ pub(crate) fn open_local_regular_file(path: &Path) -> std::io::Result<std::fs::F
     }
     #[cfg(not(windows))]
     {
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let lmeta = std::fs::symlink_metadata(path)?;
+        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "refusing to upload non-regular file / symlink",
+                "refusing to upload symlink or non-regular file",
             ));
         }
         let f = std::fs::File::open(path)?;
+        let fmeta = f.metadata()?;
+        if !fmeta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "opened path is not a regular file",
+            ));
+        }
+        #[cfg(unix)]
+        if (lmeta.dev(), lmeta.ino()) != (fmeta.dev(), fmeta.ino()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "source path changed identity between symlink check and open",
+            ));
+        }
         let _ = local_handle_stamp(&f)?;
         Ok(f)
     }
@@ -1040,6 +1056,16 @@ mod tests {
         assert_eq!(
             redact_remote_url("user:p@ss:123@host.example:21/path"),
             "host.example:21/path"
+        );
+        assert_eq!(
+            redact_remote_url(
+                "copy ftp://alice:s3cr3t@h1:21/a to sftp://bob:p@ss@h2:22/b failed"
+            ),
+            "copy ftp://h1:21/a to sftp://h2:22/b failed"
+        );
+        assert_eq!(
+            redact_remote_url("alice:secret@host.example:21 connection refused"),
+            "host.example:21 connection refused"
         );
     }
 

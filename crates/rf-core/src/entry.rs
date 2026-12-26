@@ -173,8 +173,13 @@ struct Query {
 
 enum Cond {
     Regex(regex::Regex),
-    /// `*` / `?` patterns, folded.
-    Patterns(Vec<String>),
+    /// `*` / `?` patterns, pre-folded once (ASCII byte fast-path + pre-collected Unicode chars).
+    Patterns {
+        raw: Vec<String>,
+        chars: Vec<Vec<char>>,
+        all_ascii: bool,
+        match_all: bool,
+    },
     /// Folded: see [`contains_folded`].
     Text(String),
 }
@@ -193,12 +198,22 @@ impl Query {
         });
         let cond = |p: &str| match regex_query(p) {
             Some(re) => Cond::Regex(re),
-            None if p.contains(['*', '?']) => Cond::Patterns(
-                p.split(';')
+            None if p.contains(['*', '?']) => {
+                let raw: Vec<String> = p
+                    .split(';')
                     .map(|p| fold_case(p.trim()))
                     .filter(|p| !p.is_empty())
-                    .collect(),
-            ),
+                    .collect();
+                let match_all = raw.iter().any(|p| p == "*" || p == "*.*");
+                let all_ascii = raw.iter().all(|p| p.is_ascii());
+                let chars = raw.iter().map(|p| p.chars().collect()).collect();
+                Cond::Patterns {
+                    raw,
+                    chars,
+                    all_ascii,
+                    match_all,
+                }
+            }
             // (folded once here, not once per name)
             None => Cond::Text(fold_case(p)),
         };
@@ -224,7 +239,12 @@ impl Query {
         self.conds.is_empty()
             || self.conds.iter().any(|c| match c {
                 Cond::Regex(re) => re.is_match(name),
-                Cond::Patterns(p) => matches_folded(p, name),
+                Cond::Patterns {
+                    raw,
+                    chars,
+                    all_ascii,
+                    match_all,
+                } => matches_folded_compiled(raw, chars, *all_ascii, *match_all, name),
                 Cond::Text(t) => contains_folded(name, t),
             })
     }
@@ -244,20 +264,37 @@ fn with_query<R>(query: &str, f: impl FnOnce(&Query) -> R) -> R {
     })
 }
 
-/// [`matches_patterns`] with the patterns folded beforehand.
-fn matches_folded(patterns: &[String], name: &str) -> bool {
-    if patterns.iter().any(|p| p == "*" || p == "*.*") {
+/// [`matches_patterns`] with the patterns folded and char-collected beforehand, reusing thread-local
+/// scratch buffers so glob filtering over 100,000+ non-ASCII names allocates zero heap memory.
+fn matches_folded_compiled(
+    raw: &[String],
+    patterns_chars: &[Vec<char>],
+    all_ascii: bool,
+    match_all: bool,
+    name: &str,
+) -> bool {
+    if match_all {
         return true;
     }
-    if name.is_ascii() && patterns.iter().all(|p| p.is_ascii()) {
-        return patterns
+    if name.is_ascii() && all_ascii {
+        return raw
             .iter()
             .any(|p| glob_ascii(p.as_bytes(), name.as_bytes()));
     }
-    let name: Vec<char> = fold_case(name).chars().collect();
-    patterns
-        .iter()
-        .any(|p| glob(&p.chars().collect::<Vec<_>>(), &name))
+    thread_local! {
+        static FOLD_BUF: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+        static CHAR_BUF: std::cell::RefCell<Vec<char>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    FOLD_BUF.with(|fbuf| {
+        CHAR_BUF.with(|cbuf| {
+            let mut folded = fbuf.borrow_mut();
+            fold_case_into(name, &mut folded);
+            let mut chars = cbuf.borrow_mut();
+            chars.clear();
+            chars.extend(folded.chars());
+            patterns_chars.iter().any(|p| glob(p, &chars))
+        })
+    })
 }
 
 /// [`glob`] on an ASCII name against a lowercase ASCII pattern, without case.
@@ -419,21 +456,22 @@ pub fn fold_case(s: &str) -> String {
     out
 }
 
-/// [`fold_case`] into `out` (its old text goes), for a caller that folds many names with one buffer.
-pub fn fold_case_into(s: &str, out: &mut String) {
+/// Composes NFD text to NFC on demand, borrowing unchanged ASCII or already-NFC strings without allocation.
+pub fn nfc_cow(s: &str) -> std::borrow::Cow<'_, str> {
     use unicode_normalization::{IsNormalized, UnicodeNormalization as _, is_nfc_quick};
-    out.clear();
-    // (plain ASCII, and a name already composed, which nearly every name made on Windows is, skip the composing: this runs for
-    // every name a filter or a pattern looks at)
-    if s.is_ascii() {
-        out.push_str(s);
-        out.make_ascii_lowercase();
-        return;
+    if s.is_ascii() || is_nfc_quick(s.chars()) == IsNormalized::Yes {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(s.nfc().collect())
     }
-    // Strip invisibles/harakat/tatweel and decompose Arabic Presentation Forms before NFC so
-    // intervening marks or contextual ligatures cannot block NFD->NFC composition (e.g. `ا` +
-    // fatha/tatweel/ZWSP + `\u{0654}` still composes to `أ`, and `ﻷ` composes to `لأ`).
-    let precleaned: std::borrow::Cow<str> = if s.chars().any(|c| {
+}
+
+/// Strips invisible BiDi/zero-width controls and pre-NFC Arabic marks and decomposes Arabic
+/// Presentation Forms before NFC composition so intervening marks or contextual ligatures cannot
+/// block NFD->NFC composition (e.g. `ا` + fatha/tatweel/ZWSP + `\u{0654}` still composes to `أ`,
+/// and `ﻷ` composes to `لأ`). Borrows `s` with zero allocation when none are present.
+fn preclean_for_nfc(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.chars().any(|c| {
         is_bidi_or_zero_width(c) || is_arabic_mark_pre_nfc(c) || is_arabic_presentation_form(c)
     }) {
         let mut buf = String::with_capacity(s.len());
@@ -454,12 +492,21 @@ pub fn fold_case_into(s: &str, out: &mut String) {
         buf.into()
     } else {
         s.into()
-    };
-    let composed: std::borrow::Cow<str> = if is_nfc_quick(precleaned.chars()) == IsNormalized::Yes {
-        precleaned
-    } else {
-        precleaned.nfc().collect::<String>().into()
-    };
+    }
+}
+
+/// [`fold_case`] into `out` (its old text goes), for a caller that folds many names with one buffer.
+pub fn fold_case_into(s: &str, out: &mut String) {
+    out.clear();
+    // (plain ASCII, and a name already composed, which nearly every name made on Windows is, skip the composing: this runs for
+    // every name a filter or a pattern looks at)
+    if s.is_ascii() {
+        out.push_str(s);
+        out.make_ascii_lowercase();
+        return;
+    }
+    let precleaned = preclean_for_nfc(s);
+    let composed = nfc_cow(&precleaned);
     out.extend(
         composed
             .chars()
@@ -478,6 +525,36 @@ pub fn fold_case_into(s: &str, out: &mut String) {
     );
 }
 
+/// [`fold_search`] into a reusable `String` buffer without intermediate allocations.
+pub fn fold_search_into(s: &str, out: &mut String) {
+    out.clear();
+    if s.is_ascii() {
+        out.push_str(s);
+        out.make_ascii_lowercase();
+        return;
+    }
+    let precleaned = preclean_for_nfc(s);
+    let composed = nfc_cow(&precleaned);
+    out.extend(
+        composed
+            .chars()
+            .flat_map(char::to_lowercase)
+            .filter(|&c| {
+                c != '\u{307}'
+                    && !matches!(c, '\u{0653}'..='\u{0655}')
+                    && !is_bidi_or_zero_width(c)
+                    && !is_arabic_mark_pre_nfc(c)
+            })
+            .map(|c| {
+                plain_letter(match c {
+                    'ı' => 'i',
+                    '\u{0671}' => 'ا',
+                    _ => c,
+                })
+            }),
+    );
+}
+
 /// [`fold_case`] plus the plain-letter spellings a search box accepts: the Turkish letters count
 /// as their plain ones too (ş = s, ğ = g, ü = u, ö = o, ç = c, and the circumflexed â î û), as do
 /// the accented a/e forms, so "sarki" finds "Şarkı" and "cafe" finds "café" as people type on a
@@ -485,11 +562,9 @@ pub fn fold_case_into(s: &str, out: &mut String) {
 /// "Şeker" there); every search surface folds through here so a name found in one search is found
 /// in the others, Arabic vocalization and NFD names included.
 pub fn fold_search(s: &str) -> String {
-    // (plain ASCII, which most names are, has no letter to spell plainly: its folded case is all there is)
-    if s.is_ascii() {
-        return s.to_ascii_lowercase();
-    }
-    fold_case(s).chars().map(plain_letter).collect()
+    let mut out = String::with_capacity(s.len());
+    fold_search_into(s, &mut out);
+    out
 }
 
 /// [`fold_search`] as the characters a matcher compares, with no text made in between: this runs for every name a search
@@ -499,7 +574,7 @@ pub fn fold_search_chars(s: &str) -> Vec<char> {
     if s.is_ascii() {
         return s.bytes().map(|b| b.to_ascii_lowercase() as char).collect();
     }
-    fold_case(s).chars().map(plain_letter).collect()
+    fold_search(s).chars().collect()
 }
 
 /// Smart Arabic search normalization (hamza/alef variants, teh marbuta, alef maksura, waw/yeh with
@@ -544,9 +619,11 @@ pub fn typeahead_row(names: &[impl AsRef<str>], typed: &str, from: usize) -> Opt
         return None;
     }
     let start = from % n;
-    (0..n)
-        .map(|k| (start + k) % n)
-        .find(|&i| fold_case(names[i].as_ref()).starts_with(&needle))
+    let mut buf = String::new();
+    (0..n).map(|k| (start + k) % n).find(|&i| {
+        fold_case_into(names[i].as_ref(), &mut buf);
+        buf.starts_with(&needle)
+    })
 }
 
 /// The regular expression of a filter text written as `re:<pattern>` (the prefix in any case),
@@ -830,6 +907,11 @@ mod fold_tests {
         assert!(contains_ignore_case(hidden_arabic, "تقرير_الأمان"));
         assert!(contains_folded(hidden_arabic, &fold_case("تقرير_الأمان")));
         assert!(normalize_arabic_search(hidden_arabic).contains(&normalize_arabic_search("تقرير_الامان")));
+        let mut reuse = String::from("stale");
+        fold_search_into(hidden_arabic, &mut reuse);
+        assert_eq!(reuse, normalize_arabic_search(hidden_arabic));
+        fold_search_into("ا\u{FEF7}مان", &mut reuse);
+        assert_eq!(reuse, normalize_arabic_search("الامان"));
         assert_eq!(
             typeahead_row(&[hidden_arabic, "other.txt"], "تقرير", 0),
             Some(0)

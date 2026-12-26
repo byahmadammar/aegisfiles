@@ -1719,7 +1719,7 @@ struct RawFileRenameInfoHeader {
 /// Atomically renames an already-opened `file` (or directory) `HANDLE` to `target_dst` with
 /// `ReplaceIfExists = FALSE` (`SetFileInformationByHandle(FileRenameInfo)`), never overwriting
 /// an existing path (`B03-02`).
-pub(crate) fn rename_handle_no_replace(
+pub fn rename_handle_no_replace(
     file: &std::fs::File,
     target_dst: &Path,
 ) -> windows::core::Result<()> {
@@ -2208,8 +2208,10 @@ fn remove_verified_part_by_inode(candidate: &Path, expected_inode: (u32, u32, u3
 
     let h = HANDLE(file.as_raw_handle());
     if (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY.0) != 0 && can_write_attrs {
-        let cleared =
-            (info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY.0).max(FILE_ATTRIBUTE_NORMAL.0);
+        let mut cleared = info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY.0;
+        if cleared == 0 {
+            cleared = FILE_ATTRIBUTE_NORMAL.0;
+        }
         let basic = FILE_BASIC_INFO {
             CreationTime: 0,
             LastAccessTime: 0,
@@ -2559,10 +2561,10 @@ fn copy_named_streams_while_pinned(
                 })?;
             copied_stream_bytes += n as u64;
         }
-        dst_s.flush().map_err(|e| JobError::StreamPreservation {
+        dst_s.sync_data().map_err(|e| JobError::StreamPreservation {
             stream: s_info.name.clone(),
             reason: format!(
-                "failed flushing destination stream ':{}:$DATA': {e}",
+                "failed syncing destination stream ':{}:$DATA': {e}",
                 s_info.name
             ),
         })?;
@@ -3252,7 +3254,7 @@ fn stream_into_owned_handle_and_commit(
         let buf_len = (j.size as usize).clamp(4096, 1 << 20);
         let mut buf = vec![0u8; buf_len];
         let mut sent: u64 = 0;
-        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+        let mut hasher = (!run.is_move).then(<sha2::Sha256 as sha2::Digest>::new);
         loop {
             run.wait_if_paused();
             if run.cancelled() {
@@ -3264,12 +3266,14 @@ fn stream_into_owned_handle_and_commit(
             if n == 0 {
                 break;
             }
-            sha2::Digest::update(&mut hasher, &buf[..n]);
+            if let Some(h) = hasher.as_mut() {
+                sha2::Digest::update(h, &buf[..n]);
+            }
             owned.file.write_all(&buf[..n]).map_err(io_to_job_error)?;
             sent += n as u64;
             run.add(n as u64, Some(&j.src));
         }
-        let copied_sha256: [u8; 32] = sha2::Digest::finalize(hasher).into();
+        let copied_sha256: Option<[u8; 32]> = hasher.map(|h| sha2::Digest::finalize(h).into());
         run.add(j.size.max(1).saturating_sub(sent), None);
 
         let src_inode = (
@@ -3285,6 +3289,10 @@ fn stream_into_owned_handle_and_commit(
                 "staged handle '{}' lost expected inode before commit",
                 owned.path.display()
             )));
+        }
+        if j.replace {
+            // Ensure replacement file payload is durable on disk before moving/disposing the original target.
+            owned.file.sync_data().map_err(io_to_job_error)?;
         }
 
         let commit_out =
@@ -3372,12 +3380,13 @@ fn stream_into_owned_handle_and_commit(
                 .and_then(|p| crate::fastdelete::dir_identity(p).ok())
         });
         if !run.is_move
+            && let Some(sha) = copied_sha256
             && let Ok(art) = crate::fileops::capture_file_artifact_from_handle(
                 run.tracker.op_id,
                 j.src.clone(),
                 j.dst.clone(),
                 &mut owned.file,
-                Some(copied_sha256),
+                Some(sha),
                 j.replace,
             )
         {
@@ -4524,6 +4533,7 @@ fn execute_with_reserved_inner<'a>(
 /// `journal`: where finished jobs are recorded, with each job's index in the journal.
 /// `already`: (source, copy) pairs done before (a resumed job), checked and finished like the
 /// rest.
+#[cfg(test)]
 fn run_jobs(
     p: Plan,
     tracker: &Tracker,
@@ -5793,7 +5803,10 @@ fn finish_with_reserved_inner(
     }
     for (d, fs) in by_dir {
         let t = leftover_tracker(tracker);
-        ok &= transfer_fallback_items(kind, &fs, &d, t, reserved, &mut left)?;
+        ok &= transfer_fallback_items(kind, &fs, &d, t.clone(), reserved, &mut left)?;
+        for art in t.take_committed_copy_artifacts() {
+            tracker.record_copy_artifact(art);
+        }
     }
     // Destructive cross-volume `Transfer::Move` ALWAYS requires full content + handle-identity
     // verification (`Verify::Full`) before any source file may be deleted.
@@ -6152,25 +6165,37 @@ pub fn unresolved_recovery_count_strict(dir: &Path) -> Result<usize, String> {
         let e = entry
             .map_err(|e| format!("failed enumerating recovery dir '{}': {e}", dir.display()))?;
         let p = e.path();
-        if matches!(
-            p.extension().and_then(|x| x.to_str()),
-            Some("jrn") | Some("rnj") | Some("rec")
-        ) {
+        let entry_meta = std::fs::symlink_metadata(&p)
+            .map_err(|e| format!("cannot stat recovery entry '{}': {e}", p.display()))?;
+        if is_reparse(&entry_meta) {
+            return Err(format!(
+                "recovery entry '{}' is a reparse point / symlink",
+                p.display()
+            ));
+        }
+        let ext = p
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("jrn" | "rnj" | "rec")) {
             count += 1;
         }
     }
     Ok(count)
 }
 
-/// Counts unresolved recovery journal files (`.jrn` and `.rnj`) in `dir` (best-effort UI wrapper).
+/// Counts unresolved recovery journal files (`.jrn`, `.rnj`, and `.rfaside.rec`) in `dir` (best-effort UI wrapper).
 pub fn unresolved_recovery_count(dir: &Path) -> usize {
     unresolved_recovery_count_strict(dir).unwrap_or(1)
 }
 
 /// Fail-closed count of unresolved recovery records across primary `Recovery\` and legacy CE dirs.
-/// Returns `Err` on any metadata, reparse-point, or enumeration error so uninstallers never wipe
-/// `Recovery\` when inspection failed (Codex A19).
+/// Returns `Err` on any unconfigured dir, metadata, reparse-point, or enumeration error so uninstallers
+/// never wipe `Recovery\` when inspection failed (Codex A19).
 pub fn total_unresolved_recovery_count_strict() -> Result<usize, String> {
+    let primary = JOURNAL_DIR
+        .get()
+        .ok_or_else(|| "recovery directory is not configured".to_string())?;
     let mut seen = HashSet::new();
     let mut count = 0usize;
     let mut check_dir = |dir: &Path| -> Result<(), String> {
@@ -6197,21 +6222,27 @@ pub fn total_unresolved_recovery_count_strict() -> Result<usize, String> {
             let e = entry
                 .map_err(|e| format!("failed enumerating recovery dir '{}': {e}", dir.display()))?;
             let p = e.path();
-            if matches!(
-                p.extension().and_then(|x| x.to_str()),
-                Some("jrn") | Some("rnj")
-            ) {
-                let key = p.canonicalize().unwrap_or(p);
-                if seen.insert(key) {
+            let entry_meta = std::fs::symlink_metadata(&p)
+                .map_err(|e| format!("cannot stat recovery entry '{}': {e}", p.display()))?;
+            if is_reparse(&entry_meta) {
+                return Err(format!(
+                    "recovery entry '{}' is a reparse point / symlink",
+                    p.display()
+                ));
+            }
+            let ext = p
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            if matches!(ext.as_deref(), Some("jrn" | "rnj" | "rec")) {
+                if seen.insert(key(&p)) {
                     count += 1;
                 }
             }
         }
         Ok(())
     };
-    if let Some(dir) = JOURNAL_DIR.get() {
-        check_dir(dir)?;
-    }
+    check_dir(primary)?;
     if let Some(legacy) = LEGACY_JOURNAL_DIRS.get() {
         for dir in legacy {
             check_dir(dir)?;
@@ -7086,11 +7117,6 @@ fn load_checked(path: &Path) -> Result<Loaded, String> {
     })
 }
 
-fn load(path: &Path) -> Option<Loaded> {
-    let loaded = load_checked(path).ok()?;
-    (!loaded.info.corrupt_or_incomplete).then_some(loaded)
-}
-
 /// Jobs left unfinished by an earlier run. **Non-destructive (Codex A05):** corrupt, truncated, or
 /// unreadable `.jrn` files are NEVER deleted during discovery; they are preserved and surfaced with
 /// `corrupt_or_incomplete = true`.
@@ -7171,26 +7197,6 @@ pub struct DiscardOutcome {
     /// Any errors encountered; when non-empty the `.jrn` file is KEPT so recovery state is never lost.
     pub errors: Vec<String>,
     pub journal_removed: bool,
-}
-
-fn free_sibling_recovery_path(dst: &Path) -> PathBuf {
-    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-    let stem = dst
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("recovered");
-    let ext = dst.extension().and_then(|e| e.to_str());
-    for n in 1..10_000u32 {
-        let name = match ext {
-            Some(e) if !e.is_empty() => format!("{stem}.rf-recovered-{n}.{e}"),
-            _ => format!("{stem}.rf-recovered-{n}"),
-        };
-        let cand = parent.join(name);
-        if std::fs::symlink_metadata(&cand).is_err() {
-            return cand;
-        }
-    }
-    parent.join(format!("{stem}.rf-recovered-{}", std::process::id()))
 }
 
 fn is_rfstage_dir(p: &Path) -> bool {
@@ -7333,13 +7339,30 @@ pub fn discard_safely(journal: &Path) -> DiscardOutcome {
     const FILE_FLAG_OPEN_REPARSE_POINT_RAW: u32 = 0x0020_0000;
 
     let mut out = DiscardOutcome::default();
-    if let Err(e) = std::fs::symlink_metadata(journal) {
-        if e.kind() == std::io::ErrorKind::NotFound {
+    match std::fs::symlink_metadata(journal) {
+        Ok(meta) if is_reparse(&meta) => {
+            out.errors.push(format!(
+                "refusing discard of reparse-point journal '{}'",
+                journal.display()
+            ));
+            return out;
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             out.already_gone = true;
-        } else {
+            return out;
+        }
+        Err(e) => {
             out.errors
                 .push(format!("cannot stat journal '{}': {e}", journal.display()));
+            return out;
         }
+    }
+    if crate::journal::in_use(journal) {
+        out.errors.push(format!(
+            "refusing discard of actively running journal '{}'",
+            journal.display()
+        ));
         return out;
     }
     let report = match crate::journal::read_checked(journal) {
@@ -7462,8 +7485,40 @@ pub fn discard_safely(journal: &Path) -> DiscardOutcome {
 
         let aside_handle = match aside_open {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Verify whether an earlier partial discard already restored the original inode to `dst`.
+                // Verify whether an earlier partial discard already restored the original inode to `dst`
+                // (or crash happened after syncing "RA" and clearing READONLY before moving aside).
                 if capture_node_identity(&dst) == Some(approved_target_id) {
+                    if (orig_attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
+                        match std::fs::OpenOptions::new()
+                            .access_mode(FILE_READ_ATTRIBUTES_RAW | FILE_WRITE_ATTRIBUTES_RAW)
+                            .share_mode(1)
+                            .custom_flags(
+                                FILE_FLAG_BACKUP_SEMANTICS_RAW | FILE_FLAG_OPEN_REPARSE_POINT_RAW,
+                            )
+                            .open(&dst)
+                        {
+                            Ok(h) if node_identity_of_handle(&h).ok() == Some(approved_target_id) => {
+                                if let Err(ae) = set_file_attributes_on_handle_checked(&h, orig_attrs) {
+                                    out.errors.push(format!(
+                                        "failed restoring original attributes on '{}': {ae}",
+                                        dst.display()
+                                    ));
+                                    continue;
+                                }
+                            }
+                            Ok(_) => {
+                                out.preserved_conflicts.push((dst, aside_path));
+                                continue;
+                            }
+                            Err(oe) => {
+                                out.errors.push(format!(
+                                    "could not reopen '{}' to restore original attributes: {oe}",
+                                    dst.display()
+                                ));
+                                continue;
+                            }
+                        }
+                    }
                     out.rolled_back += 1;
                 } else {
                     out.missing_uncommitted_aside.push(aside_path);
@@ -7517,8 +7572,15 @@ pub fn discard_safely(journal: &Path) -> DiscardOutcome {
                 }
                 match rename_handle_no_replace(&aside_handle, &dst) {
                     Ok(()) => {
-                        let _ = set_file_attributes_on_handle_checked(&aside_handle, orig_attrs);
-                        out.rolled_back += 1;
+                        if let Err(ae) = set_file_attributes_on_handle_checked(&aside_handle, orig_attrs) {
+                            out.errors.push(format!(
+                                "restored '{}' to '{}' but failed restoring original attributes: {ae}",
+                                aside_path.display(),
+                                dst.display()
+                            ));
+                        } else {
+                            out.rolled_back += 1;
+                        }
                     }
                     Err(re) => {
                         let _ = set_file_attributes_on_handle_checked(&aside_handle, orig_attrs);
@@ -7804,8 +7866,19 @@ fn reconcile_pending_replace_aside_on_resume(
                         _ => {}
                     }
                 }
+                if cur_dst_id.same_inode(ra.commit_id)
+                    && j.op == Op::Rename
+                    && matches!(probe_path(&j.src, true), ProbeState::NotFound)
+                {
+                    return ReplaceAsideReconcile::AlreadyCompleted { copied: None };
+                }
             }
-            return ReplaceAsideReconcile::ContinueNormal { record_rc: true };
+            return ReplaceAsideReconcile::Blocked(ResumeIssue::StrandedReplacementTarget {
+                src: j.src.clone(),
+                dst: j.dst.clone(),
+                retained_aside_path: ra.aside_path.clone(),
+                reason: "uncommitted replace-aside backup is missing and destination matches neither original nor replacement identity".into(),
+            });
         }
         Err(e) => {
             return ReplaceAsideReconcile::Blocked(ResumeIssue::StrandedReplacementTarget {
@@ -8218,6 +8291,18 @@ fn resume_inner(
     tracker: Arc<Tracker>,
     #[cfg(test)] stage_hooks: Option<&StageTestHooks<'_>>,
 ) -> anyhow::Result<bool> {
+    if std::fs::symlink_metadata(journal).is_ok_and(|m| is_reparse(&m)) {
+        anyhow::bail!(
+            "Refusing to resume reparse-point recovery journal '{}'",
+            journal.display()
+        );
+    }
+    if crate::journal::in_use(journal) {
+        anyhow::bail!(
+            "Recovery journal '{}' is currently in use by an active transfer",
+            journal.display()
+        );
+    }
     // A05: NEVER auto-discard or return Ok(true) when a recovery journal fails validation or load!
     let l = load_checked(journal).map_err(|e| {
         anyhow::anyhow!(
@@ -8871,6 +8956,8 @@ fn resume_inner(
         }
     }
 
+    let mut reconfirmed_j_updates: HashMap<usize, (bool, PathBuf, Option<NodeIdentity>)> =
+        HashMap::new();
     // Reconfirm any new, mutated, or legacy/missing-ID destination conflicts when `tracker.ask` is provided
     if !to_reconfirm.is_empty() {
         let conflicts: Vec<Conflict> = to_reconfirm.iter().map(|(_, c, _)| c.clone()).collect();
@@ -8934,6 +9021,10 @@ fn resume_inner(
                             }
                         }
                     }
+                    reconfirmed_j_updates.insert(
+                        orig_ix,
+                        (true, job.dst.clone(), job.approved_target_id),
+                    );
                     p.taken.insert(key(&job.dst));
                     p.undo.push((job.src.clone(), job.dst.clone()));
                     index.push(orig_ix);
@@ -8961,6 +9052,7 @@ fn resume_inner(
                     job.replace = false;
                     job.approved_target_id = None;
                     job.resume = false;
+                    reconfirmed_j_updates.insert(orig_ix, (false, new_dst.clone(), None));
                     p.taken.insert(key(&new_dst));
                     p.undo.push((job.src.clone(), new_dst));
                     index.push(orig_ix);
@@ -9001,6 +9093,22 @@ fn resume_inner(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut clean_records = l.records;
+    if !reconfirmed_j_updates.is_empty() {
+        let mut j_idx = 0usize;
+        for r in &mut clean_records {
+            if r.first().map(String::as_str) == Some("J") && r.len() >= 6 {
+                if let Some((replace_flag, new_dst, target_id)) = reconfirmed_j_updates.get(&j_idx) {
+                    r[2] = if *replace_flag { "1" } else { "0" }.to_string();
+                    r[5] = ps(new_dst);
+                    if r.len() < 8 {
+                        r.resize(8, "-".to_string());
+                    }
+                    r[7] = encode_opt_node_id(*target_id);
+                }
+                j_idx += 1;
+            }
+        }
+    }
     for rc_ix in resolved_ra_indices {
         clean_records.push(vec!["RC".to_string(), rc_ix.to_string()]);
     }
@@ -9045,7 +9153,7 @@ fn resume_inner(
     };
     tracker.set_verify(l.info.verify);
     let threads = if l.rename {
-        4
+        1
     } else {
         threads_for(&l.info.sources, &l.info.dest)
     };
@@ -9275,13 +9383,16 @@ fn verify_full_pair(
         return None;
     }
 
-    let layout = std::alloc::Layout::from_size_align(CHUNK, 4096).expect("layout");
+    let buf_len = (cur_src_id.size as usize)
+        .next_multiple_of(4096)
+        .clamp(4096, CHUNK);
+    let layout = std::alloc::Layout::from_size_align(buf_len, 4096).expect("layout");
     let buf = Aligned(unsafe { std::alloc::alloc(layout) }, layout);
     if buf.0.is_null() {
         return None;
     }
-    let bb = unsafe { std::slice::from_raw_parts_mut(buf.0, CHUNK) };
-    let mut ba = vec![0u8; CHUNK];
+    let bb = unsafe { std::slice::from_raw_parts_mut(buf.0, buf_len) };
+    let mut ba = vec![0u8; buf_len];
     if !same_readers(&mut fa, &mut fb, &mut ba, bb).unwrap_or(false) {
         return None;
     }
@@ -12980,7 +13091,7 @@ mod tests {
     #[test]
     fn b03_01_empty_and_nested_destination_directory_survival_across_commit() {
         use crate::fastdelete::DirCleanupOutcome;
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::fs::MetadataExt;
         struct Barrier {
             parties: usize,
             state: Mutex<(usize, usize)>,
@@ -13259,6 +13370,7 @@ mod tests {
                     *slot.borrow_mut() = Some(Box::new(move || {
                         // Hold `DELETE` (0x0001_0000) with read+write sharing: `dir_identity(share_mode(7))`
                         // would pass, whereas `open_protected_verified_dst_dir(share_mode(1))` is rejected!
+                        use std::os::windows::fs::OpenOptionsExt;
                         let f = std::fs::OpenOptions::new()
                             .access_mode(0x0001_0000)
                             .share_mode(1 | 2)
@@ -13311,7 +13423,7 @@ mod tests {
     /// restartable carry-on, and failed-restart fallback paths, plus same-volume `Op::Rename`.
     #[test]
     fn b03_02_staging_write_and_final_replace_ownership_across_fresh_restart_and_fallback() {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::fs::MetadataExt;
         struct Barrier {
             parties: usize,
             state: Mutex<(usize, usize)>,

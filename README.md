@@ -1,5 +1,10 @@
 <div align="center">
 
+<p>
+  <img src="assets/banner.svg" alt="AegisFiles - Crash-Hardened Portable File Manager for Windows 11" width="100%" />
+</p>
+
+
 # AegisFiles
 
 ### Crash-Hardened, Zero-Footprint Portable File Manager for Windows 11

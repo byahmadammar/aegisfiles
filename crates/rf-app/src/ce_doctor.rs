@@ -195,7 +195,7 @@ fn is_reparse_point(path: &Path) -> bool {
 
 fn is_protected_dir_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    PROTECTED_DIR_NAMES.iter().any(|p| lower == *p)
+    PROTECTED_DIR_NAMES.iter().any(|p| lower == *p) || lower.starts_with(".rfstage-")
 }
 
 fn is_protected_file_name(name: &str) -> bool {
@@ -210,6 +210,7 @@ fn is_protected_file_name(name: &str) -> bool {
         || lower.contains(".rfaside.")
         || lower.ends_with(".rfstage")
         || lower.contains(".rfstage.")
+        || lower.contains(".rfstage-")
 }
 
 fn is_rotated_log_file(name: &str) -> bool {
@@ -320,7 +321,19 @@ fn normalize_path_cmp(path: &Path) -> String {
     }
 }
 
+fn has_raw_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+        || path
+            .to_string_lossy()
+            .split(['/', '\\'])
+            .any(|seg| seg == ".." || seg.trim_end_matches(' ') == "..")
+}
+
 fn path_is_within(child: &Path, parent: &Path) -> bool {
+    if has_raw_parent_dir(child) || has_raw_parent_dir(parent) {
+        return false;
+    }
     let (Some((c_root, c_comps)), Some((p_root, p_comps))) = (
         normalize_lexical_components(child),
         normalize_lexical_components(parent),
@@ -502,18 +515,27 @@ pub fn inspect_recovery_dir(recovery_dir: &Path) -> RecoveryHealth {
             health.inspection_ok = false;
             health.total_unresolved = 1;
             health.error = Some(format!(
-                "Failed to stat Recovery directory '{}': {e}",
+                "Failed to inspect Recovery directory '{}': {e}",
                 recovery_dir.display()
             ));
             return health;
         }
     };
 
-    if is_reparse_point(clean_rec.as_ref()) || !meta.is_dir() {
+    if is_reparse_point(clean_rec.as_ref()) {
         health.inspection_ok = false;
         health.total_unresolved = 1;
         health.error = Some(format!(
-            "Recovery directory is a reparse point/junction/symlink or non-directory: {}",
+            "Recovery directory is a reparse point/junction: {}",
+            recovery_dir.display()
+        ));
+        return health;
+    }
+    if !meta.is_dir() {
+        health.inspection_ok = false;
+        health.total_unresolved = 1;
+        health.error = Some(format!(
+            "Recovery path is not a directory: {}",
             recovery_dir.display()
         ));
         return health;
@@ -551,8 +573,16 @@ pub fn inspect_recovery_dir(recovery_dir: &Path) -> RecoveryHealth {
             ));
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                health.inspection_ok = false;
+                health.error = Some(format!(
+                    "Failed reading metadata for '{}': {e}",
+                    path.display()
+                ));
+                continue;
+            }
         };
         if !meta.is_file() {
             continue;
@@ -821,8 +851,12 @@ fn scan_or_trim_rotated_logs(
             ));
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                errors.push(format!("Failed reading metadata for '{}': {e}", path.display()));
+                continue;
+            }
         };
         if !meta.is_file() {
             continue;
@@ -1117,7 +1151,7 @@ fn build_health_report(
 
     let overall_healthy = compute_overall_healthy(
         isolation_ok,
-        recovery.inspection_ok,
+        recovery.inspection_ok && recovery.total_unresolved == 0,
         &transient_cache.errors,
         &configs,
     );

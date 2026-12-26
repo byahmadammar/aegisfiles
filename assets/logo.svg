@@ -1,0 +1,12 @@
+<svg id="svg-aegisfiles-dark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="svg-aegisfiles-dark-title">
+  <title id="svg-aegisfiles-dark-title">AegisFiles Logo</title>
+  <path fill="#0F1623" stroke="#22324B" stroke-width="6" d="M 92 32 H 420 L 480 92 V 420 L 420 480 H 92 L 32 420 V 92 Z"/>
+  <path fill="none" stroke="#22324B" stroke-width="2" opacity="0.55" d="M 100 48 H 412 L 464 100 V 412 L 412 464 H 100 L 48 412 V 100 Z"/>
+  <path fill="#38BDF8" d="M 92 48 H 132 V 56 H 92 Z"/>
+  <g id="svg-aegisfiles-dark-emblem">
+    <path fill="#F1F5F9" fill-rule="evenodd" d="M 148 104 H 364 L 392 132 V 290 L 256 408 L 120 290 V 132 Z M 160 128 L 144 144 V 278 L 256 376 L 368 278 V 144 L 352 128 Z"/>
+    <path fill="#38BDF8" d="M 164 168 L 176 156 H 214 L 228 172 H 246 V 326 L 164 274 Z"/>
+    <path fill="#F1F5F9" d="M 264 172 H 348 V 222 H 264 Z"/>
+    <path fill="#F1F5F9" d="M 264 238 H 348 V 274 L 264 326 Z"/>
+  </g>
+</svg>

@@ -384,6 +384,7 @@ enum ProbeState {
         id: (u32, u32, u32),
         is_reparse: bool,
         is_dir: bool,
+        actual_name: Option<String>,
     },
     Inaccessible(String),
 }
@@ -753,6 +754,17 @@ fn is_shutting_down_platform() -> bool {
     false
 }
 
+fn recovery_name_key(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        name.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        name.to_string()
+    }
+}
+
 fn format_triple_id(id: (u32, u32, u32)) -> String {
     format!("{}:{}:{}", id.0, id.1, id.2)
 }
@@ -763,6 +775,7 @@ fn capture_dir_id(path: &std::path::Path) -> Option<(u32, u32, u32)> {
             id,
             is_dir: true,
             is_reparse: false,
+            ..
         } => Some(id),
         _ => None,
     }
@@ -822,6 +835,34 @@ fn probe_recovery_path(path: &std::path::Path) -> ProbeState {
     }
     let is_reparse = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
     let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+    let actual_name = {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW,
+            VOLUME_NAME_DOS,
+        };
+        let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(VOLUME_NAME_DOS.0 | FILE_NAME_NORMALIZED.0);
+        let mut buf = vec![0u16; 512];
+        let mut len = unsafe {
+            GetFinalPathNameByHandleW(HANDLE(f.as_raw_handle()), &mut buf, flags)
+        } as usize;
+        if len >= buf.len() {
+            buf.resize(len + 2, 0);
+            len = unsafe {
+                GetFinalPathNameByHandleW(HANDLE(f.as_raw_handle()), &mut buf, flags)
+            } as usize;
+        }
+        if len > 0 && len < buf.len() {
+            String::from_utf16(&buf[..len])
+                .ok()
+                .and_then(|s| {
+                    std::path::Path::new(&s)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
+        } else {
+            None
+        }
+    };
     ProbeState::Present {
         id: (
             info.dwVolumeSerialNumber,
@@ -830,6 +871,7 @@ fn probe_recovery_path(path: &std::path::Path) -> ProbeState {
         ),
         is_reparse,
         is_dir,
+        actual_name,
     }
 }
 
@@ -857,6 +899,9 @@ fn probe_recovery_path(path: &std::path::Path) -> ProbeState {
                 id,
                 is_reparse: is_symlink,
                 is_dir,
+                actual_name: clean
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned()),
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ProbeState::Absent,
@@ -900,6 +945,7 @@ fn verify_and_rename_noreplace_in_dir(
             id,
             is_dir: true,
             is_reparse: false,
+            ..
         } if id == expected_dir_id => {}
         _ => {
             return Err(std::io::Error::new(
@@ -911,21 +957,40 @@ fn verify_and_rename_noreplace_in_dir(
             ));
         }
     }
-    match probe_recovery_path(src) {
-        ProbeState::Present {
-            id,
-            is_reparse: false,
-            ..
-        } if id == expected_id => {}
-        ProbeState::Present {
-            is_reparse: true, ..
-        } => {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+        };
+        const DELETE_RAW: u32 = 0x0001_0000;
+        const FILE_READ_ATTRIBUTES_RAW: u32 = 0x0080;
+        const FILE_FLAG_BACKUP_SEMANTICS_RAW: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT_RAW: u32 = 0x0020_0000;
+        // Open ONCE with `DELETE` and without `FILE_SHARE_DELETE`, verify `(id, !is_reparse)` on
+        // that exact handle, and rename through `FileRenameInfo` to eliminate any TOCTOU swap.
+        let file = std::fs::OpenOptions::new()
+            .access_mode(DELETE_RAW | FILE_READ_ATTRIBUTES_RAW)
+            .share_mode(1 | 2)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS_RAW | FILE_FLAG_OPEN_REPARSE_POINT_RAW)
+            .open(src)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+            .map_err(|e| std::io::Error::other(format!("GetFileInformationByHandle failed: {e}")))?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("refusing to rename reparse point or symlink '{}'", src.display()),
             ));
         }
-        ProbeState::Present { .. } => {
+        let actual_id = (
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        );
+        if actual_id != expected_id {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
@@ -934,20 +999,48 @@ fn verify_and_rename_noreplace_in_dir(
                 ),
             ));
         }
-        ProbeState::Absent => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("source disappeared before rename: '{}'", src.display()),
-            ));
-        }
-        ProbeState::Inaccessible(msg) => {
-            return Err(std::io::Error::other(format!(
-                "cannot inspect source '{}': {msg}",
-                src.display()
-            )));
-        }
+        rf_win::fastcopy::rename_handle_no_replace(&file, dst).map_err(std::io::Error::from)
     }
-    rf_win::fileops::rename_no_replace(src, dst)
+    #[cfg(not(windows))]
+    {
+        match probe_recovery_path(src) {
+            ProbeState::Present {
+                id,
+                is_reparse: false,
+                ..
+            } if id == expected_id => {}
+            ProbeState::Present {
+                is_reparse: true, ..
+            } => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to rename reparse point or symlink '{}'", src.display()),
+                ));
+            }
+            ProbeState::Present { .. } => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "source identity mismatch for '{}' before rename",
+                        src.display()
+                    ),
+                ));
+            }
+            ProbeState::Absent => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("source disappeared before rename: '{}'", src.display()),
+                ));
+            }
+            ProbeState::Inaccessible(msg) => {
+                return Err(std::io::Error::other(format!(
+                    "cannot inspect source '{}': {msg}",
+                    src.display()
+                )));
+            }
+        }
+        rf_win::fileops::rename_no_replace(src, dst)
+    }
 }
 
 /// Validates a single directory-local filename component (no path traversal, no separators,
@@ -1371,6 +1464,7 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
             id,
             is_dir: true,
             is_reparse: false,
+            ..
         } if id == exp_dir_id => {}
         ProbeState::Present { .. } => {
             out.errors.push(format!(
@@ -1424,21 +1518,32 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
         return out;
     }
 
-    // Probe every candidate path referenced by every logical item in this transaction.
+    // Probe every candidate path referenced by every logical item in this transaction, keyed
+    // case-insensitively on Windows so case-only renames (`foo.txt -> FOO.txt`) never collide
+    // with themselves while `actual_name` preserves exact on-disk casing.
     let mut path_states: std::collections::HashMap<String, ProbeState> =
         std::collections::HashMap::new();
-    let mut probe_names = HashSet::<String>::new();
+    let mut probe_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for item in &items {
-        probe_names.insert(item.orig.clone());
-        probe_names.insert(item.final_name.clone());
+        probe_names
+            .entry(recovery_name_key(&item.orig))
+            .or_insert_with(|| item.orig.clone());
+        probe_names
+            .entry(recovery_name_key(&item.final_name))
+            .or_insert_with(|| item.final_name.clone());
         if let Some(ref t) = item.tmp {
-            probe_names.insert(t.clone());
+            probe_names
+                .entry(recovery_name_key(t))
+                .or_insert_with(|| t.clone());
         }
         if let Some(ref h) = item.hold {
-            probe_names.insert(h.clone());
+            probe_names
+                .entry(recovery_name_key(h))
+                .or_insert_with(|| h.clone());
         }
     }
-    for name in probe_names {
+    for (key, name) in probe_names {
         let state = probe_recovery_path(&dir.join(&name));
         if let ProbeState::Inaccessible(ref msg) = state {
             out.errors.push(format!(
@@ -1446,7 +1551,7 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
                 dir.join(&name).display()
             ));
         }
-        path_states.insert(name, state);
+        path_states.insert(key, state);
     }
 
     // Locate where each logical item's verified `NodeIdentity` currently sits.
@@ -1455,27 +1560,32 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
     let mut all_at_orig = true;
     for item in &items {
         let exp_fid = item.file_id.unwrap();
-        let mut candidates = vec![item.orig.clone(), item.final_name.clone()];
-        if let Some(ref t) = item.tmp
-            && !candidates.contains(t)
-        {
-            candidates.push(t.clone());
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        let mut push_cand = |name: &str| {
+            let k = recovery_name_key(name);
+            if !candidates.iter().any(|(ek, _)| *ek == k) {
+                candidates.push((k, name.to_string()));
+            }
+        };
+        push_cand(&item.orig);
+        push_cand(&item.final_name);
+        if let Some(ref t) = item.tmp {
+            push_cand(t);
         }
-        if let Some(ref h) = item.hold
-            && !candidates.contains(h)
-        {
-            candidates.push(h.clone());
+        if let Some(ref h) = item.hold {
+            push_cand(h);
         }
         let mut matches = Vec::new();
-        for c in &candidates {
+        for (k, c) in &candidates {
             if let Some(ProbeState::Present {
                 id,
                 is_reparse: false,
+                actual_name,
                 ..
-            }) = path_states.get(c)
+            }) = path_states.get(k)
                 && *id == exp_fid
             {
-                matches.push(c.clone());
+                matches.push(actual_name.clone().unwrap_or_else(|| c.clone()));
             }
         }
         match matches.as_slice() {
@@ -1488,8 +1598,11 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
                 }
                 // Check for unexpected unrelated occupant sitting on `item.tmp` when not holding our file.
                 if let Some(ref t) = item.tmp
-                    && only != t
-                    && matches!(path_states.get(t), Some(ProbeState::Present { .. }))
+                    && recovery_name_key(only) != recovery_name_key(t)
+                    && matches!(
+                        path_states.get(&recovery_name_key(t)),
+                        Some(ProbeState::Present { .. })
+                    )
                 {
                     out.conflicts += 1;
                     out.errors.push(format!(
@@ -1504,10 +1617,13 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
                 all_at_orig = false;
                 // Distinguish unrelated substitution from missing file.
                 let unrelated_at_tmp = item.tmp.as_ref().is_some_and(|t| {
-                    matches!(path_states.get(t), Some(ProbeState::Present { .. }))
+                    matches!(
+                        path_states.get(&recovery_name_key(t)),
+                        Some(ProbeState::Present { .. })
+                    )
                 });
                 let unrelated_at_orig = matches!(
-                    path_states.get(&item.orig),
+                    path_states.get(&recovery_name_key(&item.orig)),
                     Some(ProbeState::Present { .. })
                 );
                 if unrelated_at_tmp || unrelated_at_orig {
@@ -1642,7 +1758,19 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
             let item = &items[idx];
             let exp_fid = item.file_id.unwrap();
             let cur = current_loc[idx].clone().unwrap();
-            let orig_free = matches!(path_states.get(&item.orig), Some(ProbeState::Absent));
+            let orig_key = recovery_name_key(&item.orig);
+            let cur_key = recovery_name_key(&cur);
+            let orig_free = match path_states.get(&orig_key) {
+                Some(ProbeState::Absent) => true,
+                // Case-only rename rollback (`FOO.txt` -> `foo.txt` on Windows NTFS): the slot is
+                // occupied only by this exact same verified file identity!
+                Some(ProbeState::Present {
+                    id,
+                    is_reparse: false,
+                    ..
+                }) if *id == exp_fid && cur_key == orig_key => true,
+                _ => false,
+            };
             if !orig_free {
                 next_remaining.push(idx);
                 continue;
@@ -1657,20 +1785,23 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
                 return out;
             }
             let cur_is_dir = matches!(
-                path_states.get(&cur),
+                path_states.get(&cur_key),
                 Some(ProbeState::Present { is_dir: true, .. })
             );
             let src = dir.join(&cur);
             let dst = dir.join(&item.orig);
             match verify_and_rename_noreplace_in_dir(&dir, exp_dir_id, &src, &dst, exp_fid) {
                 Ok(()) => {
-                    path_states.insert(cur.clone(), ProbeState::Absent);
+                    if cur_key != orig_key {
+                        path_states.insert(cur_key, ProbeState::Absent);
+                    }
                     path_states.insert(
-                        item.orig.clone(),
+                        orig_key,
                         ProbeState::Present {
                             id: exp_fid,
                             is_reparse: false,
                             is_dir: cur_is_dir,
+                            actual_name: Some(item.orig.clone()),
                         },
                     );
                     current_loc[idx] = Some(item.orig.clone());
@@ -1715,7 +1846,7 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
         let mut blocker_conflict = false;
         for &idx in &remaining {
             let item = &items[idx];
-            match path_states.get(&item.orig) {
+            match path_states.get(&recovery_name_key(&item.orig)) {
                 Some(ProbeState::Present {
                     id,
                     is_reparse: false,
@@ -1748,7 +1879,7 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
         let break_fid = break_item.file_id.unwrap();
         let break_cur = current_loc[break_idx].clone().unwrap();
         let break_is_dir = matches!(
-            path_states.get(&break_cur),
+            path_states.get(&recovery_name_key(&break_cur)),
             Some(ProbeState::Present { is_dir: true, .. })
         );
         let mut hold_name = None;
@@ -1804,13 +1935,14 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
             break_fid,
         ) {
             Ok(()) => {
-                path_states.insert(break_cur.clone(), ProbeState::Absent);
+                path_states.insert(recovery_name_key(&break_cur), ProbeState::Absent);
                 path_states.insert(
-                    hold_name.clone(),
+                    recovery_name_key(&hold_name),
                     ProbeState::Present {
                         id: break_fid,
                         is_reparse: false,
                         is_dir: break_is_dir,
+                        actual_name: Some(hold_name.clone()),
                     },
                 );
                 current_loc[break_idx] = Some(hold_name);
@@ -2012,6 +2144,7 @@ fn execute_plan_with_recovery_dir(
             id,
             is_dir: true,
             is_reparse: false,
+            ..
         } => id,
         ProbeState::Present { .. } => {
             return (
@@ -3092,6 +3225,49 @@ mod a07_v3_tests {
         assert_eq!(std::fs::read(dir.join("A.txt")).unwrap(), b"DATA-A");
         assert_eq!(std::fs::read(dir.join("B.txt")).unwrap(), b"DATA-B");
         assert_eq!(std::fs::read(dir.join("C.txt")).unwrap(), b"DATA-C");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn case_only_rename_journal_rollback_restores_original_casing() {
+        let (root, dir, rec) = mkroot("case-only-rollback");
+        let orig = dir.join("FOO.txt");
+        std::fs::write(&orig, b"CASE-ONLY-PAYLOAD").unwrap();
+        let fid = format_triple_id(file_id_of_handle(&orig).unwrap());
+        let dir_id = format_triple_id(capture_dir_id(&dir).unwrap());
+        let rnj = rec.join("rename-case-only.rnj");
+        {
+            let mut w = rf_win::journal::Writer::create(&rnj).unwrap();
+            w.record(&["V", "2", "txcase"]).unwrap();
+            w.record(&["D", &dir.to_string_lossy(), &dir_id]).unwrap();
+            w.record(&["L", "0", "foo.txt", "~rf1_0_0.tmp", "FOO.txt", &fid])
+                .unwrap();
+            // Add a second incomplete item still at temp so `all_at_final` is false and rollback runs.
+            let b_tmp = dir.join("~rf1_1_0.tmp");
+            std::fs::write(&b_tmp, b"SECOND-FILE").unwrap();
+            let fid2 = format_triple_id(file_id_of_handle(&b_tmp).unwrap());
+            w.record(&["L", "1", "bar.txt", "~rf1_1_0.tmp", "baz.txt", &fid2])
+                .unwrap();
+            w.record(&["P", "2"]).unwrap();
+            w.sync().unwrap();
+        }
+        let out = rollback_rename_journal(&rnj);
+        assert_eq!(out.errors, Vec::<String>::new(), "{out:?}");
+        assert_eq!(out.conflicts, 0, "{out:?}");
+        assert!(out.journal_removed);
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|n| n == "foo.txt"),
+            "expected exact original lowercase casing 'foo.txt', got {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "bar.txt"),
+            "expected restored 'bar.txt', got {names:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

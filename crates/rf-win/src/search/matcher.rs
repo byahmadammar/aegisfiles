@@ -5,14 +5,21 @@
 /// Turkish letters as their plain ones ("sarki" finds "Şarkı"), and Arabic vocalization, Tatweel
 /// and decomposed names fold the way the folder filter folds them, so a name found there is found
 /// here too.
+#[cfg(test)]
 pub(crate) fn fold(s: &str) -> Vec<char> {
     rf_core::entry::fold_search_chars(s)
 }
 
 pub(crate) enum Matcher {
     All,
-    Substr(Vec<char>),
-    Glob(Vec<char>),
+    Substr {
+        needle: String,
+        has_non_ascii: bool,
+    },
+    Glob {
+        pattern: Vec<char>,
+        has_non_ascii: bool,
+    },
     /// `ext:pdf` words in the text: the extension is one of those, and the name matches what the other words ask.
     Ext(Box<Matcher>, rf_core::namefilter::NameFilter),
 }
@@ -23,29 +30,76 @@ impl Matcher {
             let f = rf_core::namefilter::parse(pattern);
             return Matcher::Ext(Box::new(Matcher::new(&f.name)), f);
         }
-        let mut p = fold(pattern.trim());
-        if p.is_empty() {
+        let needle = rf_core::entry::fold_search(pattern.trim());
+        if needle.is_empty() {
             Matcher::All
-        } else if p.iter().any(|&c| c == '*' || c == '?') {
-            p.dedup_by(|a, b| *a == '*' && *b == '*');
-            if p.as_slice() == ['*'] {
+        } else if needle.contains(['*', '?']) {
+            let mut pattern: Vec<char> = needle.chars().collect();
+            pattern.dedup_by(|a, b| *a == '*' && *b == '*');
+            if pattern.as_slice() == ['*'] {
                 Matcher::All
             } else {
-                Matcher::Glob(p)
+                let has_non_ascii = !needle.is_ascii();
+                Matcher::Glob {
+                    pattern,
+                    has_non_ascii,
+                }
             }
         } else {
-            Matcher::Substr(p)
+            let has_non_ascii = !needle.is_ascii();
+            Matcher::Substr {
+                needle,
+                has_non_ascii,
+            }
         }
     }
 
     pub(crate) fn is_match(&self, name: &str) -> bool {
+        thread_local! {
+            static FOLD_BUF: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+            static CHAR_BUF: std::cell::RefCell<Vec<char>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         match self {
             Matcher::All => true,
-            Matcher::Substr(p) => {
-                let n = fold(name);
-                n.len() >= p.len() && n.windows(p.len()).any(|w| w == p.as_slice())
+            Matcher::Substr {
+                needle,
+                has_non_ascii,
+            } => {
+                if name.is_ascii() {
+                    if *has_non_ascii {
+                        // Folded search never maps ASCII input to non-ASCII characters.
+                        return false;
+                    }
+                    let nb = needle.as_bytes();
+                    return name
+                        .as_bytes()
+                        .windows(nb.len())
+                        .any(|w| w.eq_ignore_ascii_case(nb));
+                }
+                FOLD_BUF.with(|buf| {
+                    let mut buf = buf.borrow_mut();
+                    rf_core::entry::fold_search_into(name, &mut buf);
+                    buf.contains(needle.as_str())
+                })
             }
-            Matcher::Glob(p) => glob_match(p, &fold(name)),
+            Matcher::Glob {
+                pattern,
+                has_non_ascii,
+            } => {
+                if *has_non_ascii && name.is_ascii() {
+                    return false;
+                }
+                FOLD_BUF.with(|fbuf| {
+                    CHAR_BUF.with(|cbuf| {
+                        let mut folded = fbuf.borrow_mut();
+                        rf_core::entry::fold_search_into(name, &mut folded);
+                        let mut chars = cbuf.borrow_mut();
+                        chars.clear();
+                        chars.extend(folded.chars());
+                        glob_match(pattern, &chars)
+                    })
+                })
+            }
             Matcher::Ext(m, f) => f.ext_ok(name) && m.is_match(name),
         }
     }

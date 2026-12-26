@@ -1261,6 +1261,15 @@ mod tests {
             vis_split.ends_with(".7z.001"),
             "split archive extension must stay LTR at end: {vis_split:?}"
         );
+
+        // Interior BiDi isolates and ALM (U+061C) must be stripped from displayed filenames and warnings.
+        let iso_spoof = "invoice_\u{2067}fdp.exe\u{2069}";
+        assert_eq!(display_filename(iso_spoof), "invoice_fdp.exe");
+        let alm_spoof = "report\u{061C}fdp.exe";
+        assert!(has_bidi_override_spoof(alm_spoof));
+        assert_eq!(display_filename(alm_spoof), "reportfdp.exe");
+        assert!(bidi_spoof_warning_text(alm_spoof, false).contains("reportfdp.exe"));
+        assert!(!bidi_spoof_warning_text("a\u{200F}\u{200E}b.exe", false).contains('\u{200F}'));
     }
 
     #[test]

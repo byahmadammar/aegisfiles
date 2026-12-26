@@ -312,14 +312,137 @@ fn open_regular_non_reparse_read(path: &Path) -> io::Result<File> {
 
 #[cfg(not(any(windows, unix)))]
 fn open_regular_non_reparse_read(path: &Path) -> io::Result<File> {
-    let meta = fs::symlink_metadata(path)?;
-    if is_reparse_metadata(&meta) || !meta.is_file() {
+    let lmeta = fs::symlink_metadata(path)?;
+    if is_reparse_metadata(&lmeta) || !lmeta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("refusing non-regular or symlink path '{}'", path.display()),
         ));
     }
-    File::open(path)
+    let file = File::open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("opened path '{}' is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn final_path_of_handle(file: &File, label: &Path) -> io::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW,
+        VOLUME_NAME_DOS,
+    };
+    let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(VOLUME_NAME_DOS.0 | FILE_NAME_NORMALIZED.0);
+    let mut buf = vec![0u16; 512];
+    let mut len = unsafe {
+        GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buf, flags)
+    } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= buf.len() {
+        buf.resize(len + 2, 0);
+        len = unsafe {
+            GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buf, flags)
+        } as usize;
+        if len == 0 || len >= buf.len() {
+            return Err(io::Error::other(format!(
+                "GetFinalPathNameByHandleW failed for '{}'",
+                label.display()
+            )));
+        }
+    }
+    let raw = String::from_utf16(&buf[..len])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw)
+        .trim_end_matches('\\')
+        .to_lowercase())
+}
+
+#[cfg(windows)]
+fn open_pinned_non_reparse_dir(dir: &Path) -> io::Result<(File, String)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+    const FILE_READ_ATTRIBUTES_RAW: u32 = 0x0080;
+    const FILE_FLAG_BACKUP_SEMANTICS_RAW: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT_RAW: u32 = 0x0020_0000;
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES_RAW)
+        .share_mode(1 | 2 | 4)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS_RAW | FILE_FLAG_OPEN_REPARSE_POINT_RAW)
+        .open(dir)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|e| io::Error::other(format!("GetFileInformationByHandle '{}': {e}", dir.display())))?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing reparse directory '{}'", dir.display()),
+        ));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("base path is not a directory '{}'", dir.display()),
+        ));
+    }
+    let final_path = final_path_of_handle(&file, dir)?;
+    Ok((file, final_path))
+}
+
+#[cfg(windows)]
+fn stream_file_digests_within_base(
+    path: &Path,
+    base_final_lower: &str,
+    rel_path: &Path,
+    cancel: &dyn Fn() -> bool,
+) -> io::Result<FileDigest> {
+    let mut file = open_regular_non_reparse_read(path)?;
+    let before = query_handle_identity(&file, path)?;
+    // Verify the opened handle's kernel-resolved final path stays strictly under the pinned
+    // `base_dir` AND ends with the expected relative path, eliminating intermediate-junction TOCTOU.
+    let actual_final = final_path_of_handle(&file, path)?;
+    let expected_suffix = rel_path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect::<Vec<_>>()
+        .join("\\");
+    let expected_final = format!("{base_final_lower}\\{expected_suffix}");
+    if actual_final != expected_final {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing redirected path '{}' (resolved outside base directory)",
+                path.display()
+            ),
+        ));
+    }
+    let digest = stream_reader_digests(&mut file, cancel)?;
+    let after = query_handle_identity(&file, path)?;
+    if before != after || digest.bytes_read != before.size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file '{}' mutated while hashing (before={before:?}, after={after:?}, bytes_read={})",
+                path.display(),
+                digest.bytes_read
+            ),
+        ));
+    }
+    Ok(digest)
 }
 
 fn stream_open_file_digests_bound(
@@ -958,6 +1081,9 @@ pub fn verify_sha256_manifest_in_dir(
     }
     #[cfg(not(unix))]
     {
+        #[cfg(windows)]
+        let (_pinned_base, base_final_lower) = open_pinned_non_reparse_dir(base_dir)?;
+        #[cfg(not(windows))]
         ensure_non_reparse_dir(base_dir)?;
         let parsed = parse_sha256_manifest(manifest_text)?;
 
@@ -978,6 +1104,11 @@ pub fn verify_sha256_manifest_in_dir(
                 .collect::<Vec<_>>()
                 .join("/");
 
+            #[cfg(windows)]
+            let verified = resolve_checked_target(base_dir, &rel_path).and_then(|full| {
+                stream_file_digests_within_base(&full, &base_final_lower, &rel_path, cancel)
+            });
+            #[cfg(not(windows))]
             let verified = resolve_checked_target(base_dir, &rel_path)
                 .and_then(|full| stream_file_digests_handle_bound(&full, cancel));
 
@@ -1271,6 +1402,14 @@ mod tests {
         assert_eq!(bad_report.passed, 0);
         assert_eq!(bad_report.failed, 1);
         assert!(!bad_report.entries[0].ok);
+
+        // Superscript COM/LPT and trailing-space stem device names must be rejected.
+        for bad_name in ["COM¹.txt", "LPT².bin", "NUL .txt", "CONIN$.log"] {
+            assert!(
+                validate_sidecar_relative_path(bad_name).is_err(),
+                "expected reserved device name rejection for {bad_name:?}"
+            );
+        }
         assert_eq!(
             bad_report.entries[0].error.as_deref(),
             Some("sha256 mismatch")

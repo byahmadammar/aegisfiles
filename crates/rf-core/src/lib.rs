@@ -497,25 +497,71 @@ pub mod sec {
     }
 }
 
+#[cfg(windows)]
+fn rename_no_replace(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lpexistingfilename: *const u16,
+            lpnewfilename: *const u16,
+            dwflags: u32,
+        ) -> i32;
+    }
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let wide = |p: &std::path::Path| -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let s = wide(src);
+    let d = wide(dst);
+    if unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dst) {
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "destination already exists",
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::rename(src, dst),
+        Err(e) => Err(e),
+    }
+}
+
 /// Renames an unreadable settings/data file to `<name>.bozuk-<ms>-<pid>-<seq>-<rand>` without
 /// overwriting any existing backup (including dangling symlinks). Fails closed (`Err`) if the
 /// move fails so callers can abort overwriting the corrupt file on disk (Codex A11).
 pub fn backup_corrupt_checked(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let base_name = path
+        .file_name()
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot back up path without a filename",
+            )
+        })?
+        .to_os_string();
     let src_meta = std::fs::symlink_metadata(path)?;
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let base_name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pid = std::process::id();
 
-    let can_hard_link = src_meta.is_file() && !src_meta.file_type().is_symlink();
-    for attempt in 0..64u32 {
+    let can_hard_link =
+        cfg!(not(windows)) && src_meta.is_file() && !src_meta.file_type().is_symlink();
+    for attempt in 0..1024u32 {
         let rand = sec::next_entropy_u64();
         let mut name = base_name.clone();
         if attempt == 0 {
@@ -538,7 +584,7 @@ pub fn backup_corrupt_checked(path: &std::path::Path) -> std::io::Result<std::pa
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(_) => {
                     // Filesystem may not support hard links (e.g. FAT32/FUSE); fall back to
-                    // symlink_metadata non-clobber check + rename below.
+                    // non-clobber check + rename_no_replace below.
                 }
             }
         }
@@ -546,14 +592,24 @@ pub fn backup_corrupt_checked(path: &std::path::Path) -> std::io::Result<std::pa
         if std::fs::symlink_metadata(&dest).is_ok() {
             continue;
         }
-        std::fs::rename(path, &dest)?;
-        let _ = sec::sync_parent_dir(&dest);
-        return Ok(dest);
+        match rename_no_replace(path, &dest) {
+            Ok(()) => {
+                let _ = sec::sync_parent_dir(&dest);
+                return Ok(dest);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || matches!(e.raw_os_error(), Some(80 | 183)) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
-        "failed to allocate unique corrupt-file backup name",
+        "could not allocate a unique corrupt backup path",
     ))
 }
 
@@ -727,6 +783,18 @@ mod sec_tests {
     #[cfg(unix)]
     #[test]
     fn backup_corrupt_checked_preserves_file_and_never_clobbers_dangling_symlink() {
+        assert_eq!(
+            backup_corrupt_checked(std::path::Path::new(""))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            backup_corrupt_checked(std::path::Path::new("/"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
         let dir = test_dir("bozuk");
         let broken = dir.join("settings.toml");
         std::fs::write(&broken, b"not = [valid").unwrap();

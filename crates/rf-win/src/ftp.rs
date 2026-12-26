@@ -734,7 +734,7 @@ fn delete_on(conn: &Handle, path: &str, is_dir: bool, depth: u32) -> std::io::Re
 
 /// Renames `url` to `new_name` in the same directory.
 pub fn rename(url: &str, new_name: &str) -> std::io::Result<()> {
-    safe_leaf_name(new_name)?;
+    let new_name = safe_leaf_name(new_name)?;
     let u = parsed(url)?;
     if u.path == "/" {
         return Err(std::io::Error::new(
@@ -755,7 +755,7 @@ pub fn rename(url: &str, new_name: &str) -> std::io::Result<()> {
 
 /// Makes the directory `name` inside `dir_url`.
 pub fn make_dir(dir_url: &str, name: &str) -> std::io::Result<()> {
-    safe_leaf_name(name)?;
+    let name = safe_leaf_name(name)?;
     let u = parsed(dir_url)?;
     let (_s, conn) = connect(&u)?;
     let w = wide(join(&u.path, name));
@@ -866,7 +866,7 @@ pub fn download_into(
     if local.symlink_metadata().is_ok() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            format!("already exists: {name}"),
+            format!("{name}: already exists"),
         ));
     }
     let (_s, conn) = connect(&u)?;
@@ -876,20 +876,34 @@ pub fn download_into(
 
 fn fetch(conn: &Handle, path: &str, is_dir: bool, local: &Path, depth: u32) -> std::io::Result<()> {
     if !is_dir {
-        if depth == 0
-            && let Some(parent) = local.parent()
-            && !parent.as_os_str().is_empty()
-        {
+        if local.symlink_metadata().is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{}: already exists", local.display()),
+            ));
+        }
+        let parent = local
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if depth == 0 {
             std::fs::create_dir_all(parent)?;
         }
-        // Atomic non-clobbering CREATE_NEW refuses pre-existing files and symlinks/reparse points
-        // without TOCTOU; any mid-stream error cleans up the partial file.
-        let mut to = std::fs::File::create_new(local)?;
-        if let Err(e) = stream_ftp_file_to_writer(conn, path, &mut to) {
-            drop(to);
-            let _ = std::fs::remove_file(local);
+        // Stage via CSPRNG `create_new` sibling file + `stream_ftp_file_to_writer` (flush+sync)
+        // and publish via atomic `rename_no_replace`, so partial transfers never appear at `local`
+        // and existing files or symlinks/reparse points are never overwritten.
+        let (mut to, stage_path) = rf_core::sec::create_unique_temp_file(parent, ".rf-ftp-dl")?;
+        let copy_res = stream_ftp_file_to_writer(conn, path, &mut to);
+        drop(to);
+        if let Err(e) = copy_res {
+            let _ = std::fs::remove_file(&stage_path);
             return Err(e);
         }
+        if let Err(e) = crate::fileops::rename_no_replace(&stage_path, local) {
+            let _ = std::fs::remove_file(&stage_path);
+            return Err(e);
+        }
+        let _ = rf_core::sec::sync_parent_dir(local);
         return Ok(());
     }
     if depth > 64 {
@@ -931,11 +945,17 @@ pub fn upload_tree(local: &Path, dir_url: &str) -> std::io::Result<()> {
 }
 
 fn upload_tree_inner(local: &Path, dir_url: &str, depth: u32) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     let meta = std::fs::symlink_metadata(local)?;
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("refusing to upload symlink: {}", local.display()),
+            format!(
+                "refusing to upload symlink or reparse point '{}'",
+                local.display()
+            ),
         ));
     }
     if !meta.is_dir() {

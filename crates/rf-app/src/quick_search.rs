@@ -2065,6 +2065,20 @@ impl QuickSearch {
                         return;
                     }
                 };
+                if let Some(fname) = verified.file_name().and_then(|n| n.to_str())
+                    && crate::rtl::has_bidi_override_spoof(fname)
+                {
+                    let rtl_ui = crate::i18n::is_rtl_active();
+                    let title = if rtl_ui {
+                        "تحذير أمني - BiDi/RLO"
+                    } else {
+                        "Security Warning - BiDi/RLO"
+                    };
+                    let body = crate::rtl::bidi_spoof_warning_text(fname, rtl_ui);
+                    if !rf_win::dialogs::confirm_warning_default_no(title, &body) {
+                        return;
+                    }
+                }
                 launch(move || {
                     if let Err(e) = rf_win::openrules::open(&verified) {
                         log::warn!(
@@ -2446,6 +2460,16 @@ impl Render for QuickSearch {
             }
             child += 1;
             let sel = ix == self.selected;
+            let has_bidi_spoof = match &item.target {
+                Target::Path { path, .. } => {
+                    crate::rtl::has_bidi_override_spoof(&item.title)
+                        || path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(crate::rtl::has_bidi_override_spoof)
+                }
+                _ => false,
+            };
             let (title_text, detail_text) = display_item_text(item);
             let title: SharedString = title_text.into();
             let hint = if sel {
@@ -2475,7 +2499,25 @@ impl Render for QuickSearch {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().truncate().child(title))
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().min_w_0().text_sm().truncate().child(title))
+                                    .when(has_bidi_spoof, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1()
+                                                .rounded(px(3.))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.danger)
+                                                .child("[!BiDi]"),
+                                        )
+                                    }),
+                            )
                             .when(!detail_text.is_empty(), |d| {
                                 d.child(
                                     div()

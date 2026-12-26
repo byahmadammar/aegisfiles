@@ -3787,5 +3787,32 @@ pub mod remote {
             assert!(mock.files.is_empty());
             let _ = std::fs::remove_dir_all(&root);
         }
+
+        #[test]
+        fn redact_remote_url_strips_special_char_credentials() {
+            assert_eq!(
+                redact_remote_url("sftp://user:p@ss?#123@host.example:2222/dir/a@b.txt"),
+                "sftp://host.example:2222/dir/a@b.txt"
+            );
+            assert_eq!(
+                redact_remote_url("sftp://host.example/pub/file.bin"),
+                "sftp://host.example/pub/file.bin"
+            );
+        }
+
+        #[test]
+        fn local_handle_stamp_detects_content_growth() {
+            let p = std::env::temp_dir().join(format!("rf-linux-stamp-{}.bin", std::process::id()));
+            std::fs::write(&p, b"abc").unwrap();
+            let f = std::fs::File::open(&p).unwrap();
+            let pre = local_handle_stamp(&f).unwrap();
+            assert_eq!(pre.byte_len, 3);
+            std::fs::write(&p, b"abcdef").unwrap();
+            let post = local_handle_stamp(&f).unwrap();
+            assert_ne!(pre, post);
+            assert_eq!(post.byte_len, 6);
+            drop(f);
+            let _ = std::fs::remove_file(&p);
+        }
     }
 }

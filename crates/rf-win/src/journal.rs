@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const FILE_SHARE_READ: u32 = 1;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const ERROR_SHARING_VIOLATION: i32 = 32;
 
 static REWRITE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -27,7 +28,7 @@ pub struct Writer {
     out: BufWriter<File>,
 }
 
-fn verify_plain_file(f: &File) -> io::Result<()> {
+fn verify_plain_file(f: &File, path: &Path) -> io::Result<()> {
     let meta = f.metadata()?;
     if !meta.is_file()
         || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
@@ -35,7 +36,10 @@ fn verify_plain_file(f: &File) -> io::Result<()> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "journal path is a symlink, reparse point, or non-regular file",
+            format!(
+                "refusing symlink, reparse-point, or non-regular journal '{}'",
+                path.display()
+            ),
         ));
     }
     Ok(())
@@ -50,7 +54,10 @@ fn is_plain_file_if_present(path: &Path) -> io::Result<()> {
         {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "journal target is a symlink, reparse point, or non-regular file",
+                format!(
+                    "refusing symlink, reparse-point, or non-regular journal target '{}'",
+                    path.display()
+                ),
             ))
         }
         Ok(_) => Ok(()),
@@ -72,9 +79,13 @@ fn validate_fields(fields: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
-fn line(fields: &[&str]) -> String {
+fn line(fields: &[&str]) -> io::Result<String> {
+    validate_fields(fields)?;
     let payload = fields.join("\t");
-    format!("{:08x}\t{payload}\n", crc32fast::hash(payload.as_bytes()))
+    Ok(format!(
+        "{:08x}\t{payload}\n",
+        crc32fast::hash(payload.as_bytes())
+    ))
 }
 
 impl Writer {
@@ -86,7 +97,7 @@ impl Writer {
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        if let Err(e) = verify_plain_file(&f) {
+        if let Err(e) = verify_plain_file(&f, path) {
             drop(f);
             let _ = std::fs::remove_file(path);
             return Err(e);
@@ -103,15 +114,15 @@ impl Writer {
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        verify_plain_file(&f)?;
+        verify_plain_file(&f, path)?;
         Ok(Self {
             out: BufWriter::with_capacity(64 << 10, f),
         })
     }
 
     pub fn record(&mut self, fields: &[&str]) -> io::Result<()> {
-        validate_fields(fields)?;
-        self.out.write_all(line(fields).as_bytes())
+        let encoded = line(fields)?;
+        self.out.write_all(encoded.as_bytes())
     }
 
     /// Everything written so far is on the disk when this returns.
@@ -169,9 +180,10 @@ fn parse_journal_bytes(bytes: &[u8]) -> ReadReport {
 pub fn read_checked(path: &Path) -> io::Result<ReadReport> {
     let mut f = OpenOptions::new()
         .read(true)
+        .share_mode(FILE_SHARE_READ | 2)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    verify_plain_file(&f)?;
+    verify_plain_file(&f, path)?;
     let mut bytes = Vec::new();
     f.read_to_end(&mut bytes)?;
     Ok(parse_journal_bytes(&bytes))
@@ -231,14 +243,18 @@ pub fn rewrite(path: &Path, records: &[Vec<String>]) -> io::Result<Writer> {
 }
 
 /// True while a writer has the journal open (its job is running, maybe in another process).
+/// Only `ERROR_SHARING_VIOLATION` counts as active; read-only or ACL-denied journals are NOT
+/// misclassified as running so discovery still surfaces them cleanly.
 pub fn in_use(path: &Path) -> bool {
-    OpenOptions::new()
+    match OpenOptions::new()
         .append(true)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
-        .is_err()
-        && std::fs::symlink_metadata(path).is_ok()
+    {
+        Ok(_) => false,
+        Err(e) => e.raw_os_error() == Some(ERROR_SHARING_VIOLATION),
+    }
 }
 
 #[cfg(test)]
@@ -264,9 +280,9 @@ mod tests {
         assert!(!in_use(&p));
         // a torn record (no newline) and garbage after a crash
         let mut f = OpenOptions::new().append(true).open(&p).unwrap();
-        f.write_all(line(&["F", "1"]).as_bytes()).unwrap();
+        f.write_all(line(&["F", "1"]).unwrap().as_bytes()).unwrap();
         f.write_all(b"deadbeef\tF\t2\n").unwrap();
-        f.write_all(line(&["F", "3"]).as_bytes()).unwrap();
+        f.write_all(line(&["F", "3"]).unwrap().as_bytes()).unwrap();
         f.write_all(b"0123").unwrap();
         drop(f);
         let r = read(&p).unwrap();
@@ -312,9 +328,37 @@ mod tests {
         }
 
         // Valid 8-hex CRC parses cleanly.
-        let good = line(&["F", "0"]);
+        let good = line(&["F", "0"]).unwrap();
         let rep_good = parse_journal_bytes(good.as_bytes());
         assert_eq!(rep_good.records, vec![vec!["F".to_string(), "0".into()]]);
         assert!(!rep_good.has_corrupt_tail);
+    }
+
+    #[test]
+    fn record_rejects_tabs_newlines_and_readonly_is_not_in_use() {
+        let p = tmp("sanitize-ro");
+        {
+            let mut w = Writer::create(&p).unwrap();
+            for bad in ["a\tb", "a\nb", "a\rb", "a\0b"] {
+                let err = w.record(&["E", "x", bad]).expect_err("must reject delimiter");
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            }
+            w.record(&["B", "c", "0", "0", r"C:\dst", r"C:\src"]).unwrap();
+            w.sync().unwrap();
+            assert!(in_use(&p));
+        }
+        assert!(!in_use(&p));
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&p, perms).unwrap();
+        assert!(
+            !in_use(&p),
+            "read-only journal must not be misclassified as actively in_use"
+        );
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&p, perms).unwrap();
+        let _ = std::fs::remove_file(&p);
     }
 }

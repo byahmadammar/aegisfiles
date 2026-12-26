@@ -610,7 +610,7 @@ fn validate_single_filename(name: &str) -> anyhow::Result<()> {
         || name == ".."
         || name.ends_with('.')
         || name.ends_with(' ')
-        || name.bytes().any(|b| b < 0x20)
+        || name.chars().any(char::is_control)
         || name.contains(['\\', '/', ':', '<', '>', '"', '|', '?', '*'])
         || is_reserved_dos_device_stem(name)
     {
@@ -1101,6 +1101,9 @@ fn item_path(it: &IShellItem) -> Option<PathBuf> {
 struct Sink {
     tracker: Arc<Tracker>,
     last: std::sync::Mutex<(u32, u32)>,
+    /// Destination paths that already existed before `PreCopyItem`, used as defense-in-depth
+    /// alongside `TSF_OVERWRITE_EXIST` so Copy Undo never recycles an overwritten target.
+    pre_existing_copy_targets: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Raised at the engine's first sign of life (see `engine_guard::supervise`).
     life: Arc<Life>,
 }
@@ -1207,9 +1210,27 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         &self,
         _f: u32,
         item: Ref<IShellItem>,
-        _d: Ref<IShellItem>,
-        _n: &PCWSTR,
+        dest_folder: Ref<IShellItem>,
+        new_name: &PCWSTR,
     ) -> windows_core::Result<()> {
+        if let Some(dir) = dest_folder.as_ref().and_then(item_path) {
+            let leaf = unsafe { (!new_name.is_null()).then(|| new_name.to_string().ok()).flatten() }
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    item.as_ref()
+                        .and_then(item_path)
+                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                });
+            if let Some(leaf) = leaf {
+                let candidate = dir.join(leaf);
+                if std::fs::symlink_metadata(&candidate).is_ok() {
+                    self.pre_existing_copy_targets
+                        .lock()
+                        .unwrap()
+                        .insert(plain_key(&candidate));
+                }
+            }
+        }
         self.item(item);
         self.check()
     }
@@ -1230,10 +1251,15 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         {
             // Shell fallback (`IFileOperation`): capture exact item identity at completion time
             // without ever scanning destination trees post-copy (A08).
-            // Never claim a merged pre-existing directory; flag 0x0000_0008 = TSF_COPY_CREATION,
-            // 0x0000_0004 = TSF_OVERWRITE_EXIST.
-            const TSF_OVERWRITE_EXIST: u32 = 0x0000_0004;
-            let overwrote = (flags & TSF_OVERWRITE_EXIST) != 0;
+            // Never claim a merged pre-existing directory; per ShObjIdl_core.h
+            // `TSF_OVERWRITE_EXIST` is `0x0000_0002` (not `0x0000_0004`, which is `TSF_ALLOW_DECRYPTION`).
+            const TSF_OVERWRITE_EXIST: u32 = 0x0000_0002;
+            let pre_existed = self
+                .pre_existing_copy_targets
+                .lock()
+                .unwrap()
+                .remove(&plain_key(&dst));
+            let overwrote = (flags & TSF_OVERWRITE_EXIST) != 0 || pre_existed;
             if let Ok(meta) = std::fs::symlink_metadata(&dst)
                 && meta.is_file()
                 && !meta.file_type().is_symlink()
@@ -1337,6 +1363,7 @@ fn perform_tracked(
     let sink: IFileOperationProgressSink = Sink {
         tracker: tracker.clone(),
         last: std::sync::Mutex::new((0, 0)),
+        pre_existing_copy_targets: std::sync::Mutex::new(std::collections::HashSet::new()),
         life,
     }
     .into();
