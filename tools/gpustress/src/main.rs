@@ -10,6 +10,8 @@
 //! Intensity is a duty cycle over 100 ms windows. Hard time limit: default 20 s, max 120 s.
 //! Ctrl+C stops cleanly.
 
+#[cfg(windows)]
+mod win_main {
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -291,7 +293,7 @@ fn pick_adapter() -> windows::core::Result<IDXGIAdapter1> {
     }
 }
 
-fn main() {
+pub(super) fn main() {
     let args = parse_args();
     unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), true).ok() };
     if let Err(e) = run(&args) {
@@ -542,3 +544,12 @@ fn run(args: &Args) -> windows::core::Result<()> {
     }
     Ok(())
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_main::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

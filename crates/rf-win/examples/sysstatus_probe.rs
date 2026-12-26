@@ -4,12 +4,14 @@
 //!
 //!     cargo run -p rf-win --example sysstatus_probe --offline
 
+#[cfg(windows)]
+mod win_example {
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use rf_win::sysstatus::{audio, bluetooth, brightness, media, network, power};
 
-fn main() {
+pub(super) fn main() {
     println!("-- audio (read once)");
     let a = audio::read_once();
     println!(
@@ -193,3 +195,12 @@ fn main() {
         started.elapsed().as_millis()
     );
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

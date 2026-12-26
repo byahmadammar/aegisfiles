@@ -3,6 +3,8 @@
 //!
 //!   cargo run --release -p rf-win --example smallcopy -- <copybench work dir> [threads]
 
+#[cfg(windows)]
+mod win_example {
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -97,7 +99,7 @@ fn manual(a: &Path, b: &Path) {
     dst.set_times(times).unwrap();
 }
 
-fn main() {
+pub(super) fn main() {
     let mut args = std::env::args().skip(1);
     let work = PathBuf::from(args.next().expect("work dir"));
     let threads: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(16);
@@ -161,3 +163,12 @@ fn main() {
         );
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

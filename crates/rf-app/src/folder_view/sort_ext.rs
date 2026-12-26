@@ -723,6 +723,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn tag_ranks_are_found_by_the_lower_cased_path_of_each_entry() {
         let t = tag_table(&store());
@@ -827,6 +828,7 @@ mod tests {
         assert_eq!(ranks.iter().filter(|&&r| r != NO_RANK).count(), 1000);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_sort_by_tag_made_from_the_table_puts_the_users_first_tag_first() {
         let t = tag_table(&store());

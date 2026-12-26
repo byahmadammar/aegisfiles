@@ -2,6 +2,8 @@
 //! against Explorer: `start_explorer` is only called with a stand-in that does not exist.
 //! Children are created with CREATE_NO_WINDOW, so no window or console appears.
 
+#![cfg(windows)]
+
 use std::path::PathBuf;
 
 use rf_shellguard::sys::{HostLaunch, PidWait, Processes, Wait};

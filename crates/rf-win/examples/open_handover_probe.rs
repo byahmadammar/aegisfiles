@@ -19,6 +19,8 @@
 //!
 //! Nothing is written outside those folders and the registry is not touched.
 
+#[cfg(windows)]
+mod win_example {
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +31,7 @@ fn median(v: &mut [f64]) -> f64 {
     v[v.len() / 2]
 }
 
-fn main() {
+pub(super) fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(exe) = args.first() else {
         eprintln!("usage: open_handover_probe <rustyfiles.exe> [runs]");
@@ -111,3 +113,12 @@ fn main() {
         median(&mut proc_exit_ms)
     );
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

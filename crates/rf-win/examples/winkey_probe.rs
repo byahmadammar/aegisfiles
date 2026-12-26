@@ -5,6 +5,8 @@
 //!
 //!   cargo run -p rf-win --example winkey_probe
 
+#[cfg(windows)]
+mod win_example {
 use std::sync::Arc;
 
 use rf_win::switcher::hook::{FakeFeed, KeyFeed, LLKHF_ALTDOWN, LLKHF_INJECTED, VK_LMENU, VK_TAB};
@@ -56,7 +58,7 @@ fn show(name: &str, r: &mut Rig, script: &[(&str, u32, u32, u32, bool)]) {
     );
 }
 
-fn main() {
+pub(super) fn main() {
     let tap = [
         ("Win", VK_LWIN, 0x5B, 0, true),
         ("Win", VK_LWIN, 0x5B, 0, false),
@@ -100,3 +102,12 @@ fn main() {
     show("log-only: a tap", &mut l, &tap);
     show("log-only: Alt+Tab", &mut l, &alt_tab);
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

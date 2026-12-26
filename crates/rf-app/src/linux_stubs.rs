@@ -156,7 +156,10 @@ pub mod dock {
         }
     }
     pub mod weather_card {
-        pub fn cards() -> Vec<String> {
+        pub fn cards(
+            _p: &crate::theme::Palette,
+            _s: &crate::settings::Settings,
+        ) -> Vec<String> {
             Vec::new()
         }
     }
@@ -293,7 +296,12 @@ pub mod snip {
 
 pub mod desktop_page {
     use gpui_kit::*;
-    pub fn entries() -> Vec<()> {
+    #[allow(dead_code)]
+    pub(crate) struct Entry {
+        pub field: &'static str,
+        pub title: &'static str,
+    }
+    pub(crate) fn entries() -> Vec<Entry> {
         Vec::new()
     }
     pub fn page(_p: &crate::theme::Palette, _s: &crate::settings::Settings) -> Vec<AnyElement> {
@@ -303,7 +311,41 @@ pub mod desktop_page {
 
 pub mod dock_page {
     use gpui_kit::*;
-    pub fn entries() -> Vec<()> {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[allow(dead_code)]
+    pub(crate) enum Section {
+        General,
+        Left,
+        Middle,
+        Right,
+    }
+    impl Section {
+        #[allow(dead_code)]
+        pub(crate) const ALL: [Section; 4] = [
+            Section::General,
+            Section::Left,
+            Section::Middle,
+            Section::Right,
+        ];
+        #[allow(dead_code)]
+        pub(crate) fn sub(self) -> crate::settings_nav::Sub {
+            use crate::settings_nav::Sub;
+            match self {
+                Section::General => Sub::DockGeneral,
+                Section::Left => Sub::DockLeft,
+                Section::Middle => Sub::DockMiddle,
+                Section::Right => Sub::DockRight,
+            }
+        }
+    }
+    #[allow(dead_code)]
+    pub(crate) struct Entry {
+        pub field: &'static str,
+        pub section: Section,
+        pub title: &'static str,
+        pub desc: Option<&'static str>,
+    }
+    pub(crate) fn entries() -> Vec<Entry> {
         Vec::new()
     }
     pub fn while_turkish(_body: impl Fn()) {}

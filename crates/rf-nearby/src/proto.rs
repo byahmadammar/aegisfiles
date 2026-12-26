@@ -143,26 +143,60 @@ pub fn safe_parts(path: &str) -> Option<Vec<&str>> {
     }
 }
 
+/// True when `name`'s dot-delimited base (after trimming trailing spaces, which Windows strips
+/// before device-name resolution) is a reserved Windows DOS/extended device name.
+pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM¹"
+            | "COM²"
+            | "COM³"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
+    ) || (base.len() == 4
+        && (base.starts_with("COM") || base.starts_with("LPT"))
+        && base.as_bytes()[3].is_ascii_digit())
+}
+
+/// Windows name sanitization helper (exposed `pub(crate)` so adversarial tests exercise it on
+/// non-Windows hosts as well).
+pub(crate) fn local_name_windows(part: &str) -> String {
+    let mut s: String = part
+        .chars()
+        .map(|c| if "<>:\"|?*\\".contains(c) { '_' } else { c })
+        .collect();
+    while s.ends_with('.') || s.ends_with(' ') {
+        s.pop();
+    }
+    if s.is_empty() {
+        s.push('_');
+    }
+    if is_windows_reserved_name(&s) {
+        format!("_{s}")
+    } else {
+        s
+    }
+}
+
 /// A name from a peer as this platform can store it. On Windows: `<>:"|?*\` become `_`, trailing dots and spaces go, and a reserved
-/// device name (CON, NUL, COM1...) gets a leading `_`. Elsewhere a name is kept as it is (`/` and NUL can't occur: [`safe_parts`]).
+/// device name (CON, NUL, COM0-9, LPT0-9, CONIN$, CONOUT$, COM¹-³, LPT¹-³, including with trailing spaces before `.`) gets a leading `_`.
+/// Elsewhere a name is kept as it is (`/` and NUL can't occur: [`safe_parts`]).
 pub fn local_name(part: &str) -> String {
     if cfg!(windows) {
-        let mut s: String = part
-            .chars()
-            .map(|c| if "<>:\"|?*\\".contains(c) { '_' } else { c })
-            .collect();
-        while s.ends_with('.') || s.ends_with(' ') {
-            s.pop();
-        }
-        if s.is_empty() {
-            s.push('_');
-        }
-        let base = s.split('.').next().unwrap_or_default().to_ascii_uppercase();
-        let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || (base.len() == 4
-                && (base.starts_with("COM") || base.starts_with("LPT"))
-                && base.as_bytes()[3].is_ascii_digit());
-        if reserved { format!("_{s}") } else { s }
+        local_name_windows(part)
     } else {
         part.to_string()
     }
@@ -199,6 +233,51 @@ mod tests {
         assert_eq!(local_name("COM1.log"), "_COM1.log");
         assert_eq!(local_name("COMPUTER.txt"), "COMPUTER.txt");
         assert_eq!(local_name("..."), "_");
+    }
+
+    #[test]
+    fn adversarial_windows_reserved_device_names_with_spaces_and_extended_devices() {
+        for reserved in [
+            "CON .txt",
+            "con   .txt",
+            "NUL .bin",
+            "AUX .log",
+            "PRN .doc",
+            "COM0 .log",
+            "COM1 .log",
+            "COM9 .dat",
+            "LPT0 .dat",
+            "LPT9 .dat",
+            "CONIN$",
+            "CONIN$ .txt",
+            "conout$.bin",
+            "CONOUT$ .bin",
+            "COM¹",
+            "COM¹ .txt",
+            "com² .log",
+            "COM³.bin",
+            "LPT¹ .dat",
+            "lpt².txt",
+            "LPT³ .log",
+            "CON. . ",
+        ] {
+            let fixed = local_name_windows(reserved);
+            assert!(
+                fixed.starts_with('_'),
+                "Windows device name {reserved:?} must be prefixed with '_', got {fixed:?}"
+            );
+            assert!(
+                !is_windows_reserved_name(&fixed),
+                "sanitized name {fixed:?} must no longer be reserved"
+            );
+        }
+        for safe in ["COMPUTER.txt", "console.log", "normal .txt", ".CON", "LPT10.txt"] {
+            assert!(
+                !is_windows_reserved_name(safe),
+                "safe name {safe:?} must not be flagged as reserved"
+            );
+            assert_eq!(local_name_windows(safe), safe);
+        }
     }
 
     #[test]

@@ -2,7 +2,9 @@
 //!
 //!   cargo run --release -p rf-win --example tasklist
 
-fn main() {
+#[cfg(windows)]
+mod win_example {
+pub(super) fn main() {
     let start = std::time::Instant::now();
     let tasks = rf_win::tasklist::tasks();
     let took = start.elapsed();
@@ -21,3 +23,12 @@ fn main() {
     }
     println!("\n{n} pencere, {took:?}");
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

@@ -3,6 +3,8 @@
 //! and resolves a parent folder id to a path.
 //! `cargo run --release -p rf-win --example usn_probe -- C:\`
 
+#[cfg(windows)]
+mod win_example {
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
@@ -20,7 +22,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-fn main() {
+pub(super) fn main() {
     let root = std::env::args().nth(1).unwrap_or_else(|| "C:\\".into());
     let w = wide(&root);
     let h = unsafe {
@@ -171,3 +173,12 @@ fn main() {
         let _ = CloseHandle(HANDLE(h.0));
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

@@ -287,6 +287,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(windows)]
     #[test]
     fn what_the_user_typed_is_found_by_name_in_any_spelling() {
         assert_eq!(titles("aygıt yöneticisi")[0].0, "Aygıt Yöneticisi");
@@ -319,6 +320,7 @@ mod tests {
         assert_eq!(where_of(&s[0].entry), Where::Settings);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_name_ranks_above_a_search_word_and_the_same_name_stands_once() {
         let ses = titles("ses");

@@ -6,13 +6,15 @@
 //! (the dpi times the size), the panel is placed with the monitor's dpi, as the dock does; then the glass is printed at 0, 60, 120 and 220 ms
 //! after a press on the logo (the clock started at 0), and at 0, 40, 80 and 160 ms after a press that closes the open panel.
 
+#[cfg(windows)]
+mod win_example {
 use rf_win::dock::grow::{self, Corner, Motion, Spec};
 use rf_win::dock::hit;
 use rf_win::dock::layout::{self, Rect, Widths};
 use rf_win::dock::panel::{self, Side};
 use rf_win::dock::{size, startpage};
 
-fn main() {
+pub(super) fn main() {
     let a: Vec<f32> = std::env::args()
         .skip(1)
         .filter_map(|s| s.parse().ok())
@@ -111,3 +113,12 @@ fn main() {
         }
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

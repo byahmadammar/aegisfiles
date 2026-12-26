@@ -35,6 +35,7 @@ pub fn parse(path: &Path) -> Option<(String, String)> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn a_stream_travels_as_a_path_and_comes_back() {
         let url = "http://127.0.0.1:5123/api/torrents/3/stream/0?token=abc";

@@ -147,14 +147,20 @@ impl Wallpaper {
     }
 }
 
+fn sanitize_registry_path(raw: String) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| (c as u32) < 32 || c == '\x7f') {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
 /// The monitors the registry fallback paints: `(device, rect)`, the same picture on each.
 pub fn read_registry(reg: &dyn RegRead, monitors: &[(String, Rect)]) -> Wallpaper {
     let cu = Hive::CurrentUser;
     let path = reg
         .string(cu, KEY_DESKTOP, "WallPaper")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+        .and_then(sanitize_registry_path);
     let style = reg
         .string(cu, KEY_DESKTOP, "WallpaperStyle")
         .unwrap_or_default();
@@ -216,9 +222,7 @@ pub fn virtual_desktops(reg: &dyn RegRead) -> Vec<DesktopWallpaperValue> {
             let key = format!(r"{KEY_VIRTUAL_DESKTOPS}\Desktops\{guid}");
             let picture = reg
                 .string(cu, &key, "Wallpaper")
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from);
+                .and_then(sanitize_registry_path);
             DesktopWallpaperValue {
                 current: current
                     .as_deref()
@@ -439,9 +443,15 @@ impl CacheKey {
             ),
             None => "-".into(),
         };
+        let safe_path = self
+            .path
+            .replace('%', "%25")
+            .replace('|', "%7c")
+            .replace('\n', "%0a")
+            .replace('\r', "%0d")
+            .replace('\0', "%00");
         format!(
-            "rfwall{RENDER_VERSION}|{}|{}|{}|{}x{}|{}|{},{},{}|{:?}|{place}",
-            self.path,
+            "rfwall{RENDER_VERSION}|{safe_path}|{}|{}|{}x{}|{}|{},{},{}|{:?}|{place}",
             self.modified_ms,
             self.size,
             self.target.w,
@@ -455,10 +465,27 @@ impl CacheKey {
     }
 }
 
-/// Windows paths compare without case and with either slash; a `\\?\` prefix is not part of the name.
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .and_then(|_| s.get(prefix.len()..))
+}
+
+/// Windows paths compare without case and with either slash; a `\\?\`, `\\?\UNC\`, or `\\.\` prefix is normalised away.
 pub fn normalise_path(p: &Path) -> String {
     let s = p.to_string_lossy().replace('/', "\\");
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_lowercase()
+    let stripped = if let Some(rest) = strip_prefix_ascii_ci(&s, r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = strip_prefix_ascii_ci(&s, r"\\.\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else if let Some(rest) = s.strip_prefix(r"\\.\") {
+        rest.to_string()
+    } else {
+        s
+    };
+    stripped.to_lowercase()
 }
 
 #[cfg(test)]
@@ -1058,5 +1085,91 @@ mod tests {
             None,
             "reordered monitors must not fire a wallpaper change"
         );
+    }
+
+    #[test]
+    fn adversarial_registry_control_chars_unc_norm_and_cache_key_delimiters() {
+        let r_nul = MemRegistry::new().cu_string(KEY_DESKTOP, "WallPaper", "C:\\a.png\0evil");
+        assert!(read_registry(&r_nul, &mons()).monitors[0].picture.is_none());
+        let r_ctrl = MemRegistry::new().cu_string(KEY_DESKTOP, "WallPaper", "C:\\a\n.png");
+        assert!(read_registry(&r_ctrl, &mons()).monitors[0].picture.is_none());
+
+        assert_eq!(
+            normalise_path(Path::new(r"\\?\unc\srv\share\a.png")),
+            normalise_path(Path::new(r"\\srv\share\a.png"))
+        );
+        assert_eq!(
+            normalise_path(Path::new(r"\\.\D:\a.png")),
+            normalise_path(Path::new(r"D:\a.png"))
+        );
+
+        // Pipe delimiter in path must not collide with mtime/size fields of another CacheKey.
+        let m = Rect::new(0, 0, 1920, 1080);
+        let k1 = key(
+            "/tmp/a|10",
+            5,
+            1,
+            m,
+            m,
+            Position::Fill,
+            Rgb(0, 0, 0),
+            TileAnchor::Monitor,
+        );
+        let k2 = key(
+            "/tmp/a",
+            10,
+            5,
+            m,
+            m,
+            Position::Fill,
+            Rgb(0, 0, 0),
+            TileAnchor::Monitor,
+        );
+        assert_ne!(k1.canonical(), k2.canonical());
+    }
+
+    #[test]
+    fn adversarial_utf8_char_boundary_and_cache_key_percent_escape_injectivity() {
+        // Multi-byte UTF-8 characters straddling byte index 8 must never panic in normalise_path.
+        // In `r"C:\الوطن.jpg"`, `C:\` is 3 bytes, `ا` is 3..5, `ل` is 5..7, `و` is 7..9.
+        assert_eq!(
+            normalise_path(Path::new(r"C:\الوطن.jpg")),
+            r"c:\الوطن.jpg"
+        );
+        assert_eq!(
+            normalise_path(Path::new(r"C:\日本語画像.png")),
+            r"c:\日本語画像.png"
+        );
+        assert_eq!(
+            normalise_path(Path::new(r"D:\abc🎨pic.webp")),
+            r"d:\abc🎨pic.webp"
+        );
+        assert_eq!(
+            normalise_path(Path::new(r"\\?\UNC\srv\share\الوطن.jpg")),
+            r"\\srv\share\الوطن.jpg"
+        );
+
+        // `%` must ALWAYS be escaped to `%25` before `|`, `\n`, `\r`, `\0` so distinct paths
+        // can never collide on identical canonical cache keys.
+        let m = Rect::new(0, 0, 1920, 1080);
+        let mk = |p: &str| {
+            key(
+                p,
+                10,
+                5,
+                m,
+                m,
+                Position::Fill,
+                Rgb(0, 0, 0),
+                TileAnchor::Monitor,
+            )
+            .canonical()
+        };
+        assert_ne!(mk(r"c:\a|b"), mk(r"c:\a%7cb"));
+        assert_ne!(mk("c:\\a\nb"), mk(r"c:\a%0ab"));
+        assert_ne!(mk("c:\\a\rb"), mk(r"c:\a%0db"));
+        assert_ne!(mk("c:\\a\0b"), mk(r"c:\a%00b"));
+        assert_ne!(mk(r"c:\a%b"), mk(r"c:\a%25b"));
+        assert!(mk(r"c:\a%7cb").contains(r"c:\a%257cb"));
     }
 }

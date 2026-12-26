@@ -19,6 +19,8 @@
 //!
 //! `RF_URGENT=1` asks for the pane's pictures the way the fixed app does (see `req`).
 
+#[cfg(windows)]
+mod win_example {
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -244,7 +246,7 @@ fn line(name: &str, vals: &[f64]) {
     );
 }
 
-fn main() {
+pub(super) fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "warm".into());
     // `load` = every logical processor busy, `load=N` = N busy threads
     let load = std::env::args().find_map(|a| match a.as_str() {
@@ -980,3 +982,12 @@ fn busy2(load: Option<usize>) {
     drop(_l);
     let _ = std::fs::remove_dir_all(&f.dir);
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

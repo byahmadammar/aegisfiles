@@ -1,13 +1,15 @@
 //! Starts a copy with the journal on and kills the process part-way, like a crash or a power
 //! cut would: `crashcopy <source> <dest folder> <journal folder> <ms before the crash>`.
 //! The app's next start should offer to resume it.
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use rf_win::fileops::{Tracker, Transfer};
 
-fn main() {
+pub(super) fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let (src, dst, jdir, ms) = (
         PathBuf::from(&a[0]),
@@ -28,3 +30,12 @@ fn main() {
     let r = rf_win::fastcopy::transfer(Transfer::Copy, &[src], &dst, t);
     eprintln!("finished before the crash: {r:?}");
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

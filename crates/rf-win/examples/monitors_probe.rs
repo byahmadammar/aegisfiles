@@ -8,9 +8,11 @@
 //! title, name or path is read or printed) each monitor has and how many each dock would show of them with "every app everywhere" and
 //! "where the window is". Also how long the monitor list and the per-window monitor question take.
 
+#[cfg(windows)]
+mod win_example {
 use rf_win::dock::monitors::{self, AppsWhere, Wants};
 
-fn main() {
+pub(super) fn main() {
     let t0 = std::time::Instant::now();
     let displays = monitors::displays();
     let list_us = t0.elapsed().as_micros();
@@ -105,3 +107,12 @@ fn main() {
         );
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

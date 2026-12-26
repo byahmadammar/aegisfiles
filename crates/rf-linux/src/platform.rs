@@ -220,10 +220,17 @@ pub mod accent {
 
     pub fn parse_hex(text: &str) -> Option<u32> {
         let s = text.trim().trim_start_matches('#');
-        if s.len() != 6 {
+        if !s.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
-        u32::from_str_radix(s, 16).ok()
+        match s.len() {
+            6 => u32::from_str_radix(s, 16).ok(),
+            3 => {
+                let d: Vec<u32> = s.chars().filter_map(|c| c.to_digit(16)).collect();
+                Some((d[0] * 17) << 16 | (d[1] * 17) << 8 | d[2] * 17)
+            }
+            _ => None,
+        }
     }
 
     pub fn to_hex(color: u32) -> String {
@@ -1412,16 +1419,310 @@ pub mod drives {
     pub fn label_and_fs_of(_root: &Path) -> Option<(String, String)> {
         None
     }
+
+    /// Validates that `raw` is a safe local disk path on Linux (mirroring `rf_win::drives::validate_local_disk_path`):
+    /// - Lexically rejects empty, NUL/control chars, UNC / mixed-slash UNC (`\\`, `//`, `/\`, `\/`,
+    ///   `\??\`, `\\?\`, `\\.\`, `//?/`, `//./`), WebDAV (`@SSL`, `DavWWWRoot`), remote URI schemes
+    ///   (`http:`, `https:`, `file:`, `ftp:`, `sftp:`, `smb:`, `dav:`, `ssh:`, `nfs:`, `<scheme>://`),
+    ///   relative paths, and `..` traversal BEFORE touching the filesystem.
+    /// - Checks `volume_of` to reject network mounts (`cifs`, `nfs`, `sshfs`, `fuse.gvfsd-fuse`, etc.)
+    ///   both before and after resolving symlinks.
     pub fn validate_local_disk_path(raw: &str) -> Result<PathBuf, String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        validate_local_disk_path_with(raw, &|p| {
+            volume_of(p).is_some_and(|v| v.network) || crate::gvfs::is_mounted_path(p)
+        })
+    }
+
+    fn validate_local_disk_path_with(
+        raw: &str,
+        is_network: &dyn Fn(&Path) -> bool,
+    ) -> Result<PathBuf, String> {
+        let t = raw.trim();
+        if t.is_empty() {
             return Err("path is empty".into());
         }
-        let p = PathBuf::from(trimmed);
-        if !p.is_absolute() {
-            return Err(format!("path is not absolute: {trimmed}"));
+        if t.chars().any(|c| (c as u32) < 32 || c == '\x7f') {
+            return Err(format!("path contains control characters: {t:?}"));
         }
-        Ok(p)
+        let lower = t.to_ascii_lowercase();
+        if t.starts_with(r"\\")
+            || t.starts_with("//")
+            || t.starts_with(r"/\")
+            || t.starts_with(r"\/")
+            || t.starts_with(r"\??\")
+            || lower.contains("davwwwroot")
+            || lower.contains("@ssl")
+            || t.contains("://")
+        {
+            return Err(format!("blocked remote, UNC, or device path: {t}"));
+        }
+        for scheme in [
+            "http:", "https:", "file:", "ftp:", "ftps:", "sftp:", "smb:", "dav:", "davs:",
+            "ssh:", "nfs:", "afp:", "webdav:",
+        ] {
+            if lower.starts_with(scheme) {
+                return Err(format!("blocked URI scheme '{scheme}': {t}"));
+            }
+        }
+        // Reject Windows drive-relative / drive paths and relative paths on Linux.
+        let p = Path::new(t);
+        if !p.is_absolute()
+            || t.starts_with('\\')
+            || (t.len() >= 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':')
+        {
+            return Err(format!("path is not an absolute local path: {t}"));
+        }
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!("path contains parent traversal: {t}"));
+        }
+        if is_network(p) {
+            return Err(format!("blocked network mount path: {t}"));
+        }
+        // Walk from root down to leaf, resolving every symlink (including dangling leaf/ancestor
+        // symlinks and multi-hop relative chains) so `/home/u/link_to_nfs -> /mnt/nfs/new.sha256`
+        // and `/home/u/link_to_nfs_dir/file` are caught even when the target does not yet exist.
+        check_resolved_components_not_network(p, is_network)?;
+        // Return canonical path when the full path exists, otherwise the validated path.
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            if is_network(&canon) {
+                return Err(format!("canonical target lies on a network mount: {t}"));
+            }
+            return Ok(canon);
+        }
+        Ok(PathBuf::from(t))
+    }
+
+    fn check_resolved_components_not_network(
+        p: &Path,
+        is_network: &dyn Fn(&Path) -> bool,
+    ) -> Result<(), String> {
+        use std::collections::VecDeque;
+        use std::ffi::OsString;
+        use std::path::Component;
+
+        enum Step {
+            Root,
+            Parent,
+            Normal(OsString),
+        }
+
+        fn push_front_components(queue: &mut VecDeque<Step>, path: &Path) {
+            let mut steps = Vec::new();
+            for c in path.components() {
+                match c {
+                    Component::RootDir => steps.push(Step::Root),
+                    Component::CurDir => {}
+                    Component::ParentDir => steps.push(Step::Parent),
+                    Component::Normal(n) => steps.push(Step::Normal(n.to_os_string())),
+                    Component::Prefix(_) => {}
+                }
+            }
+            for step in steps.into_iter().rev() {
+                queue.push_front(step);
+            }
+        }
+
+        const MAX_SYMLINK_HOPS: usize = 40;
+        let mut queue = VecDeque::new();
+        push_front_components(&mut queue, p);
+        let mut resolved = PathBuf::from("/");
+        let mut hops = 0usize;
+        let mut missing_subtree = false;
+
+        while let Some(step) = queue.pop_front() {
+            match step {
+                Step::Root => {
+                    resolved = PathBuf::from("/");
+                    missing_subtree = false;
+                }
+                Step::Parent => {
+                    resolved.pop();
+                    if resolved.as_os_str().is_empty() {
+                        resolved = PathBuf::from("/");
+                    }
+                    missing_subtree = false;
+                    if is_network(&resolved) {
+                        return Err(format!(
+                            "path resolves onto a network mount: {}",
+                            resolved.display()
+                        ));
+                    }
+                }
+                Step::Normal(seg) => {
+                    resolved.push(&seg);
+                    if is_network(&resolved) {
+                        return Err(format!(
+                            "path resolves onto a network mount: {}",
+                            resolved.display()
+                        ));
+                    }
+                    if missing_subtree {
+                        continue;
+                    }
+                    match std::fs::symlink_metadata(&resolved) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            hops += 1;
+                            if hops > MAX_SYMLINK_HOPS {
+                                return Err(format!(
+                                    "too many symlink levels while validating '{}'",
+                                    p.display()
+                                ));
+                            }
+                            let target = std::fs::read_link(&resolved).map_err(|e| {
+                                format!(
+                                    "cannot read symlink '{}': {e}",
+                                    resolved.display()
+                                )
+                            })?;
+                            if target.is_absolute() {
+                                resolved = PathBuf::from("/");
+                            } else {
+                                resolved.pop();
+                                if resolved.as_os_str().is_empty() {
+                                    resolved = PathBuf::from("/");
+                                }
+                            }
+                            push_front_components(&mut queue, &target);
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            missing_subtree = true;
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "cannot inspect path component '{}': {e}",
+                                resolved.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if is_network(&resolved) {
+            return Err(format!(
+                "path resolves onto a network mount: {}",
+                resolved.display()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod local_path_tests {
+        use super::{validate_local_disk_path, validate_local_disk_path_with};
+        use std::path::Path;
+
+        #[test]
+        fn validate_local_disk_path_blocks_remote_unc_schemes_and_control_chars() {
+            for bad in [
+                "",
+                "   ",
+                "/tmp/a\0b",
+                "/tmp/a\nb",
+                r"\\server\share\a",
+                "//server/share/a",
+                r"/\server\share\a",
+                r"\/server/share/a",
+                r"\??\UNC\server\share\a",
+                r"\\?\UNC\server\share\a",
+                r"\\.\PhysicalDrive0",
+                "//?/C:/Windows",
+                "http://evil.example/a",
+                "https://evil.example/a",
+                "file://server/share/a",
+                "ftp://evil.example/a",
+                "sftp://evil.example/a",
+                "smb://server/share/a",
+                "dav://server/share/a",
+                "http:evil",
+                "relative/path",
+                "C:relative",
+                "/tmp/../etc/passwd",
+                "/mnt/webdav@SSL/DavWWWRoot/x",
+            ] {
+                assert!(
+                    validate_local_disk_path(bad).is_err(),
+                    "must reject {bad:?}"
+                );
+            }
+            let tmp = std::env::temp_dir().join(format!(
+                "rf-linux-local-path-{}.tmp",
+                std::process::id()
+            ));
+            std::fs::write(&tmp, b"ok").unwrap();
+            let ok = validate_local_disk_path(&tmp.to_string_lossy());
+            let _ = std::fs::remove_file(&tmp);
+            assert!(ok.is_ok(), "local file must pass: {ok:?}");
+        }
+
+        #[test]
+        fn validate_local_disk_path_rejects_nonexistent_leaf_behind_symlink_to_network_mount() {
+            let root = std::env::temp_dir().join(format!(
+                "rf-linux-net-anc-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let fake_nfs = root.join("fake_nfs_mount");
+            let local_home = root.join("local_home");
+            std::fs::create_dir_all(&fake_nfs).unwrap();
+            std::fs::create_dir_all(&local_home).unwrap();
+            let canon_nfs = std::fs::canonicalize(&fake_nfs).unwrap();
+            let is_net = |p: &Path| p.starts_with(&canon_nfs) || p.starts_with(&fake_nfs);
+
+            // 1. Existing symlink dir -> network mount, with non-existent child leaf.
+            let link_to_nfs = local_home.join("link_to_nfs");
+            std::os::unix::fs::symlink(&fake_nfs, &link_to_nfs).unwrap();
+            let nonexistent_leaf = link_to_nfs.join("deep/new.sha256");
+            assert!(
+                validate_local_disk_path_with(&nonexistent_leaf.to_string_lossy(), &is_net).is_err(),
+                "non-existent leaf behind symlink to network mount must be rejected"
+            );
+
+            // 2. Dangling leaf symlink pointing directly onto a non-existent file on a network mount.
+            let dangling_leaf = local_home.join("dangling_to_nfs");
+            std::os::unix::fs::symlink(fake_nfs.join("new.sha256"), &dangling_leaf).unwrap();
+            assert!(
+                validate_local_disk_path_with(&dangling_leaf.to_string_lossy(), &is_net).is_err(),
+                "dangling leaf symlink pointing onto network mount must be rejected"
+            );
+
+            // 3. Dangling ancestor symlink pointing onto a non-existent dir on a network mount.
+            let dangling_dir = local_home.join("dangling_dir_to_nfs");
+            std::os::unix::fs::symlink(fake_nfs.join("missing_dir"), &dangling_dir).unwrap();
+            let under_dangling = dangling_dir.join("file.sha256");
+            assert!(
+                validate_local_disk_path_with(&under_dangling.to_string_lossy(), &is_net).is_err(),
+                "path under dangling symlink to network mount must be rejected"
+            );
+
+            // 4. Relative dangling symlink escaping via `..` onto the network mount.
+            let rel_dangling = local_home.join("rel_to_nfs");
+            std::os::unix::fs::symlink("../fake_nfs_mount/new.sha256", &rel_dangling).unwrap();
+            assert!(
+                validate_local_disk_path_with(&rel_dangling.to_string_lossy(), &is_net).is_err(),
+                "relative dangling symlink onto network mount must be rejected"
+            );
+
+            // 5. Symlink loop must fail closed instead of looping forever or returning Ok.
+            let loop_a = local_home.join("loop_a");
+            let loop_b = local_home.join("loop_b");
+            std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+            std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+            assert!(
+                validate_local_disk_path_with(&loop_a.join("file").to_string_lossy(), &is_net)
+                    .is_err(),
+                "symlink loop must fail closed"
+            );
+
+            // 6. Benign non-existent local path passes.
+            let local_leaf = local_home.join("plain_dir/new.sha256");
+            assert!(
+                validate_local_disk_path_with(&local_leaf.to_string_lossy(), &is_net).is_ok()
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
 
@@ -1567,7 +1868,54 @@ pub mod fastcopy {
         pub corrupt_or_incomplete: bool,
     }
 
-    #[derive(Debug, Clone, Default)]
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+    pub enum UndoIssueKind {
+        OriginalNameOccupied,
+        RenameFailed { error: String },
+        TargetProbeFailed { error: String },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+    pub struct UndoRenameIssue {
+        pub original_src: PathBuf,
+        pub moved_dst: PathBuf,
+        pub actual_landed: PathBuf,
+        pub kind: UndoIssueKind,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+    pub struct UndoUnrestoredItem {
+        pub original_src: PathBuf,
+        pub moved_dst: PathBuf,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct PartialUndoError {
+        pub expected_total: usize,
+        pub exact_restored: Vec<(PathBuf, PathBuf)>,
+        pub rename_issues: Vec<UndoRenameIssue>,
+        pub unrestored: Vec<UndoUnrestoredItem>,
+        pub cancelled: bool,
+        pub transfer_error: Option<String>,
+        pub recovery_path: Option<PathBuf>,
+    }
+
+    impl std::fmt::Display for PartialUndoError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "Partial undo: {}/{} restored ({} rename issue(s), {} unrestored)",
+                self.exact_restored.len(),
+                self.expected_total,
+                self.rename_issues.len(),
+                self.unrestored.len()
+            )
+        }
+    }
+
+    impl std::error::Error for PartialUndoError {}
+
+    #[derive(Clone, Debug, Default)]
     pub struct DiscardOutcome {
         pub already_gone: bool,
         pub rolled_back: usize,
@@ -1581,57 +1929,162 @@ pub mod fastcopy {
         pub journal_removed: bool,
     }
 
+    static RECOVERY_DIRS: std::sync::OnceLock<parking_lot::Mutex<(Option<PathBuf>, Vec<PathBuf>)>> =
+        std::sync::OnceLock::new();
+
+    fn recovery_dirs_slot() -> &'static parking_lot::Mutex<(Option<PathBuf>, Vec<PathBuf>)> {
+        RECOVERY_DIRS.get_or_init(|| parking_lot::Mutex::new((None, Vec::new())))
+    }
+
     pub fn on_wsl(_p: &Path) -> bool {
         false
     }
-    pub fn set_journal_dir(_dir: PathBuf) {}
-    pub fn set_recovery_dirs(_primary: PathBuf, _legacy: Vec<PathBuf>) {}
-    pub fn journal_dir() -> Option<PathBuf> {
-        None
+    pub fn set_journal_dir(dir: PathBuf) {
+        recovery_dirs_slot().lock().0 = Some(dir);
     }
-    pub fn unresolved_recovery_count_strict(_dir: &Path) -> Result<usize, String> {
-        Ok(0)
+    pub fn set_recovery_dirs(primary: PathBuf, legacy: Vec<PathBuf>) {
+        let mut g = recovery_dirs_slot().lock();
+        g.0 = Some(primary);
+        g.1 = legacy;
+    }
+    pub fn journal_dir() -> Option<PathBuf> {
+        recovery_dirs_slot().lock().0.clone()
+    }
+    fn count_recovery_dir_strict_with_id(
+        dir: &Path,
+    ) -> Result<Option<((u64, u64), usize)>, String> {
+        use std::os::fd::AsRawFd;
+        let clean = crate::ops::strip_trailing_slashes(dir);
+        let fd = match crate::ops::open_dir_fd_nofollow(&clean) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(format!(
+                    "recovery dir '{}' is a reparse point / symlink",
+                    clean.display()
+                ));
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
+                // Distinguish a symlink at `clean` (open with O_DIRECTORY|O_NOFOLLOW returns ELOOP on
+                // Linux, but check symlink_metadata in case of non-dir).
+                if std::fs::symlink_metadata(&clean).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(format!(
+                        "recovery dir '{}' is a reparse point / symlink",
+                        clean.display()
+                    ));
+                }
+                return Err(format!(
+                    "recovery path '{}' is not a directory",
+                    clean.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot open recovery dir '{}': {e}",
+                    clean.display()
+                ));
+            }
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(format!(
+                "cannot stat recovery dir '{}': {}",
+                clean.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let dev_ino = (st.st_dev, st.st_ino);
+        let names = crate::ops::read_dir_names_fd(fd)
+            .map_err(|e| format!("failed enumerating recovery dir '{}': {e}", clean.display()))?;
+        let count = names
+            .iter()
+            .filter(|name| {
+                matches!(
+                    Path::new(name).extension().and_then(|x| x.to_str()),
+                    Some("jrn") | Some("rnj") | Some("rec")
+                )
+            })
+            .count();
+        Ok(Some((dev_ino, count)))
+    }
+    pub fn unresolved_recovery_count_strict(dir: &Path) -> Result<usize, String> {
+        Ok(count_recovery_dir_strict_with_id(dir)?.map_or(0, |(_, c)| c))
     }
     pub fn total_unresolved_recovery_count_strict() -> Result<usize, String> {
-        Ok(0)
+        let (primary, legacy) = recovery_dirs_slot().lock().clone();
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0usize;
+        // Open and verify every configured dir with O_DIRECTORY | O_NOFOLLOW BEFORE deduplicating
+        // by `(st_dev, st_ino)` so a symlinked legacy dir pointing at `primary` always fails closed!
+        for dir in primary.into_iter().chain(legacy) {
+            if let Some((dev_ino, count)) = count_recovery_dir_strict_with_id(&dir)?
+                && seen.insert(dev_ino)
+            {
+                total += count;
+            }
+        }
+        Ok(total)
     }
     pub fn interrupted() -> Vec<Interrupted> {
         Vec::new()
     }
     pub fn discard(_journal: &Path) {}
-    pub fn discard_safely(_journal: &Path) -> DiscardOutcome {
-        DiscardOutcome {
-            already_gone: true,
-            ..DiscardOutcome::default()
+    pub fn discard_safely(journal: &Path) -> DiscardOutcome {
+        let mut out = DiscardOutcome::default();
+        let clean = crate::ops::strip_trailing_slashes(journal);
+        let meta = match std::fs::symlink_metadata(&clean) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                out.already_gone = true;
+                return out;
+            }
+            Err(e) => {
+                out.errors
+                    .push(format!("cannot stat journal '{}': {e}", clean.display()));
+                return out;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            out.errors.push(format!(
+                "refusing to discard symlink or non-regular journal '{}'",
+                clean.display()
+            ));
+            return out;
         }
+        let f = match rf_core::sec::open_regular_read_nofollow(&clean) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                out.already_gone = true;
+                return out;
+            }
+            Err(e) => {
+                out.errors
+                    .push(format!("cannot verify journal '{}': {e}", clean.display()));
+                return out;
+            }
+        };
+        if matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+            out.errors.push(format!(
+                "refusing to discard locked live journal '{}'",
+                clean.display()
+            ));
+            return out;
+        }
+        drop(f);
+        match std::fs::remove_file(&clean) {
+            Ok(()) => {
+                let _ = rf_core::sec::sync_parent_dir(&clean);
+                out.journal_removed = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                out.already_gone = true;
+            }
+            Err(e) => out.errors.push(e.to_string()),
+        }
+        out
     }
     pub fn resume(_journal: &Path, _tracker: Arc<Tracker>) -> anyhow::Result<bool> {
         Ok(false)
-    }
-    pub fn same_volume_paths(_a: &Path, _b: &Path) -> bool {
-        true
-    }
-    pub fn non_clobbering_tracker(main: &Arc<Tracker>) -> Arc<Tracker> {
-        let mut t = Tracker::new(Box::new(|_, _, _| {}), main.cancel.clone());
-        t.bytes = main.bytes.clone();
-        t.paused = main.paused.clone();
-        Arc::new(t)
-    }
-    pub fn finalize_undo_group(
-        _expected: &[(PathBuf, PathBuf)],
-        _pairs: &mut Vec<(PathBuf, PathBuf)>,
-        _transfer_res: &anyhow::Result<bool>,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    pub fn transfer_with_volume_classifier(
-        kind: Transfer,
-        sources: &[PathBuf],
-        dest_dir: &Path,
-        tracker: Arc<Tracker>,
-        _is_same_vol: impl Fn(&Path, &Path) -> bool,
-    ) -> anyhow::Result<bool> {
-        crate::ops::transfer(kind, sources, dest_dir, &tracker)
     }
     pub fn set_disk_overrides(_list: Vec<(String, DiskKind)>) {}
     pub fn kind_for(_p: &Path) -> DiskKind {
@@ -1639,6 +2092,128 @@ pub mod fastcopy {
     }
     pub fn threads_for_kind(_kind: DiskKind, _cores: usize) -> usize {
         1
+    }
+    pub fn same_volume_paths(a: &Path, b: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let dev_of = |p: &Path| {
+            let mut cur = Some(p);
+            while let Some(c) = cur {
+                if let Ok(m) = std::fs::symlink_metadata(c) {
+                    return Some(m.dev());
+                }
+                cur = c.parent();
+            }
+            None
+        };
+        matches!((dev_of(a), dev_of(b)), (Some(x), Some(y)) if x == y)
+    }
+    pub fn non_clobbering_tracker(main: &Arc<Tracker>) -> Arc<Tracker> {
+        let to_prog = main.clone();
+        let mut t = Tracker::new(
+            Box::new(move |total, done, name| (to_prog.on_progress)(total, done, name)),
+            main.cancel.clone(),
+        );
+        t.bytes = main.bytes.clone();
+        t.paused = main.paused.clone();
+        t.limit.store(
+            main.limit.load(std::sync::atomic::Ordering::Relaxed),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        t.set_verify(main.verify_mode());
+        t.ask = Some(Box::new(|conflicts| {
+            Some(vec![Resolve::KeepBoth; conflicts.len()])
+        }));
+        Arc::new(t)
+    }
+    pub fn finalize_undo_group(
+        expected: &[(PathBuf, PathBuf)],
+        pairs: &mut Vec<(PathBuf, PathBuf)>,
+        transfer_res: &anyhow::Result<bool>,
+    ) -> anyhow::Result<()> {
+        let mut exact_restored = Vec::new();
+        let mut rename_issues = Vec::new();
+        for (moved_dst, actual_in_parent) in pairs.iter_mut() {
+            let Some((orig_src, _)) = expected.iter().find(|(_, d)| d == moved_dst) else {
+                continue;
+            };
+            if actual_in_parent == orig_src {
+                exact_restored.push((orig_src.clone(), actual_in_parent.clone()));
+            } else {
+                match std::fs::symlink_metadata(orig_src) {
+                    Ok(_) => {
+                        rename_issues.push(UndoRenameIssue {
+                            original_src: orig_src.clone(),
+                            moved_dst: moved_dst.clone(),
+                            actual_landed: actual_in_parent.clone(),
+                            kind: UndoIssueKind::OriginalNameOccupied,
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        match crate::fileops::rename_no_replace(actual_in_parent, orig_src) {
+                            Ok(()) => {
+                                *actual_in_parent = orig_src.clone();
+                                exact_restored.push((orig_src.clone(), orig_src.clone()));
+                            }
+                            Err(re) => {
+                                let kind = if re.kind() == std::io::ErrorKind::AlreadyExists {
+                                    UndoIssueKind::OriginalNameOccupied
+                                } else {
+                                    UndoIssueKind::RenameFailed {
+                                        error: re.to_string(),
+                                    }
+                                };
+                                rename_issues.push(UndoRenameIssue {
+                                    original_src: orig_src.clone(),
+                                    moved_dst: moved_dst.clone(),
+                                    actual_landed: actual_in_parent.clone(),
+                                    kind,
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        rename_issues.push(UndoRenameIssue {
+                            original_src: orig_src.clone(),
+                            moved_dst: moved_dst.clone(),
+                            actual_landed: actual_in_parent.clone(),
+                            kind: UndoIssueKind::TargetProbeFailed {
+                                error: e.to_string(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        let landed_moved: std::collections::HashSet<&Path> =
+            pairs.iter().map(|(m, _)| m.as_path()).collect();
+        let unrestored: Vec<UndoUnrestoredItem> = expected
+            .iter()
+            .filter(|(_, moved_dst)| !landed_moved.contains(moved_dst.as_path()))
+            .map(|(orig_src, moved_dst)| UndoUnrestoredItem {
+                original_src: orig_src.clone(),
+                moved_dst: moved_dst.clone(),
+            })
+            .collect();
+
+        let cancelled = matches!(transfer_res, Ok(false));
+        let transfer_error = transfer_res.as_ref().err().map(|e| format!("{e:#}"));
+
+        if matches!(transfer_res, Ok(true)) && rename_issues.is_empty() && unrestored.is_empty() {
+            return Ok(());
+        }
+        if cancelled && pairs.is_empty() && rename_issues.is_empty() {
+            return Ok(());
+        }
+
+        Err(anyhow::Error::new(PartialUndoError {
+            expected_total: expected.len(),
+            exact_restored,
+            rename_issues,
+            unrestored,
+            cancelled,
+            transfer_error,
+            recovery_path: None,
+        }))
     }
     pub fn copy(
         sources: &[PathBuf],
@@ -1673,6 +2248,129 @@ pub mod fastcopy {
         tracker: Arc<Tracker>,
     ) -> anyhow::Result<bool> {
         crate::ops::transfer(kind, sources, dest_dir, &tracker)
+    }
+    pub fn transfer_with_volume_classifier(
+        kind: Transfer,
+        sources: &[PathBuf],
+        dest_dir: &Path,
+        tracker: Arc<Tracker>,
+        _is_same_vol: impl Fn(&Path, &Path) -> bool,
+    ) -> anyhow::Result<bool> {
+        crate::ops::transfer(kind, sources, dest_dir, &tracker)
+    }
+
+    #[cfg(test)]
+    mod wave4_tests {
+        use super::*;
+
+        #[test]
+        fn adversarial_fastcopy_recovery_symlink_discard_undo_and_collision_opts() {
+            let root = std::env::temp_dir().join(format!(
+                "rf-linux-fc-wave4-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let primary = root.join("primary");
+            std::fs::create_dir_all(&primary).unwrap();
+            std::fs::write(primary.join("a.jrn"), b"x").unwrap();
+
+            // 1. Legacy recovery dir is a symlink pointing to `primary`: MUST fail closed (NOT dedup away!).
+            let sym_legacy = root.join("legacy_sym");
+            std::os::unix::fs::symlink(&primary, &sym_legacy).unwrap();
+            let sym_trailing = PathBuf::from(format!("{}/", sym_legacy.display()));
+            let sym_trailing_dot = PathBuf::from(format!("{}/.", sym_legacy.display()));
+            let sym_trailing_dots = PathBuf::from(format!("{}/./.", sym_legacy.display()));
+            assert!(
+                unresolved_recovery_count_strict(&sym_trailing).is_err(),
+                "trailing-slash symlink recovery dir must fail closed"
+            );
+            assert!(
+                unresolved_recovery_count_strict(&sym_trailing_dot).is_err(),
+                "trailing `/.` symlink recovery dir must fail closed"
+            );
+            assert!(
+                unresolved_recovery_count_strict(&sym_trailing_dots).is_err(),
+                "trailing `/./.` symlink recovery dir must fail closed"
+            );
+            set_recovery_dirs(primary.clone(), vec![sym_legacy.clone()]);
+            assert!(
+                total_unresolved_recovery_count_strict().is_err(),
+                "symlinked legacy dir pointing to primary must fail closed, never dedup-skip"
+            );
+            // Clean non-symlink dirs deduplicate by (dev, ino) without double-counting.
+            set_recovery_dirs(primary.clone(), vec![primary.clone()]);
+            assert_eq!(total_unresolved_recovery_count_strict().unwrap(), 1);
+
+            // 2. `discard_safely` refuses symlinks and locked live journals, and distinguishes NotFound.
+            let missing = root.join("nope.jrn");
+            let r_miss = discard_safely(&missing);
+            assert!(r_miss.already_gone && r_miss.errors.is_empty());
+
+            let victim = root.join("victim.txt");
+            std::fs::write(&victim, b"precious").unwrap();
+            let sym_jrn = root.join("evil.jrn");
+            std::os::unix::fs::symlink(&victim, &sym_jrn).unwrap();
+            let r_sym = discard_safely(&sym_jrn);
+            assert!(!r_sym.already_gone && !r_sym.journal_removed && !r_sym.errors.is_empty());
+            assert!(std::fs::symlink_metadata(&sym_jrn).is_ok());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+
+            let locked = root.join("live.jrn");
+            {
+                let f = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .read(true)
+                    .write(true)
+                    .open(&locked)
+                    .unwrap();
+                f.try_lock().unwrap();
+                let r_lock = discard_safely(&locked);
+                assert!(!r_lock.journal_removed && !r_lock.errors.is_empty());
+                assert!(locked.is_file());
+            }
+            let r_ok = discard_safely(&locked);
+            assert!(r_ok.journal_removed && r_ok.errors.is_empty() && !locked.exists());
+
+            // 3. `finalize_undo_group` reports cancelled partial undo with populated `unrestored`.
+            let o1 = root.join("o1.txt");
+            let m1 = root.join("m1.txt");
+            let o2 = root.join("o2.txt");
+            let m2 = root.join("m2.txt");
+            let expected = vec![(o1.clone(), m1.clone()), (o2.clone(), m2.clone())];
+            let mut partial_pairs = vec![(m1.clone(), o1.clone())];
+            let err = finalize_undo_group(&expected, &mut partial_pairs, &Ok(false))
+                .expect_err("partial cancelled undo must return PartialUndoError");
+            let pue = err.downcast_ref::<PartialUndoError>().unwrap();
+            assert!(pue.cancelled);
+            assert_eq!(pue.exact_restored.len(), 1);
+            assert_eq!(pue.unrestored.len(), 1);
+            assert_eq!(pue.unrestored[0].original_src, o2);
+            // Clean 0-item pre-transfer cancel returns Ok(()).
+            let mut empty_pairs = Vec::new();
+            assert!(finalize_undo_group(&expected, &mut empty_pairs, &Ok(false)).is_ok());
+
+            // 4. `fileops::transfer_tracked_opts` honors `rename_on_collision = true`.
+            let sdir = root.join("t_src");
+            let ddir = root.join("t_dst");
+            std::fs::create_dir_all(&sdir).unwrap();
+            std::fs::create_dir_all(&ddir).unwrap();
+            let sf = sdir.join("doc.txt");
+            let df = ddir.join("doc.txt");
+            std::fs::write(&sf, b"new").unwrap();
+            std::fs::write(&df, b"keep").unwrap();
+            let tr = Arc::new(Tracker::new(
+                Box::new(|_, _, _| {}),
+                Arc::new(AtomicBool::new(false)),
+            ));
+            assert!(
+                crate::fileops::transfer_tracked_opts(Transfer::Copy, &[sf], &ddir, tr, true)
+                    .unwrap()
+            );
+            assert_eq!(std::fs::read(&df).unwrap(), b"keep");
+            assert_eq!(std::fs::read(ddir.join("doc (2).txt")).unwrap(), b"new");
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
 
@@ -2362,9 +3060,9 @@ pub mod fileops {
         sources: &[PathBuf],
         dest_dir: &Path,
         tracker: Arc<Tracker>,
-        _rename_on_collision: bool,
+        rename_on_collision: bool,
     ) -> anyhow::Result<bool> {
-        crate::ops::transfer(kind, sources, dest_dir, &tracker)
+        crate::ops::transfer_opts(kind, sources, dest_dir, &tracker, rename_on_collision)
     }
     pub fn delete(paths: &[PathBuf], permanent: bool) -> anyhow::Result<bool> {
         crate::ops::delete_tracked(paths, permanent, &quiet())
@@ -2385,38 +3083,28 @@ pub mod fileops {
     /// put the item into another folder is refused. Renaming in a folder, Undo of a rename and the desktop's rename all come here.
     pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
         anyhow::ensure!(
-            !new_name.is_empty()
-                && new_name != "."
-                && new_name != ".."
-                && !new_name.contains(['/', '\0']),
+            is_valid_entry_name(new_name),
             "invalid name: {new_name:?}"
         );
+        if path.file_name().is_some_and(|old| old == new_name) {
+            return Ok(true);
+        }
         let to = path.with_file_name(new_name);
         match rename_no_replace(path, &to) {
             Ok(()) => {}
-            // a file system without RENAME_NOREPLACE (some FUSE ones): the plain rename, when nothing has that name yet
+            // FAT and exFAT (USB sticks) take a.txt and A.txt for the same name: a change of case
+            // only finds "itself" there, and goes through an unpredictable passing name via
+            // rename_no_replace. Guard with `is_case_only_rename` so two distinct hard links to
+            // the same inode (`a.txt` and `b.txt`) never clobber each other!
             Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
-                ) =>
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && is_case_only_rename(path, new_name)
+                    && same_file(path, &to) =>
             {
-                if std::fs::symlink_metadata(&to).is_ok() {
-                    return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
-                }
-                std::fs::rename(path, &to)?;
-            }
-            // FAT and exFAT (USB sticks) take a.txt and A.txt for the same name: a change of case only finds "itself" there, and
-            // goes through a passing name
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && same_file(path, &to) => {
-                let passing = unique_name(
-                    path.parent().unwrap_or(Path::new(".")),
-                    &format!(".rf-rename-{}", std::process::id()),
-                    "",
-                );
-                std::fs::rename(path, &passing)?;
-                if let Err(e) = std::fs::rename(&passing, &to) {
-                    let _ = std::fs::rename(&passing, path);
+                let parent = path.parent().unwrap_or(Path::new("."));
+                let passing = rename_to_unique_passing(path, parent)?;
+                if let Err(e) = rename_no_replace(&passing, &to) {
+                    let _ = rename_no_replace(&passing, path);
                     return Err(e.into());
                 }
             }
@@ -2424,6 +3112,40 @@ pub mod fileops {
         }
         Ok(true)
     }
+
+    fn is_valid_entry_name(name: &str) -> bool {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains(['/', '\0'])
+            && !name.chars().any(|c| (c as u32) < 32 || c == '\x7f')
+    }
+
+    fn is_case_only_rename(path: &Path, new_name: &str) -> bool {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|old| old != new_name && old.to_lowercase() == new_name.to_lowercase())
+    }
+
+    fn rename_to_unique_passing(path: &Path, parent: &Path) -> std::io::Result<PathBuf> {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+        let pid = std::process::id();
+        for seq in 0..64u64 {
+            let rand = RandomState::new().hash_one((pid, seq));
+            let passing = parent.join(format!(".rf-rename-{pid}-{rand:016x}"));
+            match rename_no_replace(path, &passing) {
+                Ok(()) => return Ok(passing),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique passing rename path",
+        ))
+    }
+
     /// Whether two paths name the very same item (the same device and inode).
     fn same_file(a: &Path, b: &Path) -> bool {
         use std::os::unix::fs::MetadataExt as _;
@@ -2432,9 +3154,23 @@ pub mod fileops {
             _ => false,
         }
     }
+
+    /// Atomically renames `from` to `to` without ever replacing an existing destination (including
+    /// a dangling symlink). Uses `SYS_renameat2(..., RENAME_NOREPLACE)`.
+    ///
+    /// On filesystems/kernels returning `ENOSYS` or `EOPNOTSUPP`, uses POSIX-atomic `linkat(..., 0)`
+    /// + `unlink` for non-directories (which still atomically refuses `EEXIST` without clobbering).
+    /// Fails closed on `EINVAL`, `EXDEV`, `EEXIST`, or when atomic no-replace cannot be guaranteed:
+    /// NEVER falls back to clobbering `std::fs::rename`.
     pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
+        if from.as_os_str().is_empty() || to.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path must not be empty",
+            ));
+        }
         let src = CString::new(from.as_os_str().as_bytes()).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -2450,60 +3186,138 @@ pub mod fileops {
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_renameat2,
+                libc::AT_FDCWD as libc::c_long,
+                src.as_ptr(),
+                libc::AT_FDCWD as libc::c_long,
+                dst.as_ptr(),
+                libc::RENAME_NOREPLACE as libc::c_long,
+            )
+        };
+        if rc == 0 {
+            let _ = rf_core::sec::sync_parent_dir(to);
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+            return rename_no_replace_linkat_fallback(from, to, &src, &dst, err);
+        }
+        Err(err)
+    }
+
+    fn rename_no_replace_linkat_fallback(
+        from: &Path,
+        to: &Path,
+        src: &std::ffi::CStr,
+        dst: &std::ffi::CStr,
+        orig_err: std::io::Error,
+    ) -> std::io::Result<()> {
+        // Hard links cannot be created for directories; fail closed rather than clobbering.
+        let meta = std::fs::symlink_metadata(from)?;
+        if meta.is_dir() {
+            return Err(orig_err);
+        }
+        // `linkat(..., 0)` does not follow symlinks and atomically fails with `EEXIST` if `dst`
+        // exists (including as a dangling symlink).
+        let rc = unsafe {
+            libc::linkat(
                 libc::AT_FDCWD,
                 src.as_ptr(),
                 libc::AT_FDCWD,
                 dst.as_ptr(),
-                libc::RENAME_NOREPLACE,
+                0,
             )
         };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
         }
+        if unsafe { libc::unlink(src.as_ptr()) } != 0 {
+            let unlink_err = std::io::Error::last_os_error();
+            let _ = unsafe { libc::unlink(dst.as_ptr()) };
+            return Err(unlink_err);
+        }
+        let _ = rf_core::sec::sync_parent_dir(to);
+        Ok(())
     }
+
     pub fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-        let base = if ext.is_empty() {
-            stem.to_string()
+        let dot_ext = if ext.is_empty() || ext.starts_with('.') {
+            ext.to_string()
         } else {
-            format!("{stem}.{ext}")
+            format!(".{ext}")
         };
-        let first = dir.join(&base);
-        if !first.exists() {
+        let first = dir.join(format!("{stem}{dot_ext}"));
+        if std::fs::symlink_metadata(&first).is_err() {
             return first;
         }
         for n in 2..=9999 {
-            let name = if ext.is_empty() {
-                format!("{stem} ({n})")
-            } else {
-                format!("{stem} ({n}).{ext}")
-            };
-            let p = dir.join(name);
-            if !p.exists() {
+            let p = dir.join(format!("{stem} ({n}){dot_ext}"));
+            if std::fs::symlink_metadata(&p).is_err() {
                 return p;
             }
         }
         first
     }
+
     pub fn new_folder(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
-        let p = unique_name(dir, name, "");
-        std::fs::create_dir(&p)?;
-        Ok(p)
+        anyhow::ensure!(is_valid_entry_name(name), "invalid folder name: {name:?}");
+        for n in 1..=9999u32 {
+            let candidate = if n == 1 {
+                dir.join(name)
+            } else {
+                dir.join(format!("{name} ({n})"))
+            };
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    let _ = rf_core::sec::sync_parent_dir(&candidate);
+                    return Ok(candidate);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("could not allocate unique folder name in {}", dir.display())
     }
+
     pub fn new_folder_in_shell(_parsing: &str, _name: &str) -> anyhow::Result<bool> {
         anyhow::bail!("shell folders are not implemented on Linux yet")
     }
+
     pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
+        anyhow::ensure!(is_valid_entry_name(name), "invalid file name: {name:?}");
         let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
-        let p = unique_name(dir, stem, ext);
-        std::fs::write(&p, b"")?;
-        Ok(p)
+        for n in 1..=9999u32 {
+            let fname = if n == 1 {
+                name.to_string()
+            } else if ext.is_empty() {
+                format!("{stem} ({n})")
+            } else {
+                format!("{stem} ({n}).{ext}")
+            };
+            let candidate = dir.join(fname);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    let _ = f.sync_all();
+                    drop(f);
+                    let _ = rf_core::sec::sync_parent_dir(&candidate);
+                    return Ok(candidate);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("could not allocate unique file name in {}", dir.display())
     }
 
     #[cfg(test)]
     mod tests {
-        use super::{ByteProgress, rename};
+        use super::{
+            ByteProgress, new_folder, new_text_file, rename, rename_no_replace,
+            rename_no_replace_linkat_fallback,
+        };
 
         fn folder(tag: &str) -> std::path::PathBuf {
             let d = std::env::temp_dir().join(format!("rf-rename-{tag}-{}", std::process::id()));
@@ -2565,13 +3379,89 @@ pub mod fileops {
             p.set(40, 100);
             assert_eq!(p.get(), (40, 100));
         }
+
+        #[test]
+        fn adversarial_hard_links_and_dangling_symlinks_never_clobbered_by_rename_or_create() {
+            let d = folder("adv-fileops");
+
+            // 1. Two hard links to the same inode (`a.txt` and `b.txt`) must NOT clobber each other.
+            let a = d.join("a.txt");
+            let b = d.join("b.txt");
+            std::fs::write(&a, b"shared").unwrap();
+            std::fs::hard_link(&a, &b).unwrap();
+            let err = rename(&a, "b.txt").unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+                Some(std::io::ErrorKind::AlreadyExists)
+            );
+            assert!(a.exists() && b.exists());
+
+            // 2. linkat fallback never clobbers an existing file or dangling symlink, and fails closed on dirs.
+            let src = d.join("src.txt");
+            let dst = d.join("dst.txt");
+            let dangling = d.join("dangling.txt");
+            let dir_src = d.join("srcdir");
+            std::fs::write(&src, b"src").unwrap();
+            std::fs::write(&dst, b"dst").unwrap();
+            std::os::unix::fs::symlink(d.join("missing"), &dangling).unwrap();
+            std::fs::create_dir(&dir_src).unwrap();
+
+            let c = |p: &std::path::Path| {
+                use std::os::unix::ffi::OsStrExt;
+                std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap()
+            };
+            let err_exist = rename_no_replace_linkat_fallback(
+                &src,
+                &dst,
+                &c(&src),
+                &c(&dst),
+                std::io::Error::from_raw_os_error(libc::ENOSYS),
+            )
+            .unwrap_err();
+            assert_eq!(err_exist.kind(), std::io::ErrorKind::AlreadyExists);
+            let err_dang = rename_no_replace_linkat_fallback(
+                &src,
+                &dangling,
+                &c(&src),
+                &c(&dangling),
+                std::io::Error::from_raw_os_error(libc::ENOSYS),
+            )
+            .unwrap_err();
+            assert_eq!(err_dang.kind(), std::io::ErrorKind::AlreadyExists);
+            let err_dir = rename_no_replace_linkat_fallback(
+                &dir_src,
+                &d.join("dstdir"),
+                &c(&dir_src),
+                &c(&d.join("dstdir")),
+                std::io::Error::from_raw_os_error(libc::ENOSYS),
+            )
+            .unwrap_err();
+            assert_eq!(err_dir.raw_os_error(), Some(libc::ENOSYS));
+
+            // 3. rename_no_replace rejects empty path and NUL bytes.
+            assert!(rename_no_replace(std::path::Path::new(""), &dst).is_err());
+            assert!(rename_no_replace(&src, std::path::Path::new("a\0b")).is_err());
+
+            // 4. new_text_file & new_folder reject traversal and never follow/clobber dangling symlinks.
+            for bad in ["", ".", "..", "../escape", "sub/evil", "a\0b", "a\nb"] {
+                assert!(new_text_file(&d, bad).is_err(), "new_text_file {bad:?}");
+                assert!(new_folder(&d, bad).is_err(), "new_folder {bad:?}");
+            }
+            let victim = d.join("victim_new.txt");
+            let sym = d.join("note.txt");
+            std::os::unix::fs::symlink(&victim, &sym).unwrap();
+            let created = new_text_file(&d, "note.txt").unwrap();
+            assert_eq!(created, d.join("note (2).txt"));
+            assert!(!victim.exists(), "must never create target through dangling symlink");
+
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }
 
 pub mod foldersize {
     use std::collections::HashMap;
     use std::ffi::OsString;
-    use std::io::Read;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -2920,26 +3810,23 @@ pub mod foldersize {
                 out.extend_from_slice(&(p.len() as u32).to_le_bytes());
                 out.extend_from_slice(p);
             }
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            std::fs::write(path, out)
+            rf_core::sec::atomic_write_bytes_nofollow(path, &out)
         }
 
         pub fn load_from(&self, path: &Path) -> usize {
-            let Ok(bytes) = std::fs::File::open(path).and_then(|mut f| {
-                let mut b = Vec::new();
-                f.read_to_end(&mut b).map(|_| b)
-            }) else {
+            const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+            let Ok(bytes) = rf_core::sec::read_regular_to_vec_nofollow(path, Some(MAX_CACHE_BYTES))
+            else {
                 return 0;
             };
             if bytes.get(..5) != Some(b"RFFS1") {
                 return 0;
             }
-            let mut at = 5;
+            let mut at: usize = 5;
             let mut take = |n: usize| -> Option<&[u8]> {
-                let out = bytes.get(at..at + n)?;
-                at += n;
+                let end = at.checked_add(n)?;
+                let out = bytes.get(at..end)?;
+                at = end;
                 Some(out)
             };
             let Some(n) = take(4)
@@ -4045,8 +4932,8 @@ pub mod git {
         on_progress: &mut dyn FnMut(&str),
     ) -> Result<PathBuf> {
         let url = url.trim();
-        if url.is_empty() {
-            bail!("the repository address is empty");
+        if url.is_empty() || url.chars().any(|c| (c as u32) < 32 || c == '\x7f') {
+            bail!("the repository address is invalid");
         }
         let last = url
             .trim_end_matches(['/', '\\'])
@@ -4055,6 +4942,13 @@ pub mod git {
             .unwrap_or("");
         let name = last.strip_suffix(".git").unwrap_or(last);
         let name = if name.is_empty() { "repo" } else { name };
+        if matches!(name, "." | "..")
+            || name.starts_with('-')
+            || name.contains(['/', '\\', '\0'])
+            || name.chars().any(|c| (c as u32) < 32 || c == '\x7f')
+        {
+            bail!("invalid repository folder name: {name:?}");
+        }
         std::fs::create_dir_all(dest_parent).map_err(|e| {
             anyhow::Error::new(e).context("the destination folder could not be created")
         })?;
@@ -4459,9 +5353,34 @@ pub mod handover {
             LISTENERS.lock().push((app.to_string(), l));
         }
     }
+    fn is_safe_app_name(app: &str) -> bool {
+        !app.is_empty()
+            && app != "."
+            && app != ".."
+            && !app.contains(['/', '\\', '\0'])
+            && !app.chars().any(|c| (c as u32) < 32 || c == '\x7f')
+    }
+
     fn listen(app: &str) -> Option<UnixListener> {
+        if !is_safe_app_name(app) {
+            return None;
+        }
         let path = socket_path(app);
-        let _ = std::fs::remove_file(&path);
+        // Only remove a stale socket owned by this user; never unlink a symlink or regular file.
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_socket()
+                || meta.uid() != unsafe { libc::getuid() }
+            {
+                log::warn!(
+                    "single instance socket {}: refusing to replace non-socket or foreign path",
+                    path.display()
+                );
+                return None;
+            }
+            let _ = std::fs::remove_file(&path);
+        }
         let l = UnixListener::bind(&path)
             .map_err(|e| log::warn!("single instance socket {}: {e}", path.display()))
             .ok()?;
@@ -4470,9 +5389,34 @@ pub mod handover {
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         Some(l)
     }
+
+    fn peer_matches_current_uid(stream: &UnixStream) -> bool {
+        use std::os::unix::io::AsRawFd;
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        rc == 0
+            && (len as usize) == std::mem::size_of::<libc::ucred>()
+            && cred.uid == unsafe { libc::getuid() }
+    }
+
     #[cfg(test)]
     pub(crate) fn unbind(app: &str) {
-        let _ = std::fs::remove_file(socket_path(app));
+        if is_safe_app_name(app) {
+            let _ = std::fs::remove_file(socket_path(app));
+        }
     }
     /// Sends one line to `app`: None when nobody listens, else whether it answered "ok".
     pub(crate) fn send_line(app: &str, message: &str, limit: Duration) -> Option<bool> {
@@ -4531,10 +5475,23 @@ pub mod handover {
             return;
         };
         std::thread::spawn(move || {
+            use std::io::Read as _;
             for stream in listener.incoming().flatten() {
+                if !peer_matches_current_uid(&stream) {
+                    log::warn!("handover: rejected connection from foreign UID");
+                    continue;
+                }
                 let _ = stream.set_read_timeout(Some(LIMITS.connect));
+                const MAX_MSG_BYTES: usize = 64 * 1024;
                 let mut line = String::new();
-                if BufReader::new(&stream).read_line(&mut line).is_err() {
+                let mut reader = BufReader::new((&stream).take((MAX_MSG_BYTES + 1) as u64));
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                if line.len() > MAX_MSG_BYTES || (!line.is_empty() && !line.ends_with('\n')) {
+                    log::warn!("handover: rejected oversized or unterminated message");
+                    let mut ack = Ack(Some(stream));
+                    ack.answer("no\n");
                     continue;
                 }
                 let msg = line.trim_end_matches(['\r', '\n']).to_string();
@@ -4549,13 +5506,27 @@ pub mod handover {
     }
 
     fn send(app: &str, message: &str, lim: &Limits) -> Option<bool> {
+        use std::io::Read as _;
+        if !is_safe_app_name(app) {
+            return None;
+        }
         let mut s = UnixStream::connect(socket_path(app)).ok()?;
+        if !peer_matches_current_uid(&s) {
+            log::warn!("handover: refused to send arguments to socket owned by foreign UID");
+            return None;
+        }
         let _ = s.set_write_timeout(Some(lim.connect));
         let _ = s.set_read_timeout(Some(lim.stall));
         s.write_all(format!("{}\n", message.replace('\n', " ")).as_bytes())
             .ok()?;
+        const MAX_REPLY_BYTES: usize = 256;
         let mut reply = String::new();
-        BufReader::new(&s).read_line(&mut reply).ok()?;
+        BufReader::new((&s).take((MAX_REPLY_BYTES + 1) as u64))
+            .read_line(&mut reply)
+            .ok()?;
+        if reply.len() > MAX_REPLY_BYTES || !reply.ends_with('\n') {
+            return None;
+        }
         Some(reply.trim() == "ok")
     }
 
@@ -4635,6 +5606,52 @@ pub mod handover {
         }
 
         #[test]
+        fn adversarial_handover_rejects_oversized_messages_and_oversized_replies() {
+            use std::io::Read as _;
+            let lim = Limits {
+                connect: Duration::from_secs(1),
+                stall: Duration::from_secs(2),
+                exit_wait: Duration::from_secs(1),
+            };
+            // 1. Server must reject >64 KiB message with "no\n" and never invoke `on_message`.
+            let app1 = format!("rf-test-oversize-msg-{}", std::process::id());
+            let _ = std::fs::remove_file(socket_path(&app1));
+            assert!(matches!(acquire_in(&app1, "", &lim), Role::Primary(_)));
+            let (tx, rx) = std::sync::mpsc::channel();
+            serve_with(&app1, &TEST_GATE, move |m, ack| {
+                let _ = tx.send(m);
+                ack.done();
+            });
+            let big = "A".repeat(70 * 1024);
+            assert_eq!(send(&app1, &big, &lim), Some(false));
+            assert!(
+                rx.recv_timeout(Duration::from_millis(150)).is_err(),
+                "oversized handover message must never reach on_message truncated"
+            );
+            let _ = std::fs::remove_file(socket_path(&app1));
+
+            // 2. Client `send` must cap oversized/unterminated server replies instead of OOM.
+            let app2 = format!("rf-test-oversize-rep-{}", std::process::id());
+            let sock2 = socket_path(&app2);
+            let _ = std::fs::remove_file(&sock2);
+            let listener = std::os::unix::net::UnixListener::bind(&sock2).unwrap();
+            let srv = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut sink = [0u8; 64];
+                    let _ = s.read(&mut sink);
+                    let _ = s.write_all(&vec![b'X'; 1024]);
+                }
+            });
+            assert_eq!(
+                send(&app2, "/tmp/ok", &lim),
+                None,
+                "oversized unterminated server reply must be rejected"
+            );
+            let _ = srv.join();
+            let _ = std::fs::remove_file(&sock2);
+        }
+
+        #[test]
         fn a_socket_left_by_a_crash_is_taken_over() {
             let app = format!("rf-test-stale-{}", std::process::id());
             let lim = Limits {
@@ -4682,14 +5699,22 @@ pub mod hash {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    /// Computes hashes of a regular file opened with `O_NOFOLLOW | O_NONBLOCK` and handle-bound
+    /// regular-file verification (rejects symlinks, directories, FIFOs, sockets, and device nodes
+    /// without blocking).
     pub fn compute(
         path: &Path,
         on_progress: &mut dyn FnMut(u64, u64),
         cancel: &dyn Fn() -> bool,
     ) -> anyhow::Result<Hashes> {
-        let mut f = std::fs::File::open(path)?;
+        let mut f = rf_core::sec::open_regular_read_nofollow(path)?;
         let total = f.metadata()?.len();
         compute_reader(&mut f, total, on_progress, cancel)
+    }
+
+    /// Strict constant-time SHA-256 hex digest verification (64 ASCII hex chars, case-insensitive).
+    pub fn verify_sha256(actual_hex: &str, expected_hex: &str) -> bool {
+        rf_core::sec::ct_eq_sha256_hex_pair(actual_hex, expected_hex).unwrap_or(false)
     }
 
     pub fn compute_reader(
@@ -4718,7 +5743,11 @@ pub mod hash {
             // Read a whole chunk where the reader has it, so progress is reported per MiB and not per pipe read.
             let mut n = 0;
             while n < BUF {
-                let k = reader.read(&mut buf[n..])?;
+                let k = match reader.read(&mut buf[n..]) {
+                    Ok(k) => k,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                };
                 if k == 0 {
                     break;
                 }
@@ -4811,6 +5840,93 @@ pub mod hash {
             let e = compute(&p, &mut |_, _| {}, &|| true).unwrap_err();
             assert!(e.downcast_ref::<Cancelled>().is_some());
             let _ = std::fs::remove_file(&p);
+        }
+
+        #[test]
+        fn adversarial_compute_rejects_symlink_dir_fifo_and_verify_sha256_strict() {
+            use std::collections::hash_map::RandomState;
+            use std::hash::BuildHasher;
+            let nonce = RandomState::new().hash_one(std::process::id());
+            let d = std::env::temp_dir().join(format!(
+                "rf-linux-hash-adv-{}-{nonce:x}",
+                std::process::id(),
+            ));
+            std::fs::create_dir_all(&d).unwrap();
+
+            let real = d.join("real.bin");
+            std::fs::write(&real, b"abc").unwrap();
+            let link = d.join("link.bin");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+
+            // Regular file works and matches strict constant-time SHA-256 verification.
+            let h = compute(&real, &mut |_, _| {}, &|| false).unwrap();
+            let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+            assert!(verify_sha256(&h.sha256, expected));
+            assert!(verify_sha256(&h.sha256, &expected.to_uppercase()));
+            assert!(!verify_sha256(&h.sha256, ""));
+            assert!(!verify_sha256(&h.sha256, &format!(" {expected}")));
+            assert!(!verify_sha256(&h.sha256, &format!("{expected}\n")));
+            assert!(!verify_sha256(&h.sha256, &"a".repeat(63)));
+            assert!(!verify_sha256(
+                &h.sha256,
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae"
+            ));
+
+            // Symlink and directory must be rejected.
+            assert!(compute(&link, &mut |_, _| {}, &|| false).is_err());
+            assert!(compute(&d, &mut |_, _| {}, &|| false).is_err());
+
+            // FIFO must be rejected immediately without blocking.
+            let fifo = d.join("trap.fifo");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(compute(&fifo, &mut |_, _| {}, &|| false).is_err());
+
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn adversarial_compute_reader_retries_eintr() {
+            struct FlakyReader {
+                data: &'static [u8],
+                pos: usize,
+                interrupts_left: usize,
+            }
+            impl std::io::Read for FlakyReader {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    if self.interrupts_left > 0 {
+                        self.interrupts_left -= 1;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "simulated EINTR",
+                        ));
+                    }
+                    let rem = &self.data[self.pos..];
+                    if rem.is_empty() {
+                        return Ok(0);
+                    }
+                    let n = rem.len().min(buf.len()).min(1);
+                    buf[..n].copy_from_slice(&rem[..n]);
+                    self.pos += n;
+                    Ok(n)
+                }
+            }
+            let mut r = FlakyReader {
+                data: b"abc",
+                pos: 0,
+                interrupts_left: 3,
+            };
+            let h = compute_reader(&mut r, 3, &mut |_, _| {}, &|| false).unwrap();
+            assert_eq!(
+                h.sha256,
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            );
+            assert_eq!(h.size, 3);
         }
     }
 }
@@ -5225,8 +6341,10 @@ pub mod look {
         ) -> anyhow::Result<Decoded> {
             anyhow::bail!("RAW decode not implemented on Linux yet")
         }
-        pub fn same_raw_aspect(_a: (u32, u32), _b: (u32, u32)) -> bool {
-            true
+        pub fn same_raw_aspect((w, h): (u32, u32), (nw, nh): (u32, u32)) -> bool {
+            let a = u64::from(nw) * u64::from(h);
+            let b = u64::from(w) * u64::from(nh);
+            a != 0 && b != 0 && a.abs_diff(b) <= a.max(b) / 100
         }
     }
 
@@ -5510,7 +6628,7 @@ pub mod organize {
         None
     }
     pub fn exists(p: &Path) -> bool {
-        p.exists()
+        std::fs::symlink_metadata(p).is_ok()
     }
 }
 
@@ -5684,9 +6802,112 @@ pub mod recycle {
     }
 
     /// Whether `path` is one of the trash's own items (or its record): what `in_bin` asks.
+    /// Uses lexical normalization so traversal (`<trash>/files/../../etc/passwd`) cannot spoof it.
     fn in_bin_into(trash: Option<&Trash>, path: &Path) -> bool {
         let Some(t) = trash else { return false };
-        path.starts_with(t.files_dir()) || path.starts_with(t.info_dir())
+        if path.to_string_lossy().contains('\0') {
+            return false;
+        }
+        let norm = rf_core::addrcmd::normalize_lexical(path);
+        let files = rf_core::addrcmd::normalize_lexical(&t.files_dir());
+        let info = rf_core::addrcmd::normalize_lexical(&t.info_dir());
+        norm.starts_with(&files) || norm.starts_with(&info)
+    }
+
+    fn validate_restore_paths(
+        trash: Option<&Trash>,
+        orig: &Path,
+        bin: &Path,
+    ) -> std::io::Result<()> {
+        use std::path::Component;
+        let orig_clean = crate::ops::strip_trailing_slashes(orig);
+        let bin_clean = crate::ops::strip_trailing_slashes(bin);
+        let orig_s = orig_clean.to_string_lossy();
+        let bin_s = bin_clean.to_string_lossy();
+        if orig_s.is_empty()
+            || bin_s.is_empty()
+            || orig_s.contains('\0')
+            || bin_s.contains('\0')
+            || !orig_clean.is_absolute()
+            || orig_clean
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            || bin_clean
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid restore path",
+            ));
+        }
+        if let Some(t) = trash {
+            let norm_files =
+                rf_core::addrcmd::normalize_lexical(&crate::ops::strip_trailing_slashes(&t.files_dir()));
+            let norm_bin = rf_core::addrcmd::normalize_lexical(&bin_clean);
+            // Must be a DIRECT child of `Trash/files` (no intermediate subdir/symlink traversal).
+            if norm_bin.parent() != Some(norm_files.as_path()) || norm_bin.file_name().is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "trashed path must be a direct child of trash files directory",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_trashinfo_for(trash: Option<&Trash>, item: &TrashItem) {
+        if let Some(t) = trash {
+            let mut record = item
+                .trashed_path
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_else(|| std::ffi::OsString::from(&item.name));
+            record.push(".trashinfo");
+            let _ = std::fs::remove_file(t.info_dir().join(record));
+        }
+    }
+
+    /// Atomically restores one trashed item via `rename_no_replace` on the same filesystem so an
+    /// existing file or dangling symlink at `original_path` is never clobbered in a TOCTOU race.
+    /// On `EXDEV`, stages via `O_NOFOLLOW | O_NONBLOCK` + SUID/SGID stripping + `rename_no_replace`.
+    fn restore_item_no_replace(
+        trash: Option<&Trash>,
+        item: &TrashItem,
+    ) -> std::io::Result<PathBuf> {
+        validate_restore_paths(trash, &item.original_path, &item.trashed_path)?;
+        let trashed_clean = crate::ops::strip_trailing_slashes(&item.trashed_path);
+        let orig_clean = crate::ops::strip_trailing_slashes(&item.original_path);
+        if std::fs::symlink_metadata(&trashed_clean).is_err() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "trashed file is gone",
+            ));
+        }
+        if std::fs::symlink_metadata(&orig_clean).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "a file is already at the original path",
+            ));
+        }
+        if let Some(parent) = orig_clean.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        match crate::fileops::rename_no_replace(&trashed_clean, &orig_clean) {
+            Ok(()) => {
+                remove_trashinfo_for(trash, item);
+                Ok(orig_clean)
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                crate::ops::copy_entry_no_replace(&trashed_clean, &orig_clean)?;
+                let _ = crate::ops::remove_any(&trashed_clean);
+                remove_trashinfo_for(trash, item);
+                Ok(orig_clean)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub struct ShellBin;
@@ -5770,10 +6991,8 @@ pub mod recycle {
                     .ok_or_else(|| anyhow::anyhow!("{} is not in the bin", i.parsing_path))
             })
             .collect::<anyhow::Result<_>>()?;
-        for (_, r) in t.restore(&wanted) {
-            if let Err(e) = r {
-                return Err(e.into());
-            }
+        for item in &wanted {
+            restore_item_no_replace(Some(t), item)?;
         }
         Ok(())
     }
@@ -5852,32 +7071,20 @@ pub mod recycle {
                 out.gone += 1;
                 continue;
             }
-            if std::fs::symlink_metadata(orig).is_ok() {
-                out.taken.push((orig.clone(), bin.clone()));
-                continue;
-            }
-            let r = match trash {
-                // the trash knows its record file and how to cross a file system
-                Some(t) => t
-                    .restore(&[rf_core::freedesktop_trash::TrashItem {
-                        name: bin
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned(),
-                        original_path: orig.clone(),
-                        deletion_date: String::new(),
-                        deleted_ms: 0,
-                        size: 0,
-                        trashed_path: bin.clone(),
-                        is_dir: false,
-                    }])
-                    .pop()
-                    .map(|(_, r)| r)
-                    .unwrap_or_else(|| Err(std::io::Error::other("nothing to restore"))),
-                None => crate::fileops::rename_no_replace(bin, orig).map(|()| orig.clone()),
+            let item = rf_core::freedesktop_trash::TrashItem {
+                name: bin
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                original_path: orig.clone(),
+                deletion_date: String::new(),
+                deleted_ms: 0,
+                size: 0,
+                trashed_path: bin.clone(),
+                is_dir: false,
             };
-            match r {
+            match restore_item_no_replace(trash, &item) {
                 Ok(_) => out.done += 1,
                 Err(e) => {
                     log::warn!("restore {}: {e}", orig.display());
@@ -6130,6 +7337,72 @@ pub mod recycle {
             assert_eq!((r.done, r.gone, r.taken.len()), (0, 1, 0));
             let _ = std::fs::remove_dir_all(&d);
         }
+
+        #[test]
+        fn adversarial_trash_in_bin_traversal_and_restore_dangling_symlink_and_escape() {
+            let d = scratch("adv-trash");
+            let trash = Trash::new(d.join("Trash"));
+
+            // 1. in_bin_into must not be fooled by `..` traversal out of Trash/files.
+            let spoofed = trash.files_dir().join("../../etc/passwd");
+            assert!(!in_bin_into(Some(&trash), &spoofed));
+            assert!(!in_bin_into(Some(&trash), Path::new("/tmp/a\0b")));
+
+            // 2. Restoring onto a dangling symlink at original_path must fail closed (taken) without clobbering.
+            let f = d.join("secret.txt");
+            std::fs::write(&f, b"original-data").unwrap();
+            let dest = trash
+                .trash(std::slice::from_ref(&f))
+                .pop()
+                .unwrap()
+                .1
+                .unwrap();
+            std::os::unix::fs::symlink(d.join("missing-target"), &f).unwrap();
+            let r = restore_moved_into(Some(&trash), &[(f.clone(), dest.clone())], &|| false);
+            assert_eq!((r.done, r.taken.len()), (0, 1));
+            assert!(
+                std::fs::symlink_metadata(&f)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "dangling symlink at restore path must not be overwritten"
+            );
+            assert_eq!(std::fs::read(&dest).unwrap(), b"original-data");
+
+            // 3. Restoring with `..` in original_path or a `bin` outside Trash/files must be refused.
+            let bad_orig = d.join("sub/../escape.txt");
+            let r_bad_orig = restore_moved_into(Some(&trash), &[(bad_orig, dest.clone())], &|| false);
+            assert_eq!((r_bad_orig.done, r_bad_orig.taken.len()), (0, 1));
+
+            let outside_bin = d.join("outside.txt");
+            std::fs::write(&outside_bin, b"outside").unwrap();
+            let r_out = restore_moved_into(
+                Some(&trash),
+                &[(d.join("target.txt"), outside_bin.clone())],
+                &|| false,
+            );
+            assert_eq!((r_out.done, r_out.taken.len()), (0, 1));
+            assert!(outside_bin.exists());
+
+            // 4. Non-direct child inside `Trash/files/sublink/secret` must be rejected.
+            let sub_dir = d.join("external_secret_dir");
+            std::fs::create_dir_all(&sub_dir).unwrap();
+            std::fs::write(sub_dir.join("secret.txt"), b"secret").unwrap();
+            std::fs::create_dir_all(trash.files_dir()).unwrap();
+            let sublink = trash.files_dir().join("sublink");
+            std::os::unix::fs::symlink(&sub_dir, &sublink).unwrap();
+            let nested_bin = sublink.join("secret.txt");
+            let r_nested = restore_moved_into(
+                Some(&trash),
+                &[(d.join("stolen.txt"), nested_bin)],
+                &|| false,
+            );
+            assert_eq!((r_nested.done, r_nested.taken.len()), (0, 1));
+            assert!(!d.join("stolen.txt").exists());
+            assert_eq!(std::fs::read(sub_dir.join("secret.txt")).unwrap(), b"secret");
+
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     #[derive(Debug, Default, Clone, Copy)]
@@ -6257,7 +7530,7 @@ pub mod runcmd {
             let program =
                 addrcmd::expand_home(&program, &std::env::var("HOME").unwrap_or_default())
                     .unwrap_or(program);
-            if program.is_empty() {
+            if program.is_empty() || program.contains('\0') {
                 continue;
             }
             let hit = if program.contains('/') {

@@ -25,9 +25,6 @@ const CONFIG_FILE_NAMES: &[&str] = &[
     "folder_history.json",
 ];
 
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecoveryHealth {
     pub pending_jrn: usize,
@@ -193,21 +190,7 @@ impl PortableHealthReport {
 }
 
 fn is_reparse_point(path: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    rf_core::sec::is_symlink_or_reparse(path).unwrap_or(false)
 }
 
 fn is_protected_dir_name(name: &str) -> bool {
@@ -235,28 +218,187 @@ fn is_rotated_log_file(name: &str) -> bool {
     lower.ends_with(".log.old") || lower.ends_with(".old.log")
 }
 
+fn normalize_lexical_components(path: &Path) -> Option<(String, Vec<String>)> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let normalized = raw.replace('\\', "/");
+    if normalized.starts_with("//./") || normalized.starts_with("/??/") {
+        return None;
+    }
+    let (is_unc, rest) = if let Some(after) = normalized.strip_prefix("//?/") {
+        if after.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("unc/")) {
+            (true, &after[4..])
+        } else {
+            (false, after)
+        }
+    } else if let Some(after) = normalized.strip_prefix("//") {
+        (true, after)
+    } else {
+        (false, normalized.as_str())
+    };
+
+    let (root, body, win_style) = if is_unc {
+        let mut iter = rest.split('/').filter(|s| !s.is_empty());
+        let server = iter.next()?;
+        let share = iter.next()?;
+        let bad = |s: &str| {
+            let t = s.trim_end_matches([' ', '.']);
+            t.is_empty() || s == "." || s == ".." || s.trim_end_matches(' ') == ".."
+        };
+        if bad(server) || bad(share) {
+            return None;
+        }
+        let after_server = rest.trim_start_matches('/').strip_prefix(server)?;
+        let after_share = after_server.trim_start_matches('/').strip_prefix(share)?;
+        (
+            format!(
+                "//{}/{}",
+                server.to_ascii_lowercase(),
+                share.to_ascii_lowercase()
+            ),
+            after_share.trim_start_matches('/'),
+            true,
+        )
+    } else if rest.len() >= 2
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.as_bytes()[1] == b':'
+    {
+        // Require an explicit separator immediately after `C:` (reject drive-relative `C:Portable\data`).
+        if rest.as_bytes().get(2) != Some(&b'/') {
+            return None;
+        }
+        let drive = format!("{}:", rest.as_bytes()[0].to_ascii_lowercase() as char);
+        let tail = rest[2..].trim_start_matches('/');
+        (drive, tail, true)
+    } else if let Some(tail) = rest.strip_prefix('/') {
+        ("/".to_string(), tail, cfg!(windows))
+    } else {
+        (String::new(), rest, cfg!(windows))
+    };
+
+    let mut comps = Vec::new();
+    for seg in body.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if comps.pop().is_none() {
+                // Traversal escaped above root or relative base -> fail closed.
+                return None;
+            }
+            continue;
+        }
+        let space_trimmed = seg.trim_end_matches(' ');
+        if space_trimmed == ".."
+            || space_trimmed == "."
+            || seg.trim_end_matches([' ', '.']).is_empty()
+        {
+            return None;
+        }
+        if win_style {
+            comps.push(seg.trim_end_matches([' ', '.']).to_ascii_lowercase());
+        } else {
+            comps.push(seg.to_string());
+        }
+    }
+    Some((root, comps))
+}
+
 fn normalize_path_cmp(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('/', "\\");
-    let stripped = s
-        .strip_prefix(r"\\?\UNC\")
-        .map(|rest| format!(r"\\{rest}"))
-        .unwrap_or_else(|| s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
-    stripped.trim_end_matches('\\').to_ascii_lowercase()
+    let Some((root, comps)) = normalize_lexical_components(path) else {
+        return String::new();
+    };
+    if comps.is_empty() {
+        root
+    } else if root == "/" {
+        format!("/{}", comps.join("/"))
+    } else if root.is_empty() {
+        comps.join("/")
+    } else {
+        format!("{root}/{}", comps.join("/"))
+    }
+}
+
+fn has_raw_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+        || path
+            .to_string_lossy()
+            .split(['/', '\\'])
+            .any(|seg| seg == ".." || seg.trim_end_matches(' ') == "..")
 }
 
 fn path_is_within(child: &Path, parent: &Path) -> bool {
-    if child
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-        || parent
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    if has_raw_parent_dir(child) || has_raw_parent_dir(parent) {
         return false;
     }
-    let c = normalize_path_cmp(child);
-    let p = normalize_path_cmp(parent);
-    !p.is_empty() && (c == p || c.starts_with(&format!("{p}\\")))
+    let (Some((c_root, c_comps)), Some((p_root, p_comps))) = (
+        normalize_lexical_components(child),
+        normalize_lexical_components(parent),
+    ) else {
+        return false;
+    };
+    if c_root != p_root {
+        return false;
+    }
+    if p_root.is_empty() && p_comps.is_empty() {
+        return false;
+    }
+    c_comps.len() >= p_comps.len() && c_comps[..p_comps.len()] == p_comps[..]
+}
+
+/// Checks `dir` AND every raw intermediate prefix strictly inside `root` for `..` traversal,
+/// symlinks / reparse points, and canonical escapes (catches `<root>/sublink/NonExistentRecovery`
+/// and `<root>/sublink/../Recovery` without breaking early on lexical `at_root`).
+fn find_symlink_escape_within(
+    dir: &Path,
+    root: &Path,
+    canon_root: Option<&Path>,
+) -> Option<String> {
+    let raw_dir = dir.to_string_lossy();
+    if raw_dir.split(['/', '\\']).any(|seg| {
+        let trimmed = seg.trim_end_matches(' ');
+        seg == ".."
+            || trimmed == ".."
+            || (seg != "." && !seg.is_empty() && seg.trim_end_matches([' ', '.']).is_empty())
+    }) {
+        return Some(format!(
+            "'{}' contains raw parent-directory traversal component inside '{}'",
+            dir.display(),
+            root.display()
+        ));
+    }
+
+    // Walk every raw cumulative prefix from top to bottom, checking every prefix at or beneath `root`.
+    let clean_dir = rf_core::sec::strip_trailing_slashes_unix(dir);
+    let mut prefix = PathBuf::new();
+    for comp in clean_dir.components() {
+        prefix.push(comp.as_os_str());
+        if !path_is_within(&prefix, root) {
+            continue;
+        }
+        if is_reparse_point(&prefix) {
+            return Some(format!(
+                "'{}' has symlink/reparse point component '{}' inside '{}'",
+                dir.display(),
+                prefix.display(),
+                root.display()
+            ));
+        }
+        if let (Some(cr), Ok(ca)) = (canon_root, std::fs::canonicalize(&prefix))
+            && !path_is_within(&ca, cr)
+        {
+            return Some(format!(
+                "'{}' resolves outside '{}' via '{}'",
+                dir.display(),
+                root.display(),
+                prefix.display()
+            ));
+        }
+    }
+    None
 }
 
 fn check_isolation(
@@ -280,29 +422,34 @@ fn check_isolation(
         if config_override {
             notes.push("RUSTYFILES_CONFIG_DIR override is active".to_string());
         }
-        if !path_is_within(app, root) && !config_override {
+        if is_reparse_point(root) {
             ok = false;
             notes.push(format!(
-                "app_dir '{}' escapes portable data root '{}'",
-                app.display(),
+                "portable_root '{}' is a symlink/reparse point",
                 root.display()
             ));
         }
-        if !path_is_within(local, root) && !config_override {
-            ok = false;
-            notes.push(format!(
-                "local_data_dir '{}' escapes portable data root '{}'",
-                local.display(),
-                root.display()
-            ));
-        }
-        if !path_is_within(rec, root) && !config_override {
-            ok = false;
-            notes.push(format!(
-                "recovery_dir '{}' escapes portable data root '{}'",
-                rec.display(),
-                root.display()
-            ));
+        let canon_root = std::fs::canonicalize(root).ok();
+        for (label, dir) in [
+            ("app_dir", app),
+            ("local_data_dir", local),
+            ("recovery_dir", rec),
+        ] {
+            if !config_override {
+                if !path_is_within(dir, root) {
+                    ok = false;
+                    notes.push(format!(
+                        "{label} '{}' escapes portable data root '{}'",
+                        dir.display(),
+                        root.display()
+                    ));
+                } else if let Some(msg) =
+                    find_symlink_escape_within(dir, root, canon_root.as_deref())
+                {
+                    ok = false;
+                    notes.push(format!("{label}: {msg}"));
+                }
+            }
         }
     } else if !config_override {
         // Non-portable CE installs must still stay isolated in RustyFilesCE, never upstream RustyFiles.
@@ -311,8 +458,9 @@ fn check_isolation(
             ("local_data_dir", local),
             ("recovery_dir", rec),
         ] {
-            let norm = normalize_path_cmp(dir);
-            if norm.ends_with("\\rustyfiles") || norm.contains("\\rustyfiles\\") {
+            if let Some((_, comps)) = normalize_lexical_components(dir)
+                && comps.iter().any(|c| c.eq_ignore_ascii_case("rustyfiles"))
+            {
                 ok = false;
                 notes.push(format!(
                     "{label} '{}' collides with upstream RustyFiles profile directory",
@@ -329,6 +477,12 @@ fn check_isolation(
             rec.display(),
             local.display()
         ));
+    } else {
+        let canon_local = std::fs::canonicalize(local).ok();
+        if let Some(msg) = find_symlink_escape_within(rec, local, canon_local.as_deref()) {
+            ok = false;
+            notes.push(format!("recovery_dir: {msg}"));
+        }
     }
 
     if notes.is_empty() {
@@ -351,27 +505,11 @@ pub fn inspect_recovery_dir(recovery_dir: &Path) -> RecoveryHealth {
         ..Default::default()
     };
 
-    match std::fs::symlink_metadata(recovery_dir) {
-        Ok(meta) => {
-            if is_reparse_point(recovery_dir) {
-                health.inspection_ok = false;
-                health.total_unresolved = 1;
-                health.error = Some(format!(
-                    "Recovery directory is a reparse point/junction: {}",
-                    recovery_dir.display()
-                ));
-                return health;
-            }
-            if !meta.is_dir() {
-                health.inspection_ok = false;
-                health.total_unresolved = 1;
-                health.error = Some(format!(
-                    "Recovery path is not a directory: {}",
-                    recovery_dir.display()
-                ));
-                return health;
-            }
-        }
+    // Strip trailing `/` and `/.` on Unix before `symlink_metadata` so symlinks with trailing
+    // slashes or `/.` cannot dereference into their targets, and dangling symlinks cannot bypass checks.
+    let clean_rec = rf_core::sec::strip_trailing_slashes_unix(recovery_dir);
+    let meta = match std::fs::symlink_metadata(clean_rec.as_ref()) {
+        Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return health,
         Err(e) => {
             health.inspection_ok = false;
@@ -382,6 +520,25 @@ pub fn inspect_recovery_dir(recovery_dir: &Path) -> RecoveryHealth {
             ));
             return health;
         }
+    };
+
+    if is_reparse_point(clean_rec.as_ref()) {
+        health.inspection_ok = false;
+        health.total_unresolved = 1;
+        health.error = Some(format!(
+            "Recovery directory is a reparse point/junction: {}",
+            recovery_dir.display()
+        ));
+        return health;
+    }
+    if !meta.is_dir() {
+        health.inspection_ok = false;
+        health.total_unresolved = 1;
+        health.error = Some(format!(
+            "Recovery path is not a directory: {}",
+            recovery_dir.display()
+        ));
+        return health;
     }
 
     let entries = match std::fs::read_dir(recovery_dir) {
@@ -482,8 +639,13 @@ fn inspect_config_file(base_dir: &Path, name: &str) -> ConfigFileStatus {
         status.note = Some("reparse point/symlink rejected".to_string());
         return status;
     }
+    if !meta.is_file() {
+        status.note = Some("non-regular config path rejected".to_string());
+        return status;
+    }
 
-    let content = match std::fs::read_to_string(&path) {
+    let content = match rf_core::sec::read_regular_to_string_nofollow(&path, Some(16 * 1024 * 1024))
+    {
         Ok(s) => s,
         Err(e) => {
             status.note = Some(format!("read failed: {e}"));
@@ -628,11 +790,14 @@ fn walk_cache_dir(
             }
         };
         if meta.is_dir() {
-            if is_protected_dir_name(&name) || path_is_within(&path, recovery_dir) {
+            if is_protected_dir_name(&name)
+                || path_is_within(&path, recovery_dir)
+                || path_is_within(recovery_dir, &path)
+            {
                 continue;
             }
             walk_cache_dir(&path, recovery_dir, delete, bytes, files, errors);
-            if delete {
+            if delete && !is_reparse_point(&path) {
                 let _ = std::fs::remove_dir(&path);
             }
         } else if meta.is_file() {
@@ -1352,5 +1517,138 @@ mod tests {
             "readonly doctor must NOT create portable data\\ directory"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redteam_path_is_within_rejects_traversal_prefix_confusion_and_nul() {
+        assert!(path_is_within(Path::new("/tmp/foo/bar"), Path::new("/tmp/foo")));
+        assert!(path_is_within(Path::new("/tmp/foo"), Path::new("/tmp/foo")));
+        assert!(path_is_within(Path::new("/"), Path::new("/")));
+        assert!(path_is_within(
+            Path::new(r"C:\Portable\data\Recovery"),
+            Path::new(r"C:\Portable\data")
+        ));
+
+        // Prefix confusion & traversal attacks must be rejected.
+        assert!(!path_is_within(Path::new("/tmp/foobar"), Path::new("/tmp/foo")));
+        assert!(!path_is_within(
+            Path::new("/tmp/foo/../foobar"),
+            Path::new("/tmp/foo")
+        ));
+        assert!(!path_is_within(
+            Path::new("/tmp/foo/sub/../../outside"),
+            Path::new("/tmp/foo")
+        ));
+        assert!(!path_is_within(
+            Path::new(r"C:\Portable\data\..\escape"),
+            Path::new(r"C:\Portable\data")
+        ));
+        assert!(!path_is_within(
+            Path::new("/tmp/foo/a\0b"),
+            Path::new("/tmp/foo")
+        ));
+        #[cfg(unix)]
+        assert!(
+            !path_is_within(Path::new("/Tmp/Foo/bar"), Path::new("/tmp/foo")),
+            "POSIX paths are case-sensitive"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redteam_doctor_detects_posix_symlinks_dangling_recovery_and_fifos() {
+        let root = temp_root("redteam-posix");
+        let outside = temp_root("redteam-posix-outside");
+        let victim = outside.join("must_survive.bin");
+        std::fs::write(&victim, b"precious").unwrap();
+
+        // 1. Dangling symlink at Recovery must be rejected (must NOT bypass via exists() == false).
+        let dangling_rec = root.join("Recovery");
+        std::os::unix::fs::symlink(outside.join("does-not-exist"), &dangling_rec).unwrap();
+        let health = inspect_recovery_dir(&dangling_rec);
+        assert!(
+            !health.inspection_ok,
+            "dangling symlink Recovery must fail inspection"
+        );
+        assert!(health.total_unresolved >= 1);
+
+        // 2. Live symlink Recovery pointing outside portable root must fail check_isolation.
+        std::fs::remove_file(&dangling_rec).unwrap();
+        std::os::unix::fs::symlink(&outside, &dangling_rec).unwrap();
+        let (iso_ok, _notes) =
+            check_isolation(Some(&root), Some(&root), Some(&root), Some(&dangling_rec));
+        assert!(
+            !iso_ok,
+            "symlinked Recovery escaping portable root must fail isolation"
+        );
+
+        // 3. POSIX symlink at cache/ must NOT delete outside victim file.
+        std::fs::remove_file(&dangling_rec).unwrap();
+        std::fs::create_dir_all(&dangling_rec).unwrap();
+        let sym_cache = root.join("cache");
+        std::os::unix::fs::symlink(&outside, &sym_cache).unwrap();
+        let rep = trim_transient_caches_in(&root, &root, &dangling_rec);
+        assert!(victim.is_file(), "symlinked cache target must survive");
+        assert_eq!(rep.removed_files, 0);
+        assert!(!rep.errors.is_empty());
+
+        // 4. FIFO at settings.toml must NOT hang inspect_config_file.
+        let fifo = root.join("settings.toml");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cfg = inspect_config_file(&root, "settings.toml");
+        assert!(cfg.exists && !cfg.readable);
+
+        // 5. Non-existent Recovery behind an intermediate symlink escaping portable root MUST fail isolation!
+        let sublink = root.join("sublink");
+        std::os::unix::fs::symlink(&outside, &sublink).unwrap();
+        let non_existent_rec = sublink.join("Recovery");
+        let (iso_ancestor_ok, _) =
+            check_isolation(Some(&root), Some(&root), Some(&root), Some(&non_existent_rec));
+        assert!(
+            !iso_ancestor_ok,
+            "non-existent Recovery under symlinked intermediate dir must fail check_isolation"
+        );
+
+        // 6. Wave 5: trailing `/` and `/.` on symlinks must NOT dereference, and
+        // `<portable>/dangling_sub/../Recovery` must fail isolation instead of breaking early on `at_root`.
+        let sublink_slash = std::path::PathBuf::from(format!("{}/", sublink.display()));
+        let sublink_dot = std::path::PathBuf::from(format!("{}/.", sublink.display()));
+        assert!(is_reparse_point(&sublink_slash));
+        assert!(is_reparse_point(&sublink_dot));
+        assert!(!inspect_recovery_dir(&sublink_slash).inspection_ok);
+        assert!(!inspect_recovery_dir(&sublink_dot).inspection_ok);
+
+        let dangling_sub = root.join("dangling_sub");
+        std::os::unix::fs::symlink(outside.join("missing"), &dangling_sub).unwrap();
+        let dotdot_rec = dangling_sub.join("..").join("Recovery");
+        let (iso_dotdot_ok, _) =
+            check_isolation(Some(&root), Some(&root), Some(&root), Some(&dotdot_rec));
+        assert!(
+            !iso_dotdot_ok,
+            "<portable>/dangling_sub/../Recovery must fail check_isolation"
+        );
+
+        // Drive-relative and mixed-case \\?\Unc\ edge cases.
+        assert!(!path_is_within(
+            Path::new(r"C:Portable\data"),
+            Path::new(r"C:\Portable\data")
+        ));
+        assert!(path_is_within(
+            Path::new(r"\\?\Unc\server\share\sub"),
+            Path::new(r"\\server\share")
+        ));
+        assert!(!path_is_within(
+            Path::new(r"\\other\x\..\..\server\share\sub"),
+            Path::new(r"\\server\share")
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

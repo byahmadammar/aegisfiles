@@ -101,29 +101,33 @@ fn locate(
     grids: &[Grid],
     a: Assumption,
 ) -> Option<(usize, Cell)> {
-    let px = (x as i64 * a.scale_percent as i64 + 50).div_euclid(100) as i32 + vs.left;
-    let py = (y as i64 * a.scale_percent as i64 + 50).div_euclid(100) as i32 + vs.top;
+    let scaled_x = (i128::from(x) * i128::from(a.scale_percent) + 50).div_euclid(100);
+    let scaled_y = (i128::from(y) * i128::from(a.scale_percent) + 50).div_euclid(100);
+    let px = i32::try_from(scaled_x + i128::from(vs.left)).ok()?;
+    let py = i32::try_from(scaled_y + i128::from(vs.top)).ok()?;
     monitors.iter().enumerate().find_map(|(i, m)| {
         let g = &grids[i];
+        let (pw, ph) = (i64::from(g.metrics.pitch_x), i64::from(g.metrics.pitch_y));
+        if pw <= 0 || ph <= 0 {
+            return None;
+        }
         let slack = (g.metrics.pitch_x / 2) as i32;
         let hit = Rect::new(
-            m.rect.left - slack,
-            m.rect.top - slack,
-            m.rect.right + slack,
-            m.rect.bottom + slack,
+            m.rect.left.saturating_sub(slack),
+            m.rect.top.saturating_sub(slack),
+            m.rect.right.saturating_add(slack),
+            m.rect.bottom.saturating_add(slack),
         );
         if !hit.contains(px, py) {
             return None;
         }
-        let half = g.metrics.icon_px as i32 / 2;
-        let (lx, ly) = (
-            px - m.rect.left - g.origin.0 + half,
-            py - m.rect.top - g.origin.1 + half,
-        );
-        let (pw, ph) = (g.metrics.pitch_x as i32, g.metrics.pitch_y as i32);
+        let half = i64::from(g.metrics.icon_px) / 2;
+        let lx = i64::from(px) - i64::from(m.rect.left) - i64::from(g.origin.0) + half;
+        let ly = i64::from(py) - i64::from(m.rect.top) - i64::from(g.origin.1) + half;
         let (cx, cy) = (lx.div_euclid(pw), ly.div_euclid(ph));
-        (cx >= 0 && cy >= 0 && g.contains(Cell::new(cx as u32, cy as u32)))
-            .then(|| (i, Cell::new(cx as u32, cy as u32)))
+        let (cx, cy) = (u32::try_from(cx).ok()?, u32::try_from(cy).ok()?);
+        g.contains(Cell::new(cx, cy))
+            .then(|| (i, Cell::new(cx, cy)))
     })
 }
 
@@ -161,7 +165,7 @@ pub fn convert_with(
         .filter_map(|r| locate(r.x, r.y, vs, monitors, &gs, a).map(|(m, c)| (r.id.clone(), m, c)))
         .collect();
     let (fit, total) = (assignments.len(), raw.len());
-    if fit * 10 < total * 9 {
+    if (fit as u128) * 10 < (total as u128) * 9 {
         return Err(ImportFailure::UnitsDoubtful { fit, total });
     }
     Ok(Converted {
@@ -178,15 +182,16 @@ pub fn observed_pitch(raw: &[RawPosition]) -> Option<(u32, u32)> {
     fn step(mut v: Vec<i32>) -> Option<u32> {
         v.sort_unstable();
         v.dedup();
-        let mut count: std::collections::BTreeMap<i32, usize> = std::collections::BTreeMap::new();
+        let mut count: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
         for w in v.windows(2) {
-            *count.entry(w[1] - w[0]).or_default() += 1;
+            let diff = (i64::from(w[1]) - i64::from(w[0])).min(i64::from(u32::MAX)) as u32;
+            *count.entry(diff).or_default() += 1;
         }
         // (the most common step; of equally common ones the smallest, which is the pitch and not a multiple of it)
         count
             .into_iter()
-            .max_by_key(|&(d, n)| (n, -d))
-            .map(|(d, _)| d as u32)
+            .max_by_key(|&(d, n)| (n, std::cmp::Reverse(d)))
+            .map(|(d, _)| d)
     }
     Some((
         step(raw.iter().map(|r| r.x).collect())?,
@@ -413,5 +418,19 @@ mod tests {
             Cell::new(0, 2),
             "the first free cell after the imported ones"
         );
+    }
+
+    #[test]
+    fn adversarial_extreme_coordinates_do_not_overflow_or_panic() {
+        let m = [land()];
+        let extreme = [
+            raw("min", i32::MIN, i32::MIN),
+            raw("max", i32::MAX, i32::MAX),
+        ];
+        assert!(matches!(
+            convert(&extreme, &m, IconSize::Medium, Assumption { scale_percent: u32::MAX }),
+            Err(ImportFailure::UnitsDoubtful { fit: 0, total: 2 })
+        ));
+        assert_eq!(observed_pitch(&extreme), Some((u32::MAX, u32::MAX)));
     }
 }

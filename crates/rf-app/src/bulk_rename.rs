@@ -111,7 +111,7 @@ impl BulkRename {
                             .map(|d| d.as_millis() as i64)
                             .unwrap_or(0)
                     };
-                    let (is_dir, ms, created) = std::fs::metadata(p)
+                    let (is_dir, ms, created) = std::fs::symlink_metadata(p)
                         .map(|m| (m.is_dir(), ms_of(m.modified()), ms_of(m.created())))
                         .unwrap_or((false, 0, 0));
                     RenameItem::new(name.clone(), is_dir, ms).with_created(created)
@@ -389,6 +389,371 @@ enum ProbeState {
     Inaccessible(String),
 }
 
+fn next_entropy_u64() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    RandomState::new().hash_one((std::process::id(), seq, nanos))
+}
+
+/// Hardened cross-platform `.rnj` journal reader/writer wire-compatible with `rf-win/src/journal.rs`
+/// (`<8-hex-crc32>\t<tab-separated-fields>\n`, IEEE CRC-32 polynomial `0xEDB88320`).
+/// Enforces:
+/// - `create_new(true)` (`O_CREAT|O_EXCL`) + `0o600` perms on Unix + exclusive lock (`flock`/`share_mode(1)`).
+/// - `O_NOFOLLOW | O_NONBLOCK` / `FILE_FLAG_OPEN_REPARSE_POINT` + regular-file verification on reads/appends.
+/// - Field sanitization rejecting `\t`, `\r`, `\n`, `\0` (prevents journal line/field injection).
+/// - Bounded read cap (64 MiB) + strict 8-hex CRC-32 validation.
+/// - `flush()` + `sync_all()` + parent-directory sync on creation and removal.
+mod rnj_io {
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, BufWriter, Write};
+    use std::path::Path;
+
+    /// Maximum `.rnj` file size accepted on read (64 MiB).
+    const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+
+    #[cfg(windows)]
+    const FILE_SHARE_READ: u32 = 1;
+    #[cfg(windows)]
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    #[cfg(windows)]
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+    #[cfg(windows)]
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    const UNIX_O_NOFOLLOW: i32 = 0o100000;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    const UNIX_O_NOFOLLOW: i32 = 0o400000;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    const UNIX_O_NONBLOCK: i32 = 0o4000;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    const UNIX_O_NONBLOCK: i32 = 0x0080;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    const UNIX_O_NONBLOCK: i32 = 0x4000;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const UNIX_O_NONBLOCK: i32 = 0x0004;
+
+    pub(super) fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    pub(super) struct Writer {
+        out: BufWriter<File>,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(super) struct ReadReport {
+        pub records: Vec<Vec<String>>,
+        pub has_corrupt_tail: bool,
+    }
+
+    fn verify_plain_regular_handle(f: &File) -> io::Result<()> {
+        let meta = f.metadata()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal handle is not a plain regular file",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            let attrs = meta.file_attributes();
+            if (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "journal handle is a reparse point or directory",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    impl Writer {
+        pub(super) fn create(path: &Path) -> io::Result<Self> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                opts.share_mode(FILE_SHARE_READ)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let f = opts.open(path)?;
+            #[cfg(unix)]
+            if let Err(e) = f.try_lock() {
+                drop(f);
+                let _ = std::fs::remove_file(path);
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("failed acquiring journal lock: {e}"),
+                ));
+            }
+            let _ = rf_core::sec::sync_parent_dir(path);
+            Ok(Self {
+                out: BufWriter::with_capacity(64 << 10, f),
+            })
+        }
+
+        pub(super) fn append(path: &Path) -> io::Result<Self> {
+            if rf_core::sec::is_symlink_or_reparse(path)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to append to symlink or reparse journal",
+                ));
+            }
+            let mut opts = OpenOptions::new();
+            opts.append(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                opts.share_mode(FILE_SHARE_READ)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
+            }
+            let f = opts.open(path)?;
+            verify_plain_regular_handle(&f)?;
+            #[cfg(unix)]
+            if let Err(e) = f.try_lock() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("rename journal is locked by another writer: {e}"),
+                ));
+            }
+            Ok(Self {
+                out: BufWriter::with_capacity(64 << 10, f),
+            })
+        }
+
+        pub(super) fn record(&mut self, fields: &[&str]) -> io::Result<()> {
+            for field in fields {
+                if field.contains(['\t', '\n', '\r', '\0']) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "journal record field contains forbidden control character",
+                    ));
+                }
+            }
+            let payload = fields.join("\t");
+            let line = format!("{:08x}\t{payload}\n", crc32_ieee(payload.as_bytes()));
+            self.out.write_all(line.as_bytes())
+        }
+
+        pub(super) fn sync(&mut self) -> io::Result<()> {
+            self.out.flush()?;
+            self.out.get_ref().sync_all()
+        }
+    }
+
+    pub(super) fn in_use(path: &Path) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+        if rf_core::sec::is_symlink_or_reparse(path).unwrap_or(true) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .append(true)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .is_err()
+                && std::fs::symlink_metadata(path).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            let Ok(f) = rf_core::sec::open_regular_read_nofollow(path) else {
+                return false;
+            };
+            matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+        }
+        #[cfg(all(not(windows), not(unix)))]
+        {
+            false
+        }
+    }
+
+    pub(super) fn read_checked(path: &Path) -> io::Result<ReadReport> {
+        let bytes = rf_core::sec::read_regular_to_vec_nofollow(path, Some(MAX_JOURNAL_BYTES))?;
+        let mut records = Vec::new();
+        let mut has_corrupt_tail = false;
+        let mut rest = &bytes[..];
+        while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+            let (ln, tail) = rest.split_at(nl);
+            rest = &tail[1..];
+            if ln.contains(&0) {
+                has_corrupt_tail = true;
+                break;
+            }
+            let Ok(s) = std::str::from_utf8(ln) else {
+                has_corrupt_tail = true;
+                break;
+            };
+            let Some((crc, payload)) = s.split_once('\t') else {
+                has_corrupt_tail = true;
+                break;
+            };
+            if crc.len() != 8 || !crc.bytes().all(|b| b.is_ascii_hexdigit()) {
+                has_corrupt_tail = true;
+                break;
+            }
+            if u32::from_str_radix(crc, 16).ok() != Some(crc32_ieee(payload.as_bytes())) {
+                has_corrupt_tail = true;
+                break;
+            }
+            records.push(payload.split('\t').map(str::to_string).collect());
+        }
+        if !has_corrupt_tail && !rest.is_empty() {
+            has_corrupt_tail = true;
+        }
+        Ok(ReadReport {
+            records,
+            has_corrupt_tail,
+        })
+    }
+
+    pub(super) fn remove_journal_checked(path: &Path) -> io::Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || rf_core::sec::is_symlink_or_reparse(path)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to remove non-regular or symlinked journal path",
+            ));
+        }
+        std::fs::remove_file(path)?;
+        let _ = rf_core::sec::sync_parent_dir(path);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn register_journal_sync_guard(
+    arc: std::sync::Arc<parking_lot::Mutex<Option<rnj_io::Writer>>>,
+) -> rf_win::shutdown_guard::ActiveSyncGuard {
+    rf_win::shutdown_guard::register_durable_sync_hook(move |budget| {
+        let Some(mut g) = arc.try_lock_for(budget) else {
+            return Err("rename journal writer lock busy past shutdown deadline".to_string());
+        };
+        if let Some(ref mut wr) = *g {
+            wr.sync()
+                .map_err(|e| format!("rename journal FlushFileBuffers failed: {e}"))?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(not(windows))]
+struct ActiveSyncGuardStub;
+
+#[cfg(not(windows))]
+fn register_journal_sync_guard(
+    _arc: std::sync::Arc<parking_lot::Mutex<Option<rnj_io::Writer>>>,
+) -> ActiveSyncGuardStub {
+    ActiveSyncGuardStub
+}
+
+#[cfg(windows)]
+type JournalSyncGuard = rf_win::shutdown_guard::ActiveSyncGuard;
+#[cfg(not(windows))]
+type JournalSyncGuard = ActiveSyncGuardStub;
+
+#[cfg(windows)]
+fn wait_if_flushing_platform() {
+    rf_win::shutdown_guard::wait_if_flushing();
+}
+#[cfg(not(windows))]
+fn wait_if_flushing_platform() {}
+
+#[cfg(windows)]
+fn is_shutting_down_platform() -> bool {
+    rf_win::shutdown_guard::is_shutting_down()
+}
+#[cfg(not(windows))]
+fn is_shutting_down_platform() -> bool {
+    false
+}
+
 fn recovery_name_key(name: &str) -> String {
     #[cfg(windows)]
     {
@@ -405,7 +770,15 @@ fn format_triple_id(id: (u32, u32, u32)) -> String {
 }
 
 fn capture_dir_id(path: &std::path::Path) -> Option<(u32, u32, u32)> {
-    rf_win::fastdelete::dir_identity(path).ok()
+    match probe_recovery_path(path) {
+        ProbeState::Present {
+            id,
+            is_dir: true,
+            is_reparse: false,
+            ..
+        } => Some(id),
+        _ => None,
+    }
 }
 
 fn capture_file_id_str(path: &std::path::Path) -> String {
@@ -502,29 +875,44 @@ fn probe_recovery_path(path: &std::path::Path) -> ProbeState {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn probe_recovery_path(path: &std::path::Path) -> ProbeState {
-    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
-    match std::fs::symlink_metadata(path) {
+    let clean = rf_core::sec::strip_trailing_slashes_unix(path);
+    match std::fs::symlink_metadata(clean.as_ref()) {
         Ok(meta) => {
-            #[cfg(unix)]
+            let is_symlink = meta.file_type().is_symlink();
+            let is_dir = meta.is_dir();
+            if !is_symlink && !is_dir && !meta.is_file() {
+                return ProbeState::Inaccessible(
+                    "special non-regular file unsupported for batch rename".to_string(),
+                );
+            }
+            let dev = meta.dev();
+            let ino = meta.ino();
             let id = (
-                (meta.dev() ^ (meta.dev() >> 32)) as u32,
-                (meta.ino() >> 32) as u32,
-                meta.ino() as u32,
+                (dev as u32) ^ ((dev >> 32) as u32),
+                (ino >> 32) as u32,
+                ino as u32,
             );
-            #[cfg(not(unix))]
-            let id = (0, 0, 0);
             ProbeState::Present {
                 id,
-                is_reparse: meta.file_type().is_symlink(),
-                is_dir: meta.is_dir(),
-                actual_name: path
+                is_reparse: is_symlink,
+                is_dir,
+                actual_name: clean
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned()),
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ProbeState::Absent,
+        Err(e) => ProbeState::Inaccessible(e.to_string()),
+    }
+}
+
+#[cfg(all(not(windows), not(unix)))]
+fn probe_recovery_path(path: &std::path::Path) -> ProbeState {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => ProbeState::Inaccessible("platform file identity unsupported".to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ProbeState::Absent,
         Err(e) => ProbeState::Inaccessible(e.to_string()),
     }
@@ -535,7 +923,7 @@ fn file_id_of_handle(path: &std::path::Path) -> std::io::Result<(u32, u32, u32)>
         ProbeState::Present { id, is_reparse, .. } if !is_reparse => Ok(id),
         ProbeState::Present { .. } => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "reparse point cannot be identity-bound for batch rename",
+            "reparse point or symlink cannot be identity-bound for batch rename",
         )),
         ProbeState::Absent => Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -545,11 +933,30 @@ fn file_id_of_handle(path: &std::path::Path) -> std::io::Result<(u32, u32, u32)>
     }
 }
 
-fn verify_and_rename_noreplace(
+fn verify_and_rename_noreplace_in_dir(
+    dir: &std::path::Path,
+    expected_dir_id: (u32, u32, u32),
     src: &std::path::Path,
     dst: &std::path::Path,
     expected_id: (u32, u32, u32),
 ) -> std::io::Result<()> {
+    match probe_recovery_path(dir) {
+        ProbeState::Present {
+            id,
+            is_dir: true,
+            is_reparse: false,
+            ..
+        } if id == expected_dir_id => {}
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "target directory '{}' identity or type changed before rename",
+                    dir.display()
+                ),
+            ));
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -575,7 +982,7 @@ fn verify_and_rename_noreplace(
         if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("refusing to rename reparse point '{}'", src.display()),
+                format!("refusing to rename reparse point or symlink '{}'", src.display()),
             ));
         }
         let actual_id = (
@@ -607,7 +1014,7 @@ fn verify_and_rename_noreplace(
             } => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    format!("refusing to rename reparse point '{}'", src.display()),
+                    format!("refusing to rename reparse point or symlink '{}'", src.display()),
                 ));
             }
             ProbeState::Present { .. } => {
@@ -636,8 +1043,73 @@ fn verify_and_rename_noreplace(
     }
 }
 
+/// Validates a single directory-local filename component (no path traversal, no separators,
+/// no drive/UNC prefixes, no NUL or control characters, no journal tab/newline delimiters).
+fn is_safe_single_component(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if name.chars().any(|c| {
+        matches!(c, '/' | '\\' | '\0' | '\t' | '\r' | '\n') || (c as u32) < 32 || c == '\x7f'
+    }) {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    #[cfg(windows)]
+    if name.contains(':') {
+        return false;
+    }
+    let mut comps = std::path::Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(c)), None) if c == std::ffi::OsStr::new(name)
+    )
+}
+
 fn is_safe_tmp_name(name: &str) -> bool {
-    name.starts_with("~rf") && name.ends_with(".tmp") && !name.contains('\\') && !name.contains('/')
+    is_safe_single_component(name)
+        && name.starts_with("~rf")
+        && name.ends_with(".tmp")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'~' | b'_' | b'-' | b'.'))
+}
+
+fn is_safe_dir_path(dir: &std::path::Path, require_absolute: bool) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    if dir.as_os_str().as_encoded_bytes().contains(&0) {
+        return false;
+    }
+    let s = dir.to_string_lossy();
+    if s.contains(['\t', '\r', '\n', '\0']) {
+        return false;
+    }
+    if crate::settings_transfer::contains_remote_path(&s) {
+        return false;
+    }
+    if require_absolute && !dir.is_absolute() {
+        return false;
+    }
+    if dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    // Also inspect raw `/`- and `\`-split segments because Windows verbatim paths
+    // (`\\?\C:\dir\..\escape`) expose `..` as `Component::Normal("..")` and Win32
+    // strips trailing spaces from `".. "`.
+    !s.split(['/', '\\']).any(|seg| {
+        let trimmed = seg.trim_end_matches(' ');
+        seg == ".."
+            || trimmed == ".."
+            || (seg != "." && !seg.is_empty() && seg.trim_end_matches([' ', '.']).is_empty())
+    })
 }
 
 fn parse_rename_journal(
@@ -652,9 +1124,11 @@ fn parse_rename_journal(
     String,
 > {
     let mut is_v2 = false;
+    let mut saw_v = false;
     let mut tx_id = String::from("legacy");
     let mut target_dir: Option<(std::path::PathBuf, Option<(u32, u32, u32)>)> = None;
     let mut v2_items: Vec<LogicalRenameItem> = Vec::new();
+    let mut v2_item_ids: HashSet<usize> = HashSet::new();
     let mut v2_holds: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
     let mut v1_steps: Vec<(usize, String, String, Option<(u32, u32, u32)>)> = Vec::new();
 
@@ -664,20 +1138,28 @@ fn parse_rename_journal(
         };
         match tag {
             "V" => {
-                if r.len() != 3 || r[1] != "2" || r[2].is_empty() {
+                if saw_v || r.len() != 3 || r[1] != "2" || r[2].is_empty() {
                     return Err(format!(
                         "unsupported or malformed rename journal version record: {r:?}"
                     ));
                 }
+                saw_v = true;
                 is_v2 = true;
                 tx_id = r[2].clone();
             }
             "D" => {
-                if r.len() != 3 && r.len() != 2 {
-                    return Err(format!("malformed D record: {r:?}"));
+                if target_dir.is_some() || (r.len() != 3 && r.len() != 2) {
+                    return Err(format!("malformed or duplicate D record: {r:?}"));
+                }
+                let dir_path = std::path::PathBuf::from(&r[1]);
+                if !is_safe_dir_path(&dir_path, true) {
+                    return Err(format!(
+                        "unsafe or relative target directory in D record: {}",
+                        r[1]
+                    ));
                 }
                 let dir_id = r.get(2).and_then(|s| parse_triple_id(s));
-                target_dir = Some((std::path::PathBuf::from(&r[1]), dir_id));
+                target_dir = Some((dir_path, dir_id));
             }
             "L" => {
                 if r.len() != 6 {
@@ -686,6 +1168,15 @@ fn parse_rename_journal(
                 let item_id = r[1]
                     .parse::<usize>()
                     .map_err(|_| format!("invalid L item_id: {}", r[1]))?;
+                if !v2_item_ids.insert(item_id) {
+                    return Err(format!("duplicate L item_id in rename journal: {item_id}"));
+                }
+                if !is_safe_single_component(&r[2]) {
+                    return Err(format!("unsafe original filename in L record: {}", r[2]));
+                }
+                if !is_safe_single_component(&r[4]) {
+                    return Err(format!("unsafe final filename in L record: {}", r[4]));
+                }
                 let tmp = if r[3] == "-" || r[3].is_empty() {
                     None
                 } else if is_safe_tmp_name(&r[3]) {
@@ -746,8 +1237,20 @@ fn parse_rename_journal(
                     let ix = r[1]
                         .parse::<usize>()
                         .map_err(|_| format!("invalid legacy S index: {}", r[1]))?;
+                    if !is_safe_single_component(&r[2]) || !is_safe_single_component(&r[3]) {
+                        return Err(format!(
+                            "unsafe filename in legacy S record: {} -> {}",
+                            r[2], r[3]
+                        ));
+                    }
                     v1_steps.push((ix, r[2].clone(), r[3].clone(), parse_triple_id(&r[4])));
                 } else if r.len() == 3 {
+                    if !is_safe_single_component(&r[1]) || !is_safe_single_component(&r[2]) {
+                        return Err(format!(
+                            "unsafe filename in legacy S record: {} -> {}",
+                            r[1], r[2]
+                        ));
+                    }
                     v1_steps.push((v1_steps.len(), r[1].clone(), r[2].clone(), None));
                 } else {
                     return Err(format!("malformed legacy S record: {r:?}"));
@@ -828,6 +1331,9 @@ fn parse_rename_journal(
 /// Discovers interrupted (unlocked) batch-rename `.rnj` journals in `rec_dir` without deleting or
 /// modifying any file on disk (Codex A07: never silently auto-rollback on startup!).
 pub fn list_interrupted_renames(rec_dir: &std::path::Path) -> Vec<InterruptedRename> {
+    if rf_core::sec::is_symlink_or_reparse(rec_dir).unwrap_or(true) {
+        return Vec::new();
+    }
     let Ok(rd) = std::fs::read_dir(rec_dir) else {
         return Vec::new();
     };
@@ -837,11 +1343,21 @@ pub fn list_interrupted_renames(rec_dir: &std::path::Path) -> Vec<InterruptedRen
         if path.extension().and_then(|x| x.to_str()) != Some("rnj") {
             continue;
         }
-        // Exclusive Win32 write-lock check: skip journals held open by any live process.
-        if rf_win::journal::in_use(&path) {
+        // Never follow symlinked, reparse-point, or non-regular (e.g. FIFO/dir) journal entries.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || rf_core::sec::is_symlink_or_reparse(&path).unwrap_or(true)
+        {
             continue;
         }
-        match rf_win::journal::read_checked(&path) {
+        // Exclusive lock check: skip journals held open by any live process.
+        if rnj_io::in_use(&path) {
+            continue;
+        }
+        match rnj_io::read_checked(&path) {
             Ok(report) => {
                 let target_dir = report
                     .records
@@ -885,14 +1401,35 @@ pub fn list_interrupted_renames(rec_dir: &std::path::Path) -> Vec<InterruptedRen
 /// - Retains `.rnj` whenever any error, conflict, ambiguity, or corrupt tail remains.
 pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecoveryOutcome {
     let mut out = RenameRecoveryOutcome::default();
-    if rf_win::journal::in_use(journal_path) {
+    match std::fs::symlink_metadata(journal_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || rf_core::sec::is_symlink_or_reparse(journal_path).unwrap_or(true)
+            {
+                out.errors.push(format!(
+                    "refusing to read symlink or non-regular rename journal '{}'",
+                    journal_path.display()
+                ));
+                return out;
+            }
+        }
+        Err(e) => {
+            out.errors.push(format!(
+                "failed inspecting rename journal '{}': {e}",
+                journal_path.display()
+            ));
+            return out;
+        }
+    }
+    if rnj_io::in_use(journal_path) {
         out.errors.push(format!(
             "rename journal '{}' is currently locked by a live process",
             journal_path.display()
         ));
         return out;
     }
-    let report = match rf_win::journal::read_checked(journal_path) {
+    let report = match rnj_io::read_checked(journal_path) {
         Ok(r) => r,
         Err(e) => {
             out.errors.push(format!(
@@ -954,7 +1491,7 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
 
     if items.is_empty() {
         if !out.has_corrupt_tail {
-            match std::fs::remove_file(journal_path) {
+            match rnj_io::remove_journal_checked(journal_path) {
                 Ok(()) => out.journal_removed = true,
                 Err(e) => out.errors.push(format!(
                     "failed removing empty rename journal '{}': {e}",
@@ -1128,15 +1665,29 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
     if all_at_final {
         out.completed_already = items.len();
         if !out.has_corrupt_tail {
-            if let Ok(mut w) = rf_win::journal::Writer::append(journal_path) {
-                let _ = w.record(&["TX_RECOVERED", &tx_id]);
-                let _ = w.sync();
+            let mut w = match rnj_io::Writer::append(journal_path) {
+                Ok(w) => w,
+                Err(e) => {
+                    out.errors.push(format!(
+                        "cannot acquire/append rename journal '{}' before cleanup: {e}",
+                        journal_path.display()
+                    ));
+                    return out;
+                }
+            };
+            if let Err(e) = w.record(&["TX_RECOVERED", &tx_id]).and_then(|()| w.sync()) {
+                out.errors.push(format!(
+                    "failed recording TX_RECOVERED in '{}': {e}",
+                    journal_path.display()
+                ));
+                return out;
             }
+            drop(w);
             if let Err(e) = inject_rename_fault(RenameFaultPoint::DuringJournalCleanup, 0) {
                 out.errors.push(format!("journal cleanup fault: {e}"));
                 return out;
             }
-            match std::fs::remove_file(journal_path) {
+            match rnj_io::remove_journal_checked(journal_path) {
                 Ok(()) => out.journal_removed = true,
                 Err(e) => out.errors.push(format!(
                     "failed removing resolved rename journal '{}': {e}",
@@ -1150,11 +1701,22 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
     // All items already verified at their original paths (idempotent repeated recovery).
     if all_at_orig {
         if !out.has_corrupt_tail {
+            let w = match rnj_io::Writer::append(journal_path) {
+                Ok(w) => w,
+                Err(e) => {
+                    out.errors.push(format!(
+                        "cannot acquire rename journal '{}' before cleanup: {e}",
+                        journal_path.display()
+                    ));
+                    return out;
+                }
+            };
+            drop(w);
             if let Err(e) = inject_rename_fault(RenameFaultPoint::DuringJournalCleanup, 0) {
                 out.errors.push(format!("journal cleanup fault: {e}"));
                 return out;
             }
-            match std::fs::remove_file(journal_path) {
+            match rnj_io::remove_journal_checked(journal_path) {
                 Ok(()) => out.journal_removed = true,
                 Err(e) => out.errors.push(format!(
                     "failed removing resolved rename journal '{}': {e}",
@@ -1167,7 +1729,16 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
 
     // Coordinated dependency-safe rollback of every item not currently at `item.orig`.
     let mut writer_opt = if !out.has_corrupt_tail {
-        rf_win::journal::Writer::append(journal_path).ok()
+        match rnj_io::Writer::append(journal_path) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                out.errors.push(format!(
+                    "cannot acquire/append rename journal '{}' for rollback: {e}",
+                    journal_path.display()
+                ));
+                return out;
+            }
+        }
     } else {
         None
     };
@@ -1179,7 +1750,6 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
         .map(|(i, _)| i)
         .collect();
 
-    let mut hold_seq = 0usize;
     while !remaining.is_empty() {
         // 1. Move any item whose `orig` slot is currently `Absent`.
         let mut progressed = false;
@@ -1214,9 +1784,13 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
                 drop(writer_opt);
                 return out;
             }
+            let cur_is_dir = matches!(
+                path_states.get(&cur_key),
+                Some(ProbeState::Present { is_dir: true, .. })
+            );
             let src = dir.join(&cur);
             let dst = dir.join(&item.orig);
-            match verify_and_rename_noreplace(&src, &dst, exp_fid) {
+            match verify_and_rename_noreplace_in_dir(&dir, exp_dir_id, &src, &dst, exp_fid) {
                 Ok(()) => {
                     if cur_key != orig_key {
                         path_states.insert(cur_key, ProbeState::Absent);
@@ -1226,7 +1800,7 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
                         ProbeState::Present {
                             id: exp_fid,
                             is_reparse: false,
-                            is_dir: false,
+                            is_dir: cur_is_dir,
                             actual_name: Some(item.orig.clone()),
                         },
                     );
@@ -1299,21 +1873,33 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
             break;
         }
 
-        // Pure cycle detected: pick the first member and move it to a unique durable hold file.
+        // Pure cycle detected: pick the first member and move it to a unique unpredictable durable hold file.
         let break_idx = remaining[0];
         let break_item = &items[break_idx];
         let break_fid = break_item.file_id.unwrap();
         let break_cur = current_loc[break_idx].clone().unwrap();
-        let hold_name = loop {
+        let break_is_dir = matches!(
+            path_states.get(&recovery_name_key(&break_cur)),
+            Some(ProbeState::Present { is_dir: true, .. })
+        );
+        let mut hold_name = None;
+        for _ in 0..64 {
             let cand = format!(
-                "~rfrec_{}_{}_{hold_seq}.tmp",
+                "~rfrec_{}_{}_{:08x}.tmp",
                 std::process::id(),
-                break_item.item_id
+                break_item.item_id,
+                next_entropy_u64() as u32
             );
-            hold_seq += 1;
             if matches!(probe_recovery_path(&dir.join(&cand)), ProbeState::Absent) {
-                break cand;
+                hold_name = Some(cand);
+                break;
             }
+        }
+        let Some(hold_name) = hold_name else {
+            out.errors.push(
+                "failed allocating unique cycle-break hold name during recovery".to_string(),
+            );
+            break;
         };
         if let Some(ref mut w) = writer_opt {
             let id_s = break_item.item_id.to_string();
@@ -1341,7 +1927,13 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
             ));
             break;
         }
-        match verify_and_rename_noreplace(&dir.join(&break_cur), &dir.join(&hold_name), break_fid) {
+        match verify_and_rename_noreplace_in_dir(
+            &dir,
+            exp_dir_id,
+            &dir.join(&break_cur),
+            &dir.join(&hold_name),
+            break_fid,
+        ) {
             Ok(()) => {
                 path_states.insert(recovery_name_key(&break_cur), ProbeState::Absent);
                 path_states.insert(
@@ -1349,7 +1941,7 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
                     ProbeState::Present {
                         id: break_fid,
                         is_reparse: false,
-                        is_dir: false,
+                        is_dir: break_is_dir,
                         actual_name: Some(hold_name.clone()),
                     },
                 );
@@ -1365,6 +1957,7 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
         }
     }
 
+    let _ = rf_core::sec::sync_dir(dir.as_ref());
     drop(writer_opt);
 
     let all_back_at_orig = items
@@ -1376,7 +1969,7 @@ pub fn rollback_rename_journal(journal_path: &std::path::Path) -> RenameRecovery
             out.errors.push(format!("journal cleanup fault: {e}"));
             return out;
         }
-        match std::fs::remove_file(journal_path) {
+        match rnj_io::remove_journal_checked(journal_path) {
             Ok(()) => out.journal_removed = true,
             Err(e) => out.errors.push(format!(
                 "failed removing rename journal '{}': {e}",
@@ -1445,15 +2038,53 @@ fn create_rename_journal_v2(
     dir_id: (u32, u32, u32),
     tx_id: &str,
     items: &[LogicalRenameItem],
-) -> std::io::Result<(std::path::PathBuf, rf_win::journal::Writer)> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    std::fs::create_dir_all(rec_dir)?;
+) -> std::io::Result<(std::path::PathBuf, rnj_io::Writer)> {
+    match std::fs::symlink_metadata(rec_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.is_dir()
+                || rf_core::sec::is_symlink_or_reparse(rec_dir)?
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "recovery directory is a symlink, reparse point, or not a directory",
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(rec_dir)?;
+            if rf_core::sec::is_symlink_or_reparse(rec_dir)? {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "recovery directory became a symlink or reparse point",
+                ));
+            }
+        }
+        Err(e) => return Err(e),
+    }
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let nonce = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = rec_dir.join(format!("rename-{}-{ts}-{nonce:x}.rnj", std::process::id()));
-    let mut w = rf_win::journal::Writer::create(&path)?;
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..64 {
+        let rand = next_entropy_u64();
+        let path = rec_dir.join(format!("rename-{pid}-{ts}-{rand:016x}.rnj"));
+        match rnj_io::Writer::create(&path) {
+            Ok(w) => {
+                created = Some((path, w));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let Some((path, mut w)) = created else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique rename recovery journal",
+        ));
+    };
     let dir_id_s = format_triple_id(dir_id);
     let dir_str = dir.to_string_lossy().into_owned();
     let count_s = items.len().to_string();
@@ -1470,11 +2101,14 @@ fn create_rename_journal_v2(
             w.record(&["L", &id_s, &item.orig, tmp_s, &item.final_name, &fid_s])?;
         }
         w.record(&["P", &count_s])?;
-        w.sync()
+        w.sync()?;
+        let _ = rf_core::sec::sync_parent_dir(&path);
+        Ok(())
     })();
     if let Err(e) = written {
         drop(w);
         let _ = std::fs::remove_file(&path);
+        let _ = rf_core::sec::sync_parent_dir(&path);
         return Err(e);
     }
     Ok((path, w))
@@ -1486,6 +2120,25 @@ fn execute_plan_with_recovery_dir(
     rec_dir: Option<&std::path::Path>,
 ) -> (Vec<String>, Vec<(String, String)>) {
     static TX_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !is_safe_dir_path(dir, false) {
+        return (
+            vec![format!(
+                "Batch rename aborted: target directory '{}' contains invalid path components or control characters",
+                dir.display()
+            )],
+            Vec::new(),
+        );
+    }
+    for (from, to) in pairs {
+        if !is_safe_single_component(from) || !is_safe_single_component(to) {
+            return (
+                vec![format!(
+                    "Batch rename aborted: unsafe filename in rename pair ('{from}' -> '{to}')"
+                )],
+                Vec::new(),
+            );
+        }
+    }
     let dir_id = match probe_recovery_path(dir) {
         ProbeState::Present {
             id,
@@ -1524,14 +2177,13 @@ fn execute_plan_with_recovery_dir(
 
     let pid = std::process::id();
     let tmp = |i: usize| {
-        let mut n = 0;
-        loop {
-            let name = format!("~rf{pid}_{i}_{n}.tmp");
+        for _ in 0..128 {
+            let name = format!("~rf{pid}_{i}_{:08x}.tmp", next_entropy_u64() as u32);
             if matches!(probe_recovery_path(&dir.join(&name)), ProbeState::Absent) {
                 return name;
             }
-            n += 1;
         }
+        format!("~rf{pid}_{i}_{:016x}.tmp", next_entropy_u64())
     };
     let temps = std::cell::RefCell::new(std::collections::HashMap::<usize, String>::new());
     let steps = rename::plan(pairs, |i| {
@@ -1558,36 +2210,24 @@ fn execute_plan_with_recovery_dir(
     };
 
     let tx_id = format!(
-        "{pid}-{}-{:x}",
+        "{pid}-{}-{:x}-{:08x}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis()),
-        TX_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        TX_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        next_entropy_u64() as u32
     );
 
     // Fail BEFORE renaming any file if `.rnj` creation or initial plan sync fails (A07).
     let journal_arc: Option<(
         std::path::PathBuf,
-        std::sync::Arc<parking_lot::Mutex<Option<rf_win::journal::Writer>>>,
-        rf_win::shutdown_guard::ActiveSyncGuard,
+        std::sync::Arc<parking_lot::Mutex<Option<rnj_io::Writer>>>,
+        JournalSyncGuard,
     )> = match rec_dir {
         Some(rd) => match create_rename_journal_v2(rd, dir, dir_id, &tx_id, &items) {
             Ok((jp, w)) => {
                 let arc = std::sync::Arc::new(parking_lot::Mutex::new(Some(w)));
-                let hook_arc = arc.clone();
-                let sync_guard =
-                    rf_win::shutdown_guard::register_durable_sync_hook(move |budget| {
-                        let Some(mut g) = hook_arc.try_lock_for(budget) else {
-                            return Err("rename journal writer lock busy past shutdown deadline"
-                                .to_string());
-                        };
-                        if let Some(ref mut wr) = *g {
-                            wr.sync().map_err(|e| {
-                                format!("rename journal FlushFileBuffers failed: {e}")
-                            })?;
-                        }
-                        Ok(())
-                    });
+                let sync_guard = register_journal_sync_guard(arc.clone());
                 Some((jp, arc, sync_guard))
             }
             Err(e) => {
@@ -1608,9 +2248,9 @@ fn execute_plan_with_recovery_dir(
     let mut aborted_early = false;
 
     for (ix, s) in steps.into_iter().enumerate() {
-        rf_win::shutdown_guard::wait_if_flushing();
-        if rf_win::shutdown_guard::is_shutting_down() {
-            errors.push("Batch rename paused because Windows shutdown/logoff started; recovery journal retained.".to_string());
+        wait_if_flushing_platform();
+        if is_shutting_down_platform() {
+            errors.push("Batch rename paused because system shutdown/logoff started; recovery journal retained.".to_string());
             aborted_early = true;
             break;
         }
@@ -1683,7 +2323,13 @@ fn execute_plan_with_recovery_dir(
             break;
         }
 
-        match verify_and_rename_noreplace(&dir.join(&s.from), &dir.join(&s.to), exp_fid) {
+        match verify_and_rename_noreplace_in_dir(
+            dir,
+            dir_id,
+            &dir.join(&s.from),
+            &dir.join(&s.to),
+            exp_fid,
+        ) {
             Ok(()) => {
                 let post_fault = if phase == "TMP" {
                     inject_rename_fault(RenameFaultPoint::AfterTmpStage, ix)
@@ -1733,6 +2379,8 @@ fn execute_plan_with_recovery_dir(
         }
     }
 
+    let _ = rf_core::sec::sync_dir(dir.as_ref());
+
     // If a step failed mid-flight (and NOT due to a journal I/O failure or shutdown), roll back
     // cleanly through the coordinated transaction recoverer so cyclic swaps never strand `.tmp`.
     let mut rolled_back_cleanly = false;
@@ -1752,7 +2400,7 @@ fn execute_plan_with_recovery_dir(
                 Ok(()) => {
                     if let Err(e) = inject_rename_fault(RenameFaultPoint::DuringJournalCleanup, 0) {
                         errors.push(format!("failed removing completed rename journal: {e}"));
-                    } else if let Err(e) = std::fs::remove_file(&jp) {
+                    } else if let Err(e) = rnj_io::remove_journal_checked(&jp) {
                         errors.push(format!(
                             "failed removing completed rename journal '{}': {e}",
                             jp.display()
@@ -1767,7 +2415,7 @@ fn execute_plan_with_recovery_dir(
             // Release exclusive journal lock before optional coordinated rollback.
             drop(arc.lock().take());
             drop(sync_guard);
-            if !journal_failed && !rf_win::shutdown_guard::is_shutting_down() {
+            if !journal_failed && !is_shutting_down_platform() {
                 let rec = rollback_rename_journal(&jp);
                 if rec.journal_removed && rec.errors.is_empty() && rec.conflicts == 0 {
                     rolled_back_cleanly = true;
@@ -1787,7 +2435,10 @@ fn execute_plan_internal(
     dir: &std::path::Path,
     pairs: &[(String, String)],
 ) -> (Vec<String>, Vec<(String, String)>) {
+    #[cfg(windows)]
     let rec_dir = rf_win::fastcopy::journal_dir().or_else(crate::settings::recovery_dir);
+    #[cfg(not(windows))]
+    let rec_dir = crate::settings::recovery_dir();
     execute_plan_with_recovery_dir(dir, pairs, rec_dir.as_deref())
 }
 
@@ -2243,30 +2894,40 @@ impl Render for BulkRename {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{can_bulk_rename, run_plan};
+    use super::can_bulk_rename;
+    #[cfg(windows)]
+    use super::run_plan;
 
     #[test]
     fn can_bulk_rename_requires_at_least_two_same_plain_parent_items() {
         assert!(!can_bulk_rename(&[]));
-        assert!(!can_bulk_rename(&[PathBuf::from(r"C:\a\one.txt")]));
-        assert!(can_bulk_rename(&[
+        #[cfg(windows)]
+        let (p1, p2, pb, pz1, pz2) = (
             PathBuf::from(r"C:\a\one.txt"),
-            PathBuf::from(r"C:\a\two.txt")
-        ]));
-        assert!(!can_bulk_rename(&[
-            PathBuf::from(r"C:\a\one.txt"),
-            PathBuf::from(r"C:\b\two.txt")
-        ]));
+            PathBuf::from(r"C:\a\two.txt"),
+            PathBuf::from(r"C:\b\two.txt"),
+            PathBuf::from(r"C:\a\pack.zip\one.txt"),
+            PathBuf::from(r"C:\a\pack.zip\two.txt"),
+        );
+        #[cfg(not(windows))]
+        let (p1, p2, pb, pz1, pz2) = (
+            PathBuf::from("/a/one.txt"),
+            PathBuf::from("/a/two.txt"),
+            PathBuf::from("/b/two.txt"),
+            PathBuf::from("/a/pack.zip/one.txt"),
+            PathBuf::from("/a/pack.zip/two.txt"),
+        );
+        assert!(!can_bulk_rename(std::slice::from_ref(&p1)));
+        assert!(can_bulk_rename(&[p1.clone(), p2]));
+        assert!(!can_bulk_rename(&[p1, pb]));
         assert!(!can_bulk_rename(&[
             PathBuf::from("ftp://host/a/one.txt"),
             PathBuf::from("ftp://host/a/two.txt")
         ]));
-        assert!(!can_bulk_rename(&[
-            PathBuf::from(r"C:\a\pack.zip\one.txt"),
-            PathBuf::from(r"C:\a\pack.zip\two.txt")
-        ]));
+        assert!(!can_bulk_rename(&[pz1, pz2]));
     }
 
+    #[cfg(windows)]
     #[test]
     fn run_plan_rollback_preserves_files_when_swap_step_fails() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -2356,7 +3017,7 @@ mod tests {
         let file_id = super::capture_file_id_str(&tmp_p);
         let rnj = rec.join("rename-99999-12345.rnj");
         {
-            let mut w = rf_win::journal::Writer::create(&rnj).unwrap();
+            let mut w = super::rnj_io::Writer::create(&rnj).unwrap();
             w.record(&["D", &dir.to_string_lossy(), &dir_id]).unwrap();
             w.record(&["S", "0", "a.txt", "~rf99999_0_0.tmp", &file_id])
                 .unwrap();
@@ -2383,7 +3044,7 @@ mod tests {
 
         // 1. Live exclusive lock held on `.rnj` -> list_interrupted_renames MUST skip it.
         let active_rnj = rec.join("rename-active-1.rnj");
-        let live_writer = rf_win::journal::Writer::create(&active_rnj).unwrap();
+        let live_writer = super::rnj_io::Writer::create(&active_rnj).unwrap();
         assert!(
             super::list_interrupted_renames(&rec).is_empty(),
             "locked .rnj must be skipped"
@@ -2412,14 +3073,16 @@ mod tests {
         let swap_tmp = dir.join("~rf88888_0_0.tmp");
         std::fs::write(&swap_tmp, b"OLD").unwrap();
         let orig_fid = super::capture_file_id_str(&swap_tmp);
+        let sub_holder = dir.join("unrelated-substitute-holder.dat");
+        std::fs::write(&sub_holder, b"UNRELATED-SUBSTITUTE").unwrap();
         std::fs::remove_file(&swap_tmp).unwrap();
-        std::fs::write(&swap_tmp, b"UNRELATED-SUBSTITUTE").unwrap();
+        std::fs::rename(&sub_holder, &swap_tmp).unwrap();
         let dir_id = super::capture_dir_id(&dir)
             .map(|(v, h, l)| format!("{v}:{h}:{l}"))
             .unwrap();
         let swap_rnj = rec.join("rename-88888-swap.rnj");
         {
-            let mut w = rf_win::journal::Writer::create(&swap_rnj).unwrap();
+            let mut w = super::rnj_io::Writer::create(&swap_rnj).unwrap();
             w.record(&["D", &dir.to_string_lossy(), &dir_id]).unwrap();
             w.record(&["S", "0", "alpha.txt", "~rf88888_0_0.tmp", &orig_fid])
                 .unwrap();
@@ -2464,7 +3127,7 @@ mod a07_v3_tests {
         let fid = capture_file_id_str(&tmp_p);
         let rnj = rec.join("rename-legacy-c0.rnj");
         {
-            let mut w = rf_win::journal::Writer::create(&rnj).unwrap();
+            let mut w = rnj_io::Writer::create(&rnj).unwrap();
             w.record(&["D", &dir.to_string_lossy(), &dir_id]).unwrap();
             w.record(&["S", "0", "تقرير_١.txt", "~rf77777_0_0.tmp", &fid])
                 .unwrap();
@@ -2497,7 +3160,7 @@ mod a07_v3_tests {
         let dir_id = format_triple_id(capture_dir_id(&dir).unwrap());
         let rnj = rec.join("rename-3cycle.rnj");
         {
-            let mut w = rf_win::journal::Writer::create(&rnj).unwrap();
+            let mut w = rnj_io::Writer::create(&rnj).unwrap();
             w.record(&["V", "2", "tx3"]).unwrap();
             w.record(&["D", &dir.to_string_lossy(), &dir_id]).unwrap();
             w.record(&["L", "0", "A.txt", "~rf1_0_0.tmp", "B.txt", &fid_a])
@@ -2516,7 +3179,7 @@ mod a07_v3_tests {
         std::fs::write(dir.join("B.txt"), b"DATA-C").unwrap();
         let fid_c2 = format_triple_id(file_id_of_handle(&dir.join("B.txt")).unwrap());
         {
-            let mut w = rf_win::journal::Writer::create(&rnj).unwrap();
+            let mut w = rnj_io::Writer::create(&rnj).unwrap();
             w.record(&["V", "2", "tx3b"]).unwrap();
             w.record(&["D", &dir.to_string_lossy(), &dir_id]).unwrap();
             w.record(&["L", "0", "A.txt", "~rf1_0_0.tmp", "B.txt", &fid_a])
@@ -2544,7 +3207,7 @@ mod a07_v3_tests {
         let fid_c3 = format_triple_id(file_id_of_handle(&dir.join("C.txt")).unwrap());
         std::fs::remove_file(&rnj).unwrap();
         {
-            let mut w = rf_win::journal::Writer::create(&rnj).unwrap();
+            let mut w = rnj_io::Writer::create(&rnj).unwrap();
             w.record(&["V", "2", "tx3c"]).unwrap();
             w.record(&["D", &dir.to_string_lossy(), &dir_id]).unwrap();
             w.record(&["L", "0", "A.txt", "~rf1_0_0.tmp", "B.txt", &fid_a])
@@ -2669,7 +3332,7 @@ mod a07_v3_tests {
         let dir_id = format_triple_id(capture_dir_id(&dir).unwrap());
         let no_id_rnj = rec.join("rename-noid.rnj");
         {
-            let mut w = rf_win::journal::Writer::create(&no_id_rnj).unwrap();
+            let mut w = rnj_io::Writer::create(&no_id_rnj).unwrap();
             w.record(&["D", &dir.to_string_lossy(), &dir_id]).unwrap();
             w.record(&["S", "0", "orig.txt", "~rf55555_0_0.tmp", "-"])
                 .unwrap();
@@ -2708,7 +3371,7 @@ mod a07_v3_tests {
         let fid = format_triple_id(file_id_of_handle(&tmp_p).unwrap());
         let rnj = rec.join("rename-rec-int.rnj");
         {
-            let mut w = rf_win::journal::Writer::create(&rnj).unwrap();
+            let mut w = rnj_io::Writer::create(&rnj).unwrap();
             w.record(&["V", "2", "txrec"]).unwrap();
             w.record(&["D", &dir.to_string_lossy(), &dir_id]).unwrap();
             w.record(&[
@@ -2756,5 +3419,267 @@ mod a07_v3_tests {
         assert!(r_final.journal_removed && r_final.errors.is_empty());
         assert!(!rnj.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bulk_rename_rejects_path_traversal_journal_injection_and_duplicate_records() {
+        // Verify IEEE CRC-32 test vector matches `crc32fast::hash` wire format.
+        assert_eq!(rnj_io::crc32_ieee(b"123456789"), 0xcbf4_3926);
+
+        let (root, dir, rec) = mkroot("sec-trav");
+        let outside = root.join("outside.txt");
+        std::fs::write(&outside, b"OUTSIDE-VICTIM").unwrap();
+        std::fs::write(dir.join("safe.txt"), b"INSIDE").unwrap();
+        let dir_id = format_triple_id(capture_dir_id(&dir).unwrap());
+        let fid_safe = format_triple_id(file_id_of_handle(&dir.join("safe.txt")).unwrap());
+
+        // 1. Direct plan execution must reject traversal, absolute paths, separators, and control chars.
+        for bad_pair in [
+            ("../outside.txt", "stolen.txt"),
+            ("safe.txt", "../escaped.txt"),
+            ("safe.txt", "/tmp/abs_escape.txt"),
+            ("safe.txt", "sub/nested.txt"),
+            ("safe.txt", r"sub\nested.txt"),
+            ("safe.txt", "C:drive.txt"),
+            ("safe.txt", "bad\tfield.txt"),
+            ("safe.txt", "bad\nline.txt"),
+            ("safe.txt", "bad\0nul.txt"),
+            ("safe.txt", ".."),
+            (".", "other.txt"),
+        ] {
+            let (errs, done) = execute_plan_with_recovery_dir(
+                &dir,
+                &[(bad_pair.0.to_string(), bad_pair.1.to_string())],
+                Some(&rec),
+            );
+            assert!(!errs.is_empty(), "must reject unsafe pair {bad_pair:?}");
+            assert!(done.is_empty());
+        }
+        assert_eq!(std::fs::read(&outside).unwrap(), b"OUTSIDE-VICTIM");
+        assert!(dir.join("safe.txt").is_file());
+
+        // 2. Crafted `.rnj` containing path traversal in `orig` or `final_name` MUST be rejected.
+        let evil_rnj = rec.join("rename-evil-trav.rnj");
+        {
+            let mut w = rnj_io::Writer::create(&evil_rnj).unwrap();
+            w.record(&["V", "2", "txevil"]).unwrap();
+            w.record(&["D", &dir.to_string_lossy(), &dir_id]).unwrap();
+            w.record(&["L", "0", "../outside.txt", "-", "safe.txt", &fid_safe])
+                .unwrap();
+            w.record(&["P", "1"]).unwrap();
+            w.sync().unwrap();
+        }
+        let out_evil = rollback_rename_journal(&evil_rnj);
+        assert!(!out_evil.errors.is_empty());
+        assert!(!out_evil.journal_removed);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"OUTSIDE-VICTIM");
+        assert!(dir.join("safe.txt").is_file());
+
+        // 3. Duplicate `D` record or duplicate `L` item_id must be rejected by parser.
+        let dup_d = vec![
+            vec!["V".into(), "2".into(), "tx1".into()],
+            vec!["D".into(), dir.to_string_lossy().into_owned(), dir_id.clone()],
+            vec!["D".into(), root.to_string_lossy().into_owned(), dir_id.clone()],
+        ];
+        assert!(parse_rename_journal(&dup_d).is_err());
+
+        let dup_id = vec![
+            vec!["V".into(), "2".into(), "tx1".into()],
+            vec!["D".into(), dir.to_string_lossy().into_owned(), dir_id.clone()],
+            vec!["L".into(), "0".into(), "a.txt".into(), "-".into(), "b.txt".into(), fid_safe.clone()],
+            vec!["L".into(), "0".into(), "c.txt".into(), "-".into(), "d.txt".into(), fid_safe],
+        ];
+        assert!(parse_rename_journal(&dup_id).is_err());
+
+        // 4. Writer::record rejects control chars (\t, \n, \r, \0) preventing journal injection.
+        let inj_rnj = rec.join("rename-inj.rnj");
+        let mut w = rnj_io::Writer::create(&inj_rnj).unwrap();
+        assert!(w.record(&["D", "a\tb", "1:2:3"]).is_err());
+        assert!(w.record(&["D", "a\nb", "1:2:3"]).is_err());
+        assert!(w.record(&["D", "a\0b", "1:2:3"]).is_err());
+        drop(w);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bulk_rename_unix_rejects_symlink_sources_dirs_journals_and_fifo_journals() {
+        let (root, dir, rec) = mkroot("sec-unix");
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, b"SECRET-VICTIM").unwrap();
+
+        // 1. Symlink source inside target dir must be refused before any rename happens.
+        let sym_src = dir.join("sym.txt");
+        std::os::unix::fs::symlink(&victim, &sym_src).unwrap();
+        let (errs, done) = execute_plan_with_recovery_dir(
+            &dir,
+            &[("sym.txt".into(), "renamed_sym.txt".into())],
+            Some(&rec),
+        );
+        assert!(!errs.is_empty(), "symlink source must be rejected");
+        assert!(done.is_empty());
+        assert!(std::fs::symlink_metadata(&sym_src).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"SECRET-VICTIM");
+        std::fs::remove_file(&sym_src).unwrap();
+
+        // 2. Symlink target directory must be rejected.
+        let sym_dir = root.join("sym_work");
+        std::os::unix::fs::symlink(&dir, &sym_dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"A").unwrap();
+        let (errs, _) = execute_plan_with_recovery_dir(
+            &sym_dir,
+            &[("a.txt".into(), "b.txt".into())],
+            Some(&rec),
+        );
+        assert!(!errs.is_empty(), "symlink target dir must be rejected");
+        assert!(dir.join("a.txt").is_file());
+
+        // 3. Symlink recovery directory must be rejected.
+        let sym_rec = root.join("sym_rec");
+        std::os::unix::fs::symlink(&rec, &sym_rec).unwrap();
+        let (errs, _) = execute_plan_with_recovery_dir(
+            &dir,
+            &[("a.txt".into(), "b.txt".into())],
+            Some(&sym_rec),
+        );
+        assert!(!errs.is_empty(), "symlink recovery dir must be rejected");
+        assert!(dir.join("a.txt").is_file());
+        assert!(list_interrupted_renames(&sym_rec).is_empty());
+
+        // 4. Symlink `.rnj` journal and FIFO `.rnj` journal must be skipped / refused without hanging.
+        let sym_rnj = rec.join("evil-link.rnj");
+        std::os::unix::fs::symlink(&victim, &sym_rnj).unwrap();
+        let fifo_rnj = rec.join("trap-fifo.rnj");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_rnj)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success());
+
+        assert!(
+            list_interrupted_renames(&rec).is_empty(),
+            "list_interrupted_renames must skip symlink and FIFO .rnj entries without blocking"
+        );
+        let out_sym = rollback_rename_journal(&sym_rnj);
+        assert!(!out_sym.errors.is_empty() && !out_sym.journal_removed);
+        let out_fifo = rollback_rename_journal(&fifo_rnj);
+        assert!(!out_fifo.errors.is_empty() && !out_fifo.journal_removed);
+        assert!(rnj_io::Writer::append(&sym_rnj).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"SECRET-VICTIM");
+
+        // 5. Pre-placed predictable `~rf<pid>_0_0.tmp` symlink must not break swap or clobber victim.
+        std::fs::write(dir.join("x.txt"), b"X-DATA").unwrap();
+        std::fs::write(dir.join("y.txt"), b"Y-DATA").unwrap();
+        let predictable_tmp = dir.join(format!("~rf{}_0_0.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &predictable_tmp).unwrap();
+        let (errs, done) = execute_plan_with_recovery_dir(
+            &dir,
+            &[
+                ("x.txt".into(), "y.txt".into()),
+                ("y.txt".into(), "x.txt".into()),
+            ],
+            Some(&rec),
+        );
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(done.len(), 2);
+        assert_eq!(std::fs::read(dir.join("x.txt")).unwrap(), b"Y-DATA");
+        assert_eq!(std::fs::read(dir.join("y.txt")).unwrap(), b"X-DATA");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"SECRET-VICTIM");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redteam_wave4_verbatim_unc_trailing_slash_and_locked_rollback() {
+        for bad in [
+            r"\\?\C:\dir\..\escape",
+            r"\\evil\share\dir",
+            "//evil/share/dir",
+            r"/\evil\share",
+            r"/tmp/ok/.. /escape",
+            r"C:\ok\.. \escape",
+            r"\??\C:\ok",
+        ] {
+            assert!(
+                !is_safe_dir_path(std::path::Path::new(bad), false),
+                "is_safe_dir_path must reject {bad:?}"
+            );
+        }
+        assert!(is_safe_dir_path(std::path::Path::new("/tmp/safe_dir"), false));
+
+        #[cfg(unix)]
+        {
+            let root = std::env::temp_dir().join(format!(
+                "rf-bulkrename-w4-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let real_dir = root.join("real");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            let sym_dir = root.join("sym");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            let sym_with_slash = std::path::PathBuf::from(format!("{}/", sym_dir.display()));
+            let sym_with_dot = std::path::PathBuf::from(format!("{}/.", sym_dir.display()));
+            for sym_variant in [&sym_with_slash, &sym_with_dot] {
+                match probe_recovery_path(sym_variant) {
+                    ProbeState::Present { is_reparse, .. } => {
+                        assert!(
+                            is_reparse,
+                            "trailing-slash or /. symlink dir {sym_variant:?} must report is_reparse=true"
+                        );
+                    }
+                    other => panic!("expected Present(is_reparse=true) for {sym_variant:?}, got {other:?}"),
+                }
+            }
+
+            // Locked .rnj journal must cause rollback_rename_journal to fail closed without renaming files.
+            let rec = root.join("rec");
+            std::fs::create_dir_all(&rec).unwrap();
+            let f1 = real_dir.join("a.txt");
+            let ftmp = real_dir.join("~rf_stage.tmp");
+            std::fs::write(&ftmp, b"DATA").unwrap();
+            let ProbeState::Present { id, .. } = probe_recovery_path(&ftmp) else {
+                panic!("expected Present for ftmp");
+            };
+            let jp = rec.join("locked.rnj");
+            let mut w = rnj_io::Writer::create(&jp).unwrap();
+            w.record(&["V", "2", "tx1"]).unwrap();
+            w.record(&["D", &real_dir.to_string_lossy(), &format!("{:x}:{:x}:{:x}", id.0, id.1, id.2)]).unwrap();
+            w.record(&["L", "0", "a.txt", "b.txt", &format!("{:x}:{:x}:{:x}", id.0, id.1, id.2)]).unwrap();
+            w.record(&["M", "0", "STG", "a.txt", "~rf_stage.tmp"]).unwrap();
+            w.sync().unwrap();
+            // Keep `w` alive (holding exclusive flock on `jp`) while attempting rollback.
+            let out = rollback_rename_journal(&jp);
+            assert!(!out.errors.is_empty(), "locked journal must fail closed");
+            assert!(!out.journal_removed, "locked journal must not be deleted");
+            assert!(ftmp.is_file() && !f1.exists(), "files must not move while journal is locked");
+            drop(w);
+
+            // Locked .rnj journal in `all_at_final` state must ALSO fail closed without unlinking the journal.
+            let final_f = real_dir.join("final_only.txt");
+            std::fs::write(&final_f, b"DONE").unwrap();
+            let ProbeState::Present { id: fid, .. } = probe_recovery_path(&final_f) else {
+                panic!("expected Present for final_f");
+            };
+            let jp_final = rec.join("locked-final.rnj");
+            let mut wf = rnj_io::Writer::create(&jp_final).unwrap();
+            wf.record(&["V", "2", "tx2"]).unwrap();
+            wf.record(&["D", &real_dir.to_string_lossy(), &format!("{:x}:{:x}:{:x}", fid.0, fid.1, fid.2)]).unwrap();
+            wf.record(&["L", "0", "orig_only.txt", "final_only.txt", &format!("{:x}:{:x}:{:x}", fid.0, fid.1, fid.2)]).unwrap();
+            wf.sync().unwrap();
+            let out_final = rollback_rename_journal(&jp_final);
+            assert!(
+                !out_final.errors.is_empty(),
+                "locked all_at_final journal must fail closed"
+            );
+            assert!(
+                !out_final.journal_removed && jp_final.is_file(),
+                "locked all_at_final journal must NOT be unlinked"
+            );
+            drop(wf);
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

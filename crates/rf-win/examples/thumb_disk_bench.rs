@@ -7,6 +7,8 @@
 //! With no folder it makes 48 JPEGs of 3000 x 2000 in a temp folder (new files, so the shell has no thumbnail of them in its
 //! own cache either). The cache folder is a temp folder too; nothing of the user's settings or files is touched.
 
+#[cfg(windows)]
+mod win_example {
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -62,7 +64,7 @@ fn make_pictures(dir: &Path, n: usize) -> Vec<PathBuf> {
         .collect()
 }
 
-fn main() {
+pub(super) fn main() {
     let arg = std::env::args().nth(1).map(PathBuf::from);
     let tmp = std::env::temp_dir().join(format!("rf-thumb-disk-bench-{}", std::process::id()));
     let files: Vec<PathBuf> = match &arg {
@@ -129,3 +131,12 @@ fn main() {
         let _ = std::fs::remove_dir_all(&cache);
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

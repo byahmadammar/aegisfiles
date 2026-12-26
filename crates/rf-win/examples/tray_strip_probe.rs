@@ -7,6 +7,8 @@
 //!     cargo run -p rf-win --example tray_strip_probe --offline -- 14 1280 1.0 0           (14 icons, a 1280 px wide screen, none hidden)
 //!     arguments: <icons> <work width px> <scale> <hidden by the user, from the end>
 
+#[cfg(windows)]
+mod win_example {
 use rf_win::dock::layout::{self, Rect, Widths, px};
 use rf_win::dock::tray_order::{Dest, StableId, TrayOrder};
 use rf_win::dock::tray_strip as ts;
@@ -17,7 +19,7 @@ use rf_win::dock::tray_tip as tip;
 const ISLAND_WITHOUT_STRIP: f32 =
     8.0 + 32.0 + 4.0 + 32.0 + 8.0 + 1.0 + 8.0 + 78.0 + 4.0 + 32.0 + 8.0;
 
-fn main() {
+pub(super) fn main() {
     let arg = |i: usize| std::env::args().nth(i);
     let icons: usize = arg(1).and_then(|a| a.parse().ok()).unwrap_or(6);
     let work_w: i32 = arg(2).and_then(|a| a.parse().ok()).unwrap_or(2560);
@@ -123,3 +125,12 @@ fn main() {
         );
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

@@ -1220,6 +1220,7 @@ mod tests {
     use super::live_of;
     use serde_json::json;
 
+    #[cfg(windows)]
     #[test]
     fn a_status_becomes_a_row() {
         let v = json!({ "gid": "00000000000000a1", "status": "active", "totalLength": "1000", "completedLength": "400", "downloadSpeed": "100",

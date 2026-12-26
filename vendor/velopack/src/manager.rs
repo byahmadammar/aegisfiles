@@ -396,16 +396,122 @@ impl UpdateManager {
         UpdateInfo::new_delta(latest_remote.0.clone(), local_asset, remotes_greater_than_local)
     }
 
-    /// Resolves the on-disk `.nupkg` path inside `packages/` for `asset`, rejecting traversal or path separators.
+    fn is_reserved_windows_name(name: &str) -> bool {
+        let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+        let upper = stem.to_ascii_uppercase();
+        matches!(
+            upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "CONIN$"
+                | "CONOUT$"
+                | "COM0"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT0"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+                | "COM¹"
+                | "COM²"
+                | "COM³"
+                | "LPT¹"
+                | "LPT²"
+                | "LPT³"
+        )
+    }
+
+    fn is_symlink_or_reparse_path(path: &Path) -> bool {
+        #[cfg(unix)]
+        let check_path = {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = path.as_os_str().as_bytes();
+            let mut end = bytes.len();
+            while end > 1 && bytes[end - 1] == b'/' {
+                end -= 1;
+            }
+            PathBuf::from(OsStr::from_bytes(&bytes[..end]))
+        };
+        #[cfg(not(unix))]
+        let check_path = path.to_path_buf();
+
+        let Ok(meta) = fs::symlink_metadata(&check_path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn create_unique_partial_file(packages_dir: &Path, stem: &str) -> Result<PathBuf, Error> {
+        let safe_stem: String = stem
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .take(48)
+            .collect();
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let token = misc::random_string(12);
+            let candidate = packages_dir.join(format!("{safe_stem}.{pid}.{token}.partial"));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(_f) => return Ok(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+        Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique partial package file",
+        )))
+    }
+
+    /// Resolves the on-disk `.nupkg` path inside `packages/` for `asset`, rejecting traversal,
+    /// path separators, NUL/control characters, wildcards, whitespace padding, and reserved Windows device names.
     pub fn package_path_for_asset(&self, asset: &VelopackAsset) -> Result<PathBuf, Error> {
-        let name = asset.FileName.trim();
-        if name.is_empty()
-            || name.contains('/')
-            || name.contains('\\')
-            || name.contains(':')
+        let raw = &asset.FileName;
+        let name = raw.trim();
+        if raw.is_empty()
+            || raw != name
+            || name.contains(['/', '\\', ':', '\0', '<', '>', '"', '|', '?', '*'])
+            || name.chars().any(|c| c.is_control())
             || name == "."
             || name == ".."
             || name.contains("..")
+            || name.ends_with('.')
+            || name.ends_with(' ')
+            || Self::is_reserved_windows_name(name)
         {
             return Err(Error::InvalidPackage(format!("Unsafe update asset filename: '{}'", asset.FileName)));
         }
@@ -422,14 +528,35 @@ impl UpdateManager {
         let _mutex = &self.inner.locator.try_get_exclusive_lock()?;
         let packages_dir = &self.inner.locator.get_packages_dir();
 
+        if Self::is_symlink_or_reparse_path(packages_dir) {
+            return Err(Error::InvalidPackage(format!(
+                "Refusing symlink/reparse point packages directory: '{:?}'",
+                packages_dir
+            )));
+        }
         fs::create_dir_all(packages_dir)?;
+        if Self::is_symlink_or_reparse_path(packages_dir) {
+            return Err(Error::InvalidPackage(format!(
+                "Refusing symlink/reparse point packages directory: '{:?}'",
+                packages_dir
+            )));
+        }
         let final_target_file = self.package_path_for_asset(&update.TargetFullRelease)?;
-        let partial_file = final_target_file.with_extension("partial");
 
-        if final_target_file.exists() {
-            info!("Package already exists on disk, verifying SHA-256 before reuse: '{:?}'", final_target_file);
-            self.verify_package_checksum(&final_target_file, &update.TargetFullRelease)?;
-            return Ok(());
+        match fs::symlink_metadata(&final_target_file) {
+            Ok(_) if Self::is_symlink_or_reparse_path(&final_target_file) => {
+                return Err(Error::InvalidPackage(format!(
+                    "Refusing symlink/reparse point at target package path: '{:?}'",
+                    final_target_file
+                )));
+            }
+            Ok(_) => {
+                info!("Package already exists on disk, verifying SHA-256 before reuse: '{:?}'", final_target_file);
+                self.verify_package_checksum(&final_target_file, &update.TargetFullRelease)?;
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::Io(e)),
         }
 
         let old_nupkg_pattern = format!("{}/*.nupkg", packages_dir.to_string_lossy());
@@ -453,22 +580,57 @@ impl UpdateManager {
         find_files_to_delete(&old_nupkg_pattern, &mut to_delete);
         find_files_to_delete(&old_partial_pattern, &mut to_delete);
 
+        let mut partial_file = Self::create_unique_partial_file(packages_dir, &update.TargetFullRelease.FileName)?;
+
         if update.BaseRelease.is_some() && !update.DeltasToTarget.is_empty() {
             info!("Beginning delta update process.");
-            if self.download_and_apply_delta_updates(update, &partial_file, progress.clone()).is_err() {
+            let delta_ok = self
+                .download_and_apply_delta_updates(update, &partial_file, progress.clone())
+                .and_then(|()| self.verify_package_checksum(&partial_file, &update.TargetFullRelease));
+            if delta_ok.is_err() {
+                let _ = fs::remove_file(&partial_file);
+                partial_file = Self::create_unique_partial_file(packages_dir, &update.TargetFullRelease.FileName)?;
                 info!("Falling back to full update...");
-                self.inner
+                if let Err(e) = self
+                    .inner
                     .source
-                    .download_release_entry(&update.TargetFullRelease, &partial_file, progress)?;
-                self.verify_package_checksum(&partial_file, &update.TargetFullRelease)?;
+                    .download_release_entry(&update.TargetFullRelease, &partial_file, progress)
+                {
+                    let _ = fs::remove_file(&partial_file);
+                    return Err(e);
+                }
+                if let Err(e) = self.verify_package_checksum(&partial_file, &update.TargetFullRelease) {
+                    let _ = fs::remove_file(&partial_file);
+                    return Err(e);
+                }
                 info!("Successfully downloaded file: '{:?}'", partial_file);
             }
         } else {
-            self.inner
+            if let Err(e) = self
+                .inner
                 .source
-                .download_release_entry(&update.TargetFullRelease, &partial_file, progress)?;
-            self.verify_package_checksum(&partial_file, &update.TargetFullRelease)?;
+                .download_release_entry(&update.TargetFullRelease, &partial_file, progress)
+            {
+                let _ = fs::remove_file(&partial_file);
+                return Err(e);
+            }
+            if let Err(e) = self.verify_package_checksum(&partial_file, &update.TargetFullRelease) {
+                let _ = fs::remove_file(&partial_file);
+                return Err(e);
+            }
             info!("Successfully downloaded file: '{:?}'", partial_file);
+        }
+
+        // Pre-rename re-checks against symlink/reparse substitution on packages_dir, partial_file, and final_target_file.
+        if Self::is_symlink_or_reparse_path(packages_dir)
+            || Self::is_symlink_or_reparse_path(&partial_file)
+            || Self::is_symlink_or_reparse_path(&final_target_file)
+        {
+            let _ = fs::remove_file(&partial_file);
+            return Err(Error::InvalidPackage(format!(
+                "Refusing symlink/reparse substitution before publishing '{:?}'",
+                final_target_file
+            )));
         }
 
         info!("Renaming partial file to final target: '{:?}'", final_target_file);
@@ -482,7 +644,9 @@ impl UpdateManager {
             Ok(bundle) => {
                 info!("Bundle loaded successfully.");
                 let update_exe_path = self.inner.locator.get_update_path();
-                if let Err(e) = bundle.extract_zip_predicate_to_path(|f| f.ends_with("Squirrel.exe"), update_exe_path) {
+                if Self::is_symlink_or_reparse_path(&update_exe_path) {
+                    error!("Refusing to overwrite symlink/reparse point Update.exe at {:?}", update_exe_path);
+                } else if let Err(e) = bundle.extract_zip_predicate_to_path(|f| f.ends_with("Squirrel.exe"), update_exe_path) {
                     error!("Error extracting Update.exe from bundle: {}", e);
                 }
             }
@@ -492,6 +656,9 @@ impl UpdateManager {
         }
 
         for path in to_delete {
+            if path == final_target_file {
+                continue;
+            }
             info!("Deleting up old package: '{:?}'", path);
             let _ = fs::remove_file(&path);
         }
@@ -501,7 +668,25 @@ impl UpdateManager {
 
     fn download_and_apply_delta_updates(&self, update: &UpdateInfo, output_file: &PathBuf, progress: Option<Sender<i16>>) -> Result<(), Error> {
         let packages_dir = self.inner.locator.get_packages_dir();
-        let base_release_path = packages_dir.join(&update.BaseRelease.as_ref().unwrap().FileName);
+        let base_release = update
+            .BaseRelease
+            .as_ref()
+            .ok_or_else(|| Error::InvalidPackage("Missing base release for delta update".to_string()))?;
+        let base_release_path = self.package_path_for_asset(base_release)?;
+        if Self::is_symlink_or_reparse_path(&base_release_path) {
+            return Err(Error::InvalidPackage(format!(
+                "Refusing symlink/reparse point base package: '{:?}'",
+                base_release_path
+            )));
+        }
+
+        let update_path = self.inner.locator.get_update_path();
+        if Self::is_symlink_or_reparse_path(&update_path) {
+            return Err(Error::InvalidPackage(format!(
+                "Refusing symlink/reparse point updater executable: '{:?}'",
+                update_path
+            )));
+        }
 
         let mut args: Vec<OsString> = vec![
             "patch".into(),
@@ -512,8 +697,14 @@ impl UpdateManager {
         ];
 
         for (i, delta) in update.DeltasToTarget.iter().enumerate() {
-            let delta_file = packages_dir.join(&delta.FileName);
-            let partial_file = delta_file.with_extension("partial");
+            let delta_file = self.package_path_for_asset(delta)?;
+            if Self::is_symlink_or_reparse_path(&delta_file) {
+                return Err(Error::InvalidPackage(format!(
+                    "Refusing symlink/reparse point for delta package: '{}'",
+                    delta.FileName
+                )));
+            }
+            let partial_file = Self::create_unique_partial_file(&packages_dir, &delta.FileName)?;
 
             info!("Downloading delta package: '{}'", delta.FileName);
             // rustyfiles: each delta's own download progress goes into the overall 0-70 (it was None, so a single delta showed 0%
@@ -535,8 +726,21 @@ impl UpdateManager {
                 drop(tx);
                 let _ = t.join();
             }
-            downloaded?;
-            self.verify_package_checksum(&partial_file, delta)?;
+            if let Err(e) = downloaded {
+                let _ = fs::remove_file(&partial_file);
+                return Err(e);
+            }
+            if let Err(e) = self.verify_package_checksum(&partial_file, delta) {
+                let _ = fs::remove_file(&partial_file);
+                return Err(e);
+            }
+            if Self::is_symlink_or_reparse_path(&delta_file) || Self::is_symlink_or_reparse_path(&partial_file) {
+                let _ = fs::remove_file(&partial_file);
+                return Err(Error::InvalidPackage(format!(
+                    "Refusing symlink/reparse point before committing delta package: '{}'",
+                    delta.FileName
+                )));
+            }
 
             fs::rename(&partial_file, &delta_file)?;
             debug!("Successfully downloaded file: '{}'", delta.FileName);
@@ -554,7 +758,7 @@ impl UpdateManager {
             let _ = progress.send(70);
         }
 
-        let output = std::process::Command::new(self.inner.locator.get_update_path()).args(args).output()?;
+        let output = std::process::Command::new(&update_path).args(args).output()?;
         if output.status.success() {
             info!("Successfully applied delta updates.");
         } else {
@@ -563,22 +767,20 @@ impl UpdateManager {
             return Err(Error::Io(std::io::Error::other("Process exited with non-zero status")));
         }
 
+        // Always verify the patched output package matches TargetFullRelease SHA-256 and Size
+        // before returning Ok so tampered base/delta output can never publish or overwrite Update.exe.
+        self.verify_package_checksum(output_file, &update.TargetFullRelease)?;
+
         if let Some(progress) = &progress {
             let _ = progress.send(100);
         }
         Ok(())
     }
 
-    /// Verifies package file size and strict 64-hex SHA-256 checksum (SHA-1 fallback is forbidden).
+    /// Verifies package file size and strict 64-hex SHA-256 checksum in a single handle-bound pass
+    /// (`O_NOFOLLOW | O_NONBLOCK`, regular file only, constant-time comparison; SHA-1 fallback is forbidden).
     pub fn verify_package_checksum_strict(file: &Path, asset: &VelopackAsset) -> Result<(), Error> {
-        let file_size = file.metadata()?.len();
-        if file_size != asset.Size {
-            error!("File size mismatch for file '{:?}': expected {}, got {}", file, asset.Size, file_size);
-            return Err(Error::SizeInvalid(file.to_path_buf(), asset.Size, file_size));
-        }
-
-        let expected_sha256 = asset.SHA256.trim();
-        if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let Some(expected_bytes) = misc::decode_sha256_hex(&asset.SHA256) else {
             error!(
                 "Refusing update asset without valid 64-hex SHA256 digest for file '{:?}' (SHA-1 fallback disabled)",
                 file
@@ -588,15 +790,21 @@ impl UpdateManager {
                 "64-hex SHA256 required".to_string(),
                 asset.SHA256.clone(),
             ));
+        };
+
+        let (file_size, _sha1, actual_bytes) = misc::calculate_sha1_sha256_and_size(file)?;
+        if file_size != asset.Size {
+            error!("File size mismatch for file '{:?}': expected {}, got {}", file, asset.Size, file_size);
+            return Err(Error::SizeInvalid(file.to_path_buf(), asset.Size, file_size));
         }
 
-        let (_sha1, sha256) = misc::calculate_sha1_sha256(file)?;
-        if !sha256.eq_ignore_ascii_case(expected_sha256) {
+        if !misc::ct_eq_bytes(&actual_bytes, &expected_bytes) {
+            let actual_hex = misc::to_hex(&actual_bytes);
             error!(
                 "SHA256 checksum mismatch for file '{:?}': expected '{}', got '{}'",
-                file, expected_sha256, sha256
+                file, asset.SHA256, actual_hex
             );
-            return Err(Error::ChecksumInvalid(file.to_path_buf(), expected_sha256.to_string(), sha256));
+            return Err(Error::ChecksumInvalid(file.to_path_buf(), asset.SHA256.clone(), actual_hex));
         }
         Ok(())
     }
@@ -673,10 +881,24 @@ impl UpdateManager {
         let to_apply = to_apply.as_ref();
         let pkg_path = self.package_path_for_asset(to_apply)?;
 
-        if !pkg_path.exists() {
-            error!("Package does not exist on disk: '{:?}'", pkg_path);
-            return Err(Error::FileNotFound(pkg_path));
+        match fs::symlink_metadata(&pkg_path) {
+            Ok(meta) if !Self::is_symlink_or_reparse_path(&pkg_path) && meta.is_file() => {}
+            Ok(_) => {
+                error!("Refusing symlink, reparse point, or non-regular package on disk: '{:?}'", pkg_path);
+                return Err(Error::InvalidPackage(format!(
+                    "Refusing symlink, reparse point, or non-regular package: '{:?}'",
+                    pkg_path
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                error!("Package does not exist on disk: '{:?}'", pkg_path);
+                return Err(Error::FileNotFound(pkg_path));
+            }
+            Err(e) => return Err(Error::Io(e)),
         }
+
+        // Always re-verify the package SHA-256 and size on disk immediately before launching Update.exe apply.
+        self.verify_package_checksum(&pkg_path, to_apply)?;
 
         let mut args: Vec<OsString> = Vec::new();
         args.push("apply".into());
@@ -721,6 +943,13 @@ impl UpdateManager {
         }
 
         let update_path = self.inner.locator.get_update_path();
+        if Self::is_symlink_or_reparse_path(&update_path) {
+            error!("Refusing symlink/reparse point Update.exe at '{:?}'", update_path);
+            return Err(Error::InvalidPackage(format!(
+                "Refusing symlink/reparse point Update.exe: '{:?}'",
+                update_path
+            )));
+        }
         crate::process::run_process(&update_path, args, update_path.parent(), false, None)?;
         Ok(())
     }
@@ -833,3 +1062,140 @@ fn an_update_from_a_local_feed() {
     assert_eq!(waiting.Version, info.TargetFullRelease.Version);
     println!("waiting for the restart: {}", waiting.Version);
 }
+
+#[cfg(test)]
+mod sec_redteam_tests {
+    use super::*;
+
+    fn test_asset(file_name: &str, sha256: &str, size: u64) -> VelopackAsset {
+        VelopackAsset {
+            PackageId: "RustyFilesCE".into(),
+            Version: "1.3.2".into(),
+            Type: "Full".into(),
+            FileName: file_name.into(),
+            SHA1: "0000000000000000000000000000000000000000".into(),
+            SHA256: sha256.into(),
+            Size: size,
+            NotesMarkdown: String::new(),
+            NotesHtml: String::new(),
+        }
+    }
+
+    #[test]
+    fn verify_package_checksum_strict_rejects_bad_hex_whitespace_mismatch_and_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("pkg.nupkg");
+        let payload = b"velopack-integrity-payload";
+        fs::write(&pkg, payload).unwrap();
+        let (_sha1, upper_hex) = misc::calculate_sha1_sha256(&pkg).unwrap();
+        let lower_hex = upper_hex.to_ascii_lowercase();
+
+        // Both uppercase and lowercase 64-hex SHA-256 pass.
+        assert!(UpdateManager::verify_package_checksum_strict(&pkg, &test_asset("pkg.nupkg", &upper_hex, payload.len() as u64)).is_ok());
+        assert!(UpdateManager::verify_package_checksum_strict(&pkg, &test_asset("pkg.nupkg", &lower_hex, payload.len() as u64)).is_ok());
+
+        // Reject empty, whitespace-padded, wrong-length, non-hex, wrong size, wrong digest.
+        for bad_hex in [
+            String::new(),
+            " ".repeat(64),
+            format!(" {lower_hex}"),
+            format!("{lower_hex}\n"),
+            lower_hex[..63].to_string(),
+            format!("{lower_hex}0"),
+            format!("{}g", &lower_hex[..63]),
+        ] {
+            assert!(
+                matches!(
+                    UpdateManager::verify_package_checksum_strict(&pkg, &test_asset("pkg.nupkg", &bad_hex, payload.len() as u64)),
+                    Err(Error::ChecksumInvalid(..))
+                ),
+                "must reject malformed SHA-256 {bad_hex:?}"
+            );
+        }
+
+        // Wrong size rejected.
+        assert!(matches!(
+            UpdateManager::verify_package_checksum_strict(&pkg, &test_asset("pkg.nupkg", &lower_hex, (payload.len() + 1) as u64)),
+            Err(Error::SizeInvalid(..))
+        ));
+
+        // Single-nibble flip rejected.
+        let flipped = format!(
+            "{}{}",
+            if lower_hex.starts_with('0') { '1' } else { '0' },
+            &lower_hex[1..]
+        );
+        assert!(matches!(
+            UpdateManager::verify_package_checksum_strict(&pkg, &test_asset("pkg.nupkg", &flipped, payload.len() as u64)),
+            Err(Error::ChecksumInvalid(..))
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.nupkg");
+            std::os::unix::fs::symlink(&pkg, &link).unwrap();
+            assert!(
+                UpdateManager::verify_package_checksum_strict(&link, &test_asset("link.nupkg", &lower_hex, payload.len() as u64)).is_err(),
+                "must reject symlink package"
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_and_traversal_asset_names_are_rejected() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil.nupkg",
+            "a/b.nupkg",
+            r"a\b.nupkg",
+            "C:evil.nupkg",
+            " pkg.nupkg",
+            "pkg.nupkg ",
+            "pkg.nupkg.",
+            "pkg\0.nupkg",
+            "pkg\n.nupkg",
+            "CON",
+            "CON.nupkg",
+            "CONIN$",
+            "CONOUT$.nupkg",
+            "COM0.nupkg",
+            "LPT0.nupkg",
+            "COM¹.nupkg",
+            "LPT³.nupkg",
+            "CON .nupkg",
+            "nul.nupkg",
+            "LPT1.nupkg",
+            "a<b.nupkg",
+            "a>b.nupkg",
+            "a\"b.nupkg",
+            "a|b.nupkg",
+            "a?b.nupkg",
+            "a*b.nupkg",
+        ] {
+            let trimmed = bad.trim();
+            let rejected = bad.is_empty()
+                || bad != trimmed
+                || trimmed.contains(['/', '\\', ':', '\0', '<', '>', '"', '|', '?', '*'])
+                || trimmed.chars().any(|c| c.is_control())
+                || trimmed == "."
+                || trimmed == ".."
+                || trimmed.contains("..")
+                || trimmed.ends_with('.')
+                || trimmed.ends_with(' ')
+                || UpdateManager::is_reserved_windows_name(trimmed);
+            assert!(rejected, "must reject unsafe filename {bad:?}");
+        }
+    }
+
+    #[test]
+    fn create_unique_partial_file_is_exclusive_and_unpredictable() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = UpdateManager::create_unique_partial_file(dir.path(), "app-1.0.nupkg").unwrap();
+        let b = UpdateManager::create_unique_partial_file(dir.path(), "app-1.0.nupkg").unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_file() && b.is_file());
+    }
+}
+

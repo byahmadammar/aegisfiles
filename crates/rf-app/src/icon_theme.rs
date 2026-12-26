@@ -322,9 +322,12 @@ fn parse_index(root: &Path) -> Option<Theme> {
         .chain(scaled_directories)
         // `Directories` comes from a third-party pack: never let it point outside the pack folder.
         .filter(|rel| {
-            Path::new(rel)
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            !rel.contains('\\')
+                && !rel.contains(':')
+                && !rel.contains('\0')
+                && Path::new(rel)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
         })
         .filter(|rel| {
             let low = rel.to_ascii_lowercase();
@@ -1101,6 +1104,7 @@ mod tests {
         assert_eq!(single.len(), 1);
     }
 
+    #[cfg(windows)]
     #[test]
     fn special_folders_get_their_own_icon_names_without_leaking_to_subfolders() {
         assert_eq!(

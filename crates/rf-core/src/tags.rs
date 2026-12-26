@@ -297,7 +297,7 @@ impl TagStore {
     }
 
     pub fn load(path: &Path) -> Self {
-        let text = match crate::read_config(path) {
+        let text = match read_tags_nofollow(path) {
             Ok(t) => {
                 clear_unreadable_tag_path(path);
                 t
@@ -355,9 +355,8 @@ impl TagStore {
                 "tags file could not be read; refusing to overwrite",
             ));
         }
-        static LOCK: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
-        let mut n = LOCK.lock();
-        *n += 1;
+        static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _guard = LOCK.lock();
         if is_unreadable_tag_path(path) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -367,32 +366,67 @@ impl TagStore {
                 ),
             ));
         }
-        // Fail-closed (A11): probe `symlink_metadata`, refuse overwriting unreadable/locked files,
-        // and abort save if backing up a corrupt file fails.
+        // Fail-closed (A11): probe `symlink_metadata`, refuse symlinks/reparse points/directories
+        // and unreadable/locked files, and abort save if backing up a corrupt file fails.
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
-            Ok(_) => match crate::read_config(path) {
-                Ok(t) => {
-                    if serde_json::from_str::<TagStore>(t.trim_start_matches('\u{feff}')).is_err() {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || meta.is_dir()
+                    || crate::sec::is_symlink_or_reparse(path).unwrap_or(true)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to overwrite symlink, reparse point, or directory",
+                    ));
+                }
+                match read_tags_nofollow(path) {
+                    Ok(t) => {
+                        if serde_json::from_str::<TagStore>(t.trim_start_matches('\u{feff}'))
+                            .is_err()
+                        {
+                            crate::backup_corrupt_checked(path)?;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                         crate::backup_corrupt_checked(path)?;
                     }
+                    Err(e) => return Err(e),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    crate::backup_corrupt_checked(path)?;
-                }
-                Err(e) => return Err(e),
-            },
+            }
         }
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), *n));
         // never replace the real file with an empty one if serialization fails
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(tmp, path)
+        crate::sec::atomic_write_bytes_nofollow(path, &bytes)
     }
+}
+
+/// Handle-bound regular-file read refusing symlinks/reparse points and FIFOs/devices,
+/// with brief retry on transient sharing-violation locks (Windows AV/sync tools).
+fn read_tags_nofollow(path: &Path) -> std::io::Result<String> {
+    const MAX_TAG_STORE_BYTES: u64 = 64 * 1024 * 1024;
+    let mut last = None;
+    for attempt in 0..3 {
+        match crate::sec::read_regular_to_string_nofollow(path, Some(MAX_TAG_STORE_BYTES)) {
+            Ok(t) => return Ok(t),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.kind() == std::io::ErrorKind::InvalidData
+                    || e.kind() == std::io::ErrorKind::InvalidInput
+                    || crate::sec::is_symlink_or_reparse(path).unwrap_or(false) =>
+            {
+                return Err(e);
+            }
+            Err(e) => {
+                last = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("read failed")))
 }
 
 fn unreadable_tag_paths() -> &'static parking_lot::Mutex<std::collections::HashSet<PathBuf>> {
@@ -882,6 +916,83 @@ mod tests {
         assert!(recovered.has(Path::new(r"C:\Work\keep.txt"), custom_id));
         assert!(!recovered.has(Path::new(r"C:\Work\new.txt"), 1));
         recovered.save(&file).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adversarial_save_is_atomic_and_leaves_no_orphan_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "rf-tags-atomic-{}-{}",
+            std::process::id(),
+            crate::sec::next_entropy_u64()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tags.json");
+
+        let mut store = TagStore::default();
+        store.toggle(&[PathBuf::from("/tmp/a.txt")], 1);
+        store.save(&file).unwrap();
+        store.toggle(&[PathBuf::from("/tmp/b.txt")], 2);
+        store.save(&file).unwrap();
+
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["tags.json"]);
+
+        let reloaded = TagStore::load(&file);
+        assert!(reloaded.has(Path::new("/tmp/a.txt"), 1));
+        assert!(reloaded.has(Path::new("/tmp/b.txt"), 2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adversarial_symlink_and_fifo_refused_without_clobber_or_hang() {
+        let dir = std::env::temp_dir().join(format!(
+            "rf-tags-sec-{}-{}",
+            std::process::id(),
+            crate::sec::next_entropy_u64()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"do-not-touch").unwrap();
+        let link = dir.join("tags.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        // Direct save over a symlink must fail and leave victim intact.
+        let mut store = TagStore::default();
+        store.toggle(&[PathBuf::from("/tmp/x.txt")], 1);
+        let err = store.save(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-touch");
+
+        // Load through a symlink must fail closed (unreadable), never follow or rename it aside.
+        let loaded = TagStore::load(&link);
+        assert!(loaded.unreadable);
+        assert!(loaded.save(&link).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-touch");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // FIFO must not block load or save.
+        let fifo = dir.join("tags.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run");
+        assert!(status.success());
+        let fifo_loaded = TagStore::load(&fifo);
+        assert!(fifo_loaded.unreadable);
+        assert!(store.save(&fifo).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

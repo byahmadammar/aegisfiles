@@ -1894,6 +1894,7 @@ mod tests {
     }
 
     /// Draws the card from the last results on this machine (when there are any) to %TEMP%.
+    #[cfg(windows)]
     #[test]
     fn card_renders() {
         for (name, r) in [

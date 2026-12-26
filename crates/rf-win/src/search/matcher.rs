@@ -34,10 +34,16 @@ impl Matcher {
         if needle.is_empty() {
             Matcher::All
         } else if needle.contains(['*', '?']) {
-            let has_non_ascii = !needle.is_ascii();
-            Matcher::Glob {
-                pattern: needle.chars().collect(),
-                has_non_ascii,
+            let mut pattern: Vec<char> = needle.chars().collect();
+            pattern.dedup_by(|a, b| *a == '*' && *b == '*');
+            if pattern.as_slice() == ['*'] {
+                Matcher::All
+            } else {
+                let has_non_ascii = !needle.is_ascii();
+                Matcher::Glob {
+                    pattern,
+                    has_non_ascii,
+                }
             }
         } else {
             let has_non_ascii = !needle.is_ascii();
@@ -99,15 +105,19 @@ impl Matcher {
     }
 }
 
-/// `*` = any run (including empty), `?` = exactly one char. Iterative with backtracking.
+/// `*` = any run (including empty), `?` = exactly one char.
+/// Single-checkpoint two-pointer matching: strictly O(n * m) worst-case (never exponential
+/// backtracking) and O(n + m) on repeated `*a*a*...*b` patterns.
 pub(crate) fn glob_match(p: &[char], n: &[char]) -> bool {
     let (mut pi, mut ni) = (0, 0);
     let (mut star, mut mark) = (usize::MAX, 0);
     while ni < n.len() {
         if pi < p.len() && p[pi] == '*' {
-            star = pi;
+            while pi < p.len() && p[pi] == '*' {
+                pi += 1;
+            }
+            star = pi - 1;
             mark = ni;
-            pi += 1;
         } else if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
             pi += 1;
             ni += 1;
@@ -123,4 +133,85 @@ pub(crate) fn glob_match(p: &[char], n: &[char]) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn arabic_nfd_presentation_forms_digits_and_variants_match() {
+        // NFD decomposed Arabic + intervening harakat/tatweel
+        assert!(Matcher::new("تأمين").is_match("ت\u{0627}\u{0654}مين_المشروع.pdf"));
+        assert!(Matcher::new("تامين").is_match("ت\u{0627}\u{064E}\u{0654}مين.pdf"));
+        assert!(Matcher::new("سوال").is_match("س\u{0648}\u{0654}ال_مهم.docx"));
+        assert!(Matcher::new("الوثايق").is_match("الوثا\u{064A}\u{0654}ق_الرسمية.docx"));
+        assert!(Matcher::new("الوثائق").is_match("الوثايق.docx"));
+        assert!(Matcher::new("مؤتمر").is_match("موتمر_٢٠٢٦.pdf"));
+
+        // Arabic Presentation Forms-A/B & Lam-Alef ligatures
+        assert!(Matcher::new("اسلام").is_match("إس\u{FEFB}م.pdf"));
+        assert!(Matcher::new("الامان").is_match("ا\u{FEF7}مان.pdf"));
+        assert!(Matcher::new("كتاب").is_match("\u{FEDB}\u{FE98}\u{FE8E}\u{FE90}.txt"));
+        assert!(Matcher::new("مشروع").is_match("\u{FE70}مُشْرُوع\u{FC60}.docx"));
+
+        // Arabic-Indic & Extended Arabic-Indic digits
+        assert!(Matcher::new("2026").is_match("تقرير_٢٠٢٦.pdf"));
+        assert!(Matcher::new("٢٠٢٦").is_match("تقرير_2026.pdf"));
+        assert!(Matcher::new("1405").is_match("گزارش_۱۴۰۵.pdf"));
+        assert!(Matcher::new("*2026*.pdf").is_match("تقرير_الأمان_٢٠٢٦.pdf"));
+    }
+
+    #[test]
+    fn bidi_and_zero_width_invisibles_cannot_evade_matcher() {
+        assert!(Matcher::new("invoice_fdp").is_match("invoice_\u{202E}fdp.exe"));
+        assert!(Matcher::new("*.exe").is_match("invoice_\u{202E}fdp.exe"));
+        assert!(Matcher::new("تقرير الامان").is_match("\u{FEFF}ت\u{200B}ق\u{200F}رير \u{061C}الأ\u{2067}مان\u{2069}.pdf"));
+        assert!(Matcher::new("ext:exe invoice").is_match("invoice_\u{202E}fdp.exe"));
+        assert!(!Matcher::new("ext:pdf invoice").is_match("invoice_\u{202E}fdp.exe"));
+        assert!(Matcher::new("*.pdf").is_match("*report.pdf"));
+        assert!(Matcher::new("****").is_match("anything.txt"));
+    }
+
+    #[test]
+    fn glob_match_resists_catastrophic_backtracking_redos() {
+        // Classic exponential backtracking trigger with ASCII and Arabic
+        let ascii_pat = format!("{}b", "*a".repeat(250));
+        let ascii_name = "a".repeat(2500);
+        let m_ascii = Matcher::new(&ascii_pat);
+        let t0 = Instant::now();
+        assert!(!m_ascii.is_match(&ascii_name));
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "ASCII ReDoS regression: {:?}",
+            t0.elapsed()
+        );
+
+        let ar_pat = format!("{}ب", "*أ".repeat(250));
+        let ar_name = "ا".repeat(2500);
+        let m_ar = Matcher::new(&ar_pat);
+        let t1 = Instant::now();
+        assert!(!m_ar.is_match(&ar_name));
+        assert!(
+            t1.elapsed() < Duration::from_millis(50),
+            "Arabic ReDoS regression: {:?}",
+            t1.elapsed()
+        );
+
+        // Consecutive stars + worst-case O(n*m) mismatch stays fast
+        let star_flood = format!("{}z", "*".repeat(5000));
+        let m_stars = Matcher::new(&star_flood);
+        let t2 = Instant::now();
+        assert!(!m_stars.is_match(&"a".repeat(5000)));
+        assert!(
+            t2.elapsed() < Duration::from_millis(50),
+            "Star flood regression: {:?}",
+            t2.elapsed()
+        );
+        assert!(!glob_match(
+            &fold(&format!("{}z", "*".repeat(2000))),
+            &fold(&"a".repeat(2000))
+        ));
+    }
 }

@@ -2,6 +2,8 @@
 //! make the index walk slower than `FindFirstFileEx`? Alternates the two, wall time and CPU.
 //! `cargo run --release -p rf-win --example walk_ids -- <folder> <rounds>`
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -25,7 +27,7 @@ fn cpu_ms() -> f64 {
     t(k) + t(u)
 }
 
-fn main() {
+pub(super) fn main() {
     let mut a = std::env::args().skip(1);
     let root = PathBuf::from(a.next().expect("folder"));
     let rounds: usize = a.next().map_or(3, |s| s.parse().unwrap());
@@ -51,3 +53,12 @@ fn main() {
         }
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

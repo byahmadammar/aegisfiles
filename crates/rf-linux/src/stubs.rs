@@ -92,6 +92,8 @@ pub mod bench {
         pub timed_out: bool,
         pub changes: Vec<f64>,
         pub process: String,
+        #[serde(default)]
+        pub processes: u32,
         #[serde(default, skip_serializing)]
         pub pid: u32,
     }
@@ -551,7 +553,17 @@ pub mod dialog_reg {
     pub fn any_ours(_classes: &str) -> bool {
         false
     }
+    pub fn any_ours_for_owner(_owner_exe: &str, _classes: &str) -> bool {
+        false
+    }
     pub fn enable(_dll: &str, _classes: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    pub fn enable_for_owner(
+        _dll: &str,
+        _owner_exe: &str,
+        _classes: &str,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
     pub fn disable(_classes: &str) -> anyhow::Result<()> {
@@ -565,16 +577,6 @@ pub mod dialog_reg {
     }
     pub fn registered_paths(_classes: &str) -> Vec<String> {
         Vec::new()
-    }
-    pub fn any_ours_for_owner(_owner_exe: &str, _classes_root: &str) -> bool {
-        false
-    }
-    pub fn enable_for_owner(
-        _dll: &str,
-        _owner_exe: &str,
-        _classes_root: &str,
-    ) -> anyhow::Result<()> {
-        Ok(())
     }
     pub fn disable_for_owner(_owner_exe: &str, _classes_root: &str) -> anyhow::Result<()> {
         Ok(())
@@ -733,6 +735,12 @@ pub mod dock {
                     bottom: y + h,
                 }
             }
+            pub fn width(&self) -> i32 {
+                self.right - self.left
+            }
+            pub fn height(&self) -> i32 {
+                self.bottom - self.top
+            }
             pub fn contains(&self, x: i32, y: i32) -> bool {
                 x >= self.left && x < self.right && y >= self.top && y < self.bottom
             }
@@ -880,11 +888,11 @@ pub mod engine_guard {
 pub mod ethernet {}
 
 pub mod everything {
+    use rf_core::{Entry, SortKey};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use rf_core::{Entry, SortKey};
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
     pub struct StatusInfo {
         pub major: u32,
         pub minor: u32,
@@ -897,7 +905,10 @@ pub mod everything {
 
     impl StatusInfo {
         pub fn version_string(&self) -> String {
-            format!("{}.{}.{}.{}", self.major, self.minor, self.revision, self.build)
+            format!(
+                "{}.{}.{}.{}",
+                self.major, self.minor, self.revision, self.build
+            )
         }
     }
 
@@ -955,16 +966,26 @@ pub mod everything {
 
     impl SearchOutcome {
         pub fn should_fallback(&self) -> bool {
-            !matches!(
+            matches!(
                 self,
-                SearchOutcome::Completed { .. } | SearchOutcome::Cancelled
+                SearchOutcome::PartiallyIndexed { .. }
+                    | SearchOutcome::NotRunning
+                    | SearchOutcome::DbNotLoaded
+                    | SearchOutcome::RootNotIndexed
+                    | SearchOutcome::UnsupportedSyntax(_)
+                    | SearchOutcome::IpcError(_)
             )
         }
     }
 
-    pub fn everything_uipi_guidance(_rtl_ui: bool) -> &'static str {
-        ""
+    pub fn everything_uipi_guidance(rtl_ui: bool) -> &'static str {
+        if rtl_ui {
+            "يعمل برنامج Everything بصلاحيات المسؤول (UIPI)، لذا لا يمكن التواصل معه بأمان من وضع المستخدم العادي. يرجى تشغيل Everything كمستخدم عادي مع تفعيل خدمة Everything Service. تم التبديل تلقائياً إلى البحث المحلي."
+        } else {
+            "Everything is running elevated (blocked by Windows UIPI). Please run Everything as a standard user with Everything Service enabled. RustyFiles CE switched automatically to Native Search."
+        }
     }
+
     pub fn available() -> bool {
         false
     }
@@ -984,38 +1005,17 @@ pub mod everything {
     pub fn peek_is_ready_nonblocking() -> Option<bool> {
         Some(false)
     }
-    pub fn drive_root_of(p: &Path) -> Option<PathBuf> {
-        p.components().next().map(|c| PathBuf::from(c.as_os_str()))
-    }
-    pub fn local_volume_roots() -> Vec<PathBuf> {
-        Vec::new()
-    }
     pub fn is_all_local_drives_completely_indexed() -> bool {
         false
     }
     pub fn is_drive_root_completely_indexed(_root: &Path) -> bool {
         false
     }
-    pub fn authorize_search_target_for_action(
-        _origin: SearchHitOrigin,
-        target: &Path,
-        _ctx: SearchActionContext<'_>,
-    ) -> anyhow::Result<PathBuf> {
-        Ok(target.to_path_buf())
+    pub fn drive_root_of(_p: &Path) -> Option<PathBuf> {
+        None
     }
-    #[allow(clippy::too_many_arguments)]
-    pub fn search_stream(
-        _raw_query: &str,
-        _scope_root: Option<&Path>,
-        _filters: &SearchFilters,
-        _sort_key: SortKey,
-        _sort_desc: bool,
-        _include_hidden: bool,
-        _max_results: usize,
-        _cancel: &(dyn Fn() -> bool + Sync),
-        _on_batch: &mut dyn FnMut(Vec<SearchHit>),
-    ) -> SearchOutcome {
-        SearchOutcome::NotRunning
+    pub fn local_volume_roots() -> Vec<PathBuf> {
+        vec![PathBuf::from("/")]
     }
     pub fn folder_sizes(_dirs: &[PathBuf]) -> HashMap<PathBuf, u64> {
         HashMap::new()
@@ -1031,6 +1031,46 @@ pub mod everything {
         _max: usize,
     ) -> Vec<(PathBuf, bool)> {
         Vec::new()
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_stream(
+        _raw_query: &str,
+        _scope_root: Option<&Path>,
+        _filters: &SearchFilters,
+        _sort_key: SortKey,
+        _sort_desc: bool,
+        _include_hidden: bool,
+        _max_results: usize,
+        _cancel: &(dyn Fn() -> bool + Sync),
+        _on_batch: &mut dyn FnMut(Vec<SearchHit>),
+    ) -> SearchOutcome {
+        SearchOutcome::NotRunning
+    }
+    pub fn authorize_search_target_for_action(
+        origin: SearchHitOrigin,
+        target: &Path,
+        ctx: SearchActionContext<'_>,
+    ) -> anyhow::Result<PathBuf> {
+        if origin == SearchHitOrigin::EverythingIpc {
+            anyhow::bail!("Everything IPC search hits are not authorized on Linux");
+        }
+        let raw = target.to_string_lossy();
+        if raw.trim().is_empty() || raw.contains('\0') {
+            anyhow::bail!("invalid search target path");
+        }
+        if raw.starts_with("\\\\") || raw.starts_with("//") {
+            anyhow::bail!("UNC search targets are not authorized on Linux");
+        }
+        if let SearchActionContext::ScopedSearch { root } = ctx
+            && !root.as_os_str().is_empty()
+        {
+            let norm_t = rf_core::addrcmd::normalize_lexical(target);
+            let norm_r = rf_core::addrcmd::normalize_lexical(root);
+            if !norm_t.starts_with(&norm_r) {
+                anyhow::bail!("search target escapes scoped root");
+            }
+        }
+        Ok(target.to_path_buf())
     }
 }
 
@@ -1083,8 +1123,10 @@ pub mod folder_custom {
 pub mod ftp {
     use std::path::Path;
     pub fn is_ftp(p: &Path) -> bool {
-        let s = p.to_string_lossy().to_ascii_lowercase();
-        s.starts_with("ftp://") || s.starts_with("ftps://")
+        p.to_str().is_some_and(|s| {
+            (s.len() > 6 && s.as_bytes()[..6].eq_ignore_ascii_case(b"ftp://"))
+                || (s.len() > 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"ftps://"))
+        })
     }
     pub fn is_remote(p: &Path) -> bool {
         is_ftp(p) || crate::sftp::is_sftp(p)
@@ -1150,10 +1192,10 @@ pub mod glass {
     }
     impl LookParams {
         pub const DEFAULT: Self = Self {
-            frost: 0.0,
-            tint: 0.0,
-            refraction: 0.0,
-            saturation: 1.0,
+            frost: 52.0,
+            tint: 50.0,
+            refraction: 67.0,
+            saturation: 62.0,
         };
     }
     pub fn capture_mode() -> CaptureMode {
@@ -1470,7 +1512,8 @@ pub mod localized {
         s.to_string()
     }
     pub fn is_network(p: &Path) -> bool {
-        crate::drives::is_network_path(p)
+        let s = p.to_string_lossy();
+        s.starts_with("\\\\") || s.starts_with("//") || crate::drives::is_network_path(p)
     }
     pub fn is_known(_p: &Path) -> bool {
         false
@@ -1804,6 +1847,35 @@ pub mod propcols {
         }
     }
 
+    type FakeAnswer = dyn Fn(&Path, &[Arc<str>]) -> Result<Vec<PropCell>, ReadFail> + Send + Sync;
+
+    pub struct FakeSource {
+        answer: Box<FakeAnswer>,
+        pub calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeSource {
+        pub fn new(
+            answer: impl Fn(&Path, &[Arc<str>]) -> Result<Vec<PropCell>, ReadFail>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Self {
+            Self {
+                answer: Box::new(answer),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl PropSource for FakeSource {
+        fn read(&self, path: &Path, names: &[Arc<str>]) -> Result<Vec<PropCell>, ReadFail> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (self.answer)(path, names)
+        }
+    }
+
     #[derive(Debug, Clone)]
     pub struct QueueJob {
         pub path: PathBuf,
@@ -1841,13 +1913,32 @@ pub mod propcols {
     pub fn describe(names: &[Arc<str>]) -> Vec<Option<PropInfo>> {
         vec![None; names.len()]
     }
+    pub const STRIKES: usize = 3;
+
     pub fn read_batch<T>(
-        _src: &dyn PropSource,
-        _jobs: impl IntoIterator<Item = (T, PathBuf)>,
-        _names: &[Arc<str>],
-        _cancel: &AtomicBool,
-        _on_result: impl FnMut(T, Result<Vec<PropCell>, ReadFail>),
+        src: &dyn PropSource,
+        jobs: impl IntoIterator<Item = (T, PathBuf)>,
+        names: &[Arc<str>],
+        cancel: &AtomicBool,
+        mut on_result: impl FnMut(T, Result<Vec<PropCell>, ReadFail>),
     ) -> BatchEnd {
+        let mut strikes = 0;
+        for (tag, path) in jobs {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return BatchEnd::Cancelled;
+            }
+            let r = src.read(&path, names);
+            if r == Err(ReadFail::Timeout) {
+                strikes += 1;
+                on_result(tag, r);
+                if strikes >= STRIKES {
+                    return BatchEnd::Stalled;
+                }
+            } else {
+                strikes = 0;
+                on_result(tag, r);
+            }
+        }
         BatchEnd::Finished
     }
 }
@@ -3111,6 +3202,7 @@ pub mod fp_guard {
 }
 
 pub mod remote {
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
     use crate::sftp;
@@ -3126,69 +3218,108 @@ pub mod remote {
         )
     }
 
-    /// Snapshot identity of an open local file handle used by shared `sftp.rs` to detect mid-read mutation.
+    /// Snapshot identity of an open local file handle used to detect mid-read mutation.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct LocalHandleStamp {
-        pub volume_serial: u32,
-        pub file_index_high: u32,
-        pub file_index_low: u32,
+        pub dev: u64,
+        pub ino: u64,
         pub byte_len: u64,
-        pub mtime_100ns: u64,
+        pub mtime_sec: i64,
+        pub mtime_nsec: i64,
+        pub ctime_sec: i64,
+        pub ctime_nsec: i64,
     }
 
-    /// Captures `(dev, ino, byte_len, mtime_100ns)` directly from an open handle on Linux.
+    /// Captures `(dev, ino, byte_len, mtime, ctime)` directly from an open POSIX file descriptor
+    /// via `fstat`, rejecting non-regular files (symlinks, directories, FIFOs, devices).
     pub fn local_handle_stamp(file: &std::fs::File) -> std::io::Result<LocalHandleStamp> {
         use std::os::unix::fs::MetadataExt;
         let meta = file.metadata()?;
-        let dev = meta.dev();
-        let ino = meta.ino();
-        let mtime_100ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| (d.as_nanos() / 100) as u64);
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to upload non-regular file / symlink",
+            ));
+        }
         Ok(LocalHandleStamp {
-            volume_serial: (dev ^ (dev >> 32)) as u32,
-            file_index_high: (ino >> 32) as u32,
-            file_index_low: ino as u32,
+            dev: meta.dev(),
+            ino: meta.ino(),
             byte_len: meta.len(),
-            mtime_100ns,
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
         })
     }
 
-    /// Strips any `user[:pass]@` credentials from every remote URL (or bare authority string)
-    /// inside `url` before emitting it in errors or diagnostics, matching `rf-win/src/remote.rs` (P1-01).
+    pub(crate) fn open_local_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)?;
+        let _ = local_handle_stamp(&f)?;
+        Ok(f)
+    }
+
+    /// Strips credentials, sensitive query/fragment tokens, and control/bidi characters from
+    /// remote URLs or error text using the canonical `rf-core` redactor.
     pub fn redact_remote_url(url: &str) -> String {
-        let normalized = url.replace('\\', "/");
-        if !normalized.contains("://") {
-            let auth_end = normalized
-                .find(|c: char| c == '/' || c.is_whitespace())
-                .unwrap_or(normalized.len());
-            let (authority, suffix) = normalized.split_at(auth_end);
-            let hostport = match authority.rfind('@') {
-                Some(at) => &authority[at + 1..],
-                None => authority,
-            };
-            return format!("{hostport}{suffix}");
+        rf_core::history::redact_remote_url(url)
+    }
+
+    /// Joins a child name onto an FTP or SFTP directory URL.
+    pub fn child_url(dir_url: &str, name: &str) -> String {
+        format!(
+            "{}/{name}",
+            dir_url.replace('\\', "/").trim_end_matches('/')
+        )
+    }
+
+    pub const MAX_REMOTE_VERIFY_BYTES: u64 = 64 * 1024 * 1024;
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct RemoteBatchReport {
+        pub files_verified: usize,
+        pub empty_dirs_verified: usize,
+        pub unverified_large_files: Vec<String>,
+        pub ads_sources_count: usize,
+        pub local_deletion_disabled_by_policy: bool,
+    }
+
+    impl RemoteBatchReport {
+        pub fn user_warning(&self, is_move: bool, is_rtl: bool) -> Option<String> {
+            let mut lines = Vec::new();
+            if is_move {
+                if is_rtl {
+                    lines.push("تم تنفيذ النقل إلى الخادم البعيد كنسخة مُتحقق منها فقط، وتم الاحتفاظ بجميع الملفات المحلية الأصلية لحماية بياناتك.".to_string());
+                } else {
+                    lines.push("Remote Move is executed safely as Copy-only in this release. All original local files were preserved.".to_string());
+                }
+            }
+            if !self.unverified_large_files.is_empty() {
+                let n = self.unverified_large_files.len();
+                if is_rtl {
+                    lines.push(format!("تحذير: {n} ملف(ات) تجاوزت حد التحقق (64 MiB) وتم رفعها دون التحقق الكامل من بصمة SHA-256."));
+                } else {
+                    lines.push(format!(
+                        "Warning: {n} file(s) exceeded the 64 MiB readback verification cap and were NOT fully SHA-256 verified: {}",
+                        self.unverified_large_files.join(", ")
+                    ));
+                }
+            }
+            if self.ads_sources_count > 0 {
+                let n = self.ads_sources_count;
+                if is_rtl {
+                    lines.push(format!("ملاحظة: {n} ملف(ات) تحتوي على تدفقات NTFS البديلة (مثل Zone.Identifier) ولن تُحفظ على خادم FTP/SFTP."));
+                } else {
+                    lines.push(format!(
+                        "Notice: {n} local source file(s) contained NTFS alternate data streams (e.g., Zone.Identifier) which are not preserved on FTP/SFTP."
+                    ));
+                }
+            }
+            (!lines.is_empty()).then(|| lines.join("\n\n"))
         }
-        let mut out = String::with_capacity(normalized.len());
-        let mut rest = normalized.as_str();
-        while let Some(idx) = rest.find("://") {
-            out.push_str(&rest[..idx + 3]);
-            let after = &rest[idx + 3..];
-            let auth_end = after
-                .find(|c: char| c == '/' || c.is_whitespace())
-                .unwrap_or(after.len());
-            let (authority, suffix) = after.split_at(auth_end);
-            let hostport = match authority.rfind('@') {
-                Some(at) => &authority[at + 1..],
-                None => authority,
-            };
-            out.push_str(hostport);
-            rest = suffix;
-        }
-        out.push_str(rest);
-        out
     }
 
     pub fn exists(url: &str) -> std::io::Result<bool> {
@@ -3198,6 +3329,7 @@ pub mod remote {
             Err(unsupported())
         }
     }
+
     pub fn dir_exists(url: &str) -> std::io::Result<bool> {
         if is_sftp(url) {
             sftp::dir_exists(url)
@@ -3205,6 +3337,285 @@ pub mod remote {
             Err(unsupported())
         }
     }
+
+    pub fn find_duplicate_batch_basenames(sources: &[PathBuf]) -> Vec<String> {
+        let mut seen_lower = HashSet::new();
+        let mut dups = Vec::new();
+        for s in sources {
+            if let Some(name) = s.file_name().and_then(|n| n.to_str()) {
+                let key = name.to_lowercase();
+                if !seen_lower.insert(key) {
+                    dups.push(name.to_string());
+                }
+            }
+        }
+        dups
+    }
+
+    pub trait RemoteTransport {
+        fn exists(&mut self, url: &str) -> std::io::Result<bool>;
+        fn dir_exists(&mut self, url: &str) -> std::io::Result<bool>;
+        fn make_dir(&mut self, parent_url: &str, name: &str) -> std::io::Result<()>;
+        fn delete(&mut self, url: &str, is_dir: bool) -> std::io::Result<()>;
+        fn upload_file_handle_hashed(
+            &mut self,
+            file: &mut std::fs::File,
+            remote_file_url: &str,
+        ) -> std::io::Result<([u8; 32], u64)>;
+        fn remote_file_sha256(
+            &mut self,
+            url: &str,
+            max_bytes: u64,
+        ) -> std::io::Result<Option<[u8; 32]>>;
+    }
+
+    struct LiveTransport;
+
+    impl RemoteTransport for LiveTransport {
+        fn exists(&mut self, url: &str) -> std::io::Result<bool> {
+            exists(url)
+        }
+        fn dir_exists(&mut self, url: &str) -> std::io::Result<bool> {
+            dir_exists(url)
+        }
+        fn make_dir(&mut self, parent_url: &str, name: &str) -> std::io::Result<()> {
+            make_dir(parent_url, name)
+        }
+        fn delete(&mut self, url: &str, is_dir: bool) -> std::io::Result<()> {
+            delete(url, is_dir)
+        }
+        fn upload_file_handle_hashed(
+            &mut self,
+            file: &mut std::fs::File,
+            remote_file_url: &str,
+        ) -> std::io::Result<([u8; 32], u64)> {
+            if is_sftp(remote_file_url) {
+                sftp::upload_file_handle_hashed(file, remote_file_url)
+            } else {
+                Err(unsupported())
+            }
+        }
+        fn remote_file_sha256(
+            &mut self,
+            url: &str,
+            max_bytes: u64,
+        ) -> std::io::Result<Option<[u8; 32]>> {
+            if is_sftp(url) {
+                sftp::remote_file_sha256(url, max_bytes)
+            } else {
+                Err(unsupported())
+            }
+        }
+    }
+
+    fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+        let mut diff = 0u8;
+        for i in 0..32 {
+            diff |= a[i] ^ b[i];
+        }
+        diff == 0
+    }
+
+    fn checked_local_basename(local: &Path) -> std::io::Result<&str> {
+        let name = local.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid local name: {}", local.display()),
+            )
+        })?;
+        if !sftp::safe_name(name) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unsafe remote upload basename: {:?}", redact_remote_url(name)),
+            ));
+        }
+        Ok(name)
+    }
+
+    fn cleanup_rejected_upload(
+        transport: &mut dyn RemoteTransport,
+        remote_url: &str,
+        primary: std::io::Error,
+    ) -> std::io::Error {
+        match transport.delete(remote_url, false) {
+            Ok(()) => primary,
+            Err(ce) => std::io::Error::new(
+                primary.kind(),
+                redact_remote_url(&format!(
+                    "{primary} (additionally failed deleting unverified remote file '{}': {ce})",
+                    redact_remote_url(remote_url)
+                )),
+            ),
+        }
+    }
+
+    fn upload_and_verify_item_with(
+        transport: &mut dyn RemoteTransport,
+        local: &Path,
+        dest_dir_url: &str,
+        max_verify_bytes: u64,
+        report: &mut RemoteBatchReport,
+        depth: u32,
+    ) -> std::io::Result<()> {
+        if depth > 64 {
+            return Err(std::io::Error::other(
+                "directory nesting too deep for remote upload",
+            ));
+        }
+        let name = checked_local_basename(local)?;
+        let meta = std::fs::symlink_metadata(local)?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to upload symlink: {}", local.display()),
+            ));
+        }
+        let remote_url = child_url(dest_dir_url, name);
+        if meta.is_dir() {
+            if let Err(mk_err) = transport.make_dir(dest_dir_url, name)
+                && !transport.dir_exists(&remote_url).unwrap_or(false)
+            {
+                return Err(std::io::Error::new(
+                    mk_err.kind(),
+                    redact_remote_url(&mk_err.to_string()),
+                ));
+            }
+            let mut child_count = 0usize;
+            let mut child_paths = Vec::new();
+            for entry in std::fs::read_dir(local)? {
+                let e = entry?;
+                child_paths.push(e.path());
+                child_count += 1;
+            }
+            let dups = find_duplicate_batch_basenames(&child_paths);
+            if !dups.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "duplicate target basename(s) inside '{}': {}",
+                        local.display(),
+                        dups.join(", ")
+                    ),
+                ));
+            }
+            for cp in child_paths {
+                upload_and_verify_item_with(
+                    transport,
+                    &cp,
+                    &remote_url,
+                    max_verify_bytes,
+                    report,
+                    depth + 1,
+                )?;
+            }
+            if child_count == 0 {
+                if !transport.dir_exists(&remote_url)? {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "empty directory missing on remote server after creation: {}",
+                            redact_remote_url(&remote_url)
+                        ),
+                    ));
+                }
+                report.empty_dirs_verified += 1;
+            }
+            return Ok(());
+        }
+
+        let mut file = open_local_regular_file(local)?;
+        let (stream_digest, uploaded_len) =
+            transport.upload_file_handle_hashed(&mut file, &remote_url)?;
+        if uploaded_len > max_verify_bytes {
+            report.unverified_large_files.push(name.to_string());
+            return Ok(());
+        }
+        match transport.remote_file_sha256(&remote_url, max_verify_bytes)? {
+            Some(remote_digest) if ct_eq_32(&remote_digest, &stream_digest) => {
+                report.files_verified += 1;
+                Ok(())
+            }
+            Some(_) => Err(cleanup_rejected_upload(
+                transport,
+                &remote_url,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "remote SHA-256 content mismatch for '{}' (equal-size or corrupted upload rejected)",
+                        redact_remote_url(name)
+                    ),
+                ),
+            )),
+            None => Err(cleanup_rejected_upload(
+                transport,
+                &remote_url,
+                std::io::Error::other(format!(
+                    "remote SHA-256 verification unavailable for '{}' (size {uploaded_len} <= cap {max_verify_bytes})",
+                    redact_remote_url(name)
+                )),
+            )),
+        }
+    }
+
+    pub fn upload_and_verify_batch_with(
+        transport: &mut dyn RemoteTransport,
+        sources: &[PathBuf],
+        dest_dir_url: &str,
+        max_verify_bytes: u64,
+    ) -> std::io::Result<RemoteBatchReport> {
+        let mut names = Vec::with_capacity(sources.len());
+        for s in sources {
+            names.push(checked_local_basename(s)?);
+        }
+        let dups = find_duplicate_batch_basenames(sources);
+        if !dups.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "duplicate target basename(s) in upload batch: {}",
+                    dups.join(", ")
+                ),
+            ));
+        }
+        let mut existing = Vec::new();
+        for name in names {
+            let child = child_url(dest_dir_url, name);
+            if transport.exists(&child)? {
+                existing.push(name.to_string());
+            }
+        }
+        if !existing.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "remote target(s) already exist; refusing silent overwrite: {}",
+                    existing.join(", ")
+                ),
+            ));
+        }
+        let mut report = RemoteBatchReport {
+            local_deletion_disabled_by_policy: true,
+            ..RemoteBatchReport::default()
+        };
+        for s in sources {
+            upload_and_verify_item_with(transport, s, dest_dir_url, max_verify_bytes, &mut report, 0)?;
+        }
+        Ok(report)
+    }
+
+    pub fn upload_and_verify_batch(
+        sources: &[PathBuf],
+        dest_dir_url: &str,
+    ) -> std::io::Result<RemoteBatchReport> {
+        let mut transport = LiveTransport;
+        upload_and_verify_batch_with(
+            &mut transport,
+            sources,
+            dest_dir_url,
+            MAX_REMOTE_VERIFY_BYTES,
+        )
+    }
+
     pub fn delete(url: &str, is_dir: bool) -> std::io::Result<()> {
         if is_sftp(url) {
             sftp::delete(url, is_dir)
@@ -3273,44 +3684,218 @@ pub mod remote {
         }
     }
 
-    #[derive(Clone, Debug, Default, PartialEq, Eq)]
-    pub struct RemoteBatchReport {
-        pub files_verified: usize,
-        pub empty_dirs_verified: usize,
-        pub unverified_large_files: Vec<String>,
-        pub ads_sources_count: usize,
-        pub local_deletion_disabled_by_policy: bool,
-    }
-
-    impl RemoteBatchReport {
-        pub fn user_warning(&self, _is_move: bool, _is_rtl: bool) -> Option<String> {
-            None
-        }
-    }
-
-    pub fn upload_and_verify_batch(
-        sources: &[PathBuf],
-        dest_dir_url: &str,
-    ) -> std::io::Result<RemoteBatchReport> {
-        if !is_sftp(dest_dir_url) {
-            return Err(unsupported());
-        }
-        let mut report = RemoteBatchReport::default();
-        for src in sources {
-            if src.is_dir() {
-                sftp::upload_tree(src, dest_dir_url)?;
-                report.empty_dirs_verified += 1;
-            } else {
-                sftp::upload(src, dest_dir_url)?;
-                report.files_verified += 1;
-            }
-        }
-        Ok(report)
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
+        use sha2::{Digest, Sha256};
+        use std::collections::{HashMap, HashSet};
+        use std::io::Read;
+
+        struct MockRemote {
+            files: HashMap<String, Vec<u8>>,
+            dirs: HashSet<String>,
+            corrupt_readback: Option<Vec<u8>>,
+            mutate_source_after_open: Option<PathBuf>,
+            fail_delete: bool,
+            deleted_urls: Vec<String>,
+        }
+
+        impl MockRemote {
+            fn new() -> Self {
+                let mut dirs = HashSet::new();
+                dirs.insert("sftp://mock/out".to_string());
+                Self {
+                    files: HashMap::new(),
+                    dirs,
+                    corrupt_readback: None,
+                    mutate_source_after_open: None,
+                    fail_delete: false,
+                    deleted_urls: Vec::new(),
+                }
+            }
+        }
+
+        impl RemoteTransport for MockRemote {
+            fn exists(&mut self, url: &str) -> std::io::Result<bool> {
+                Ok(self.files.contains_key(url) || self.dirs.contains(url))
+            }
+            fn dir_exists(&mut self, url: &str) -> std::io::Result<bool> {
+                Ok(self.dirs.contains(url))
+            }
+            fn make_dir(&mut self, parent_url: &str, name: &str) -> std::io::Result<()> {
+                self.dirs.insert(child_url(parent_url, name));
+                Ok(())
+            }
+            fn delete(&mut self, url: &str, _is_dir: bool) -> std::io::Result<()> {
+                if self.fail_delete {
+                    return Err(std::io::Error::other(format!("cannot delete {url}")));
+                }
+                self.deleted_urls.push(url.to_string());
+                self.files.remove(url);
+                Ok(())
+            }
+            fn upload_file_handle_hashed(
+                &mut self,
+                file: &mut std::fs::File,
+                remote_file_url: &str,
+            ) -> std::io::Result<([u8; 32], u64)> {
+                let pre = local_handle_stamp(file)?;
+                let mut data = Vec::new();
+                file.read_to_end(&mut data)?;
+                if let Some(p) = self.mutate_source_after_open.take() {
+                    std::fs::write(&p, b"MUTATED-IN-PLACE-SAME-OR-DIFF")?;
+                }
+                let post = local_handle_stamp(file)?;
+                if post != pre || data.len() as u64 != pre.byte_len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "local source file changed during upload",
+                    ));
+                }
+                let digest: [u8; 32] = Sha256::digest(&data).into();
+                let stored = self.corrupt_readback.clone().unwrap_or(data.clone());
+                self.files.insert(remote_file_url.to_string(), stored);
+                Ok((digest, data.len() as u64))
+            }
+            fn remote_file_sha256(
+                &mut self,
+                url: &str,
+                max_bytes: u64,
+            ) -> std::io::Result<Option<[u8; 32]>> {
+                let Some(bytes) = self.files.get(url) else {
+                    return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+                };
+                if bytes.len() as u64 > max_bytes {
+                    return Ok(None);
+                }
+                Ok(Some(Sha256::digest(bytes).into()))
+            }
+        }
+
+        fn temp_dir(tag: &str) -> PathBuf {
+            let p = std::env::temp_dir().join(format!(
+                "rf-linux-remote-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        }
+
+        #[test]
+        fn redteam_posix_local_handle_stamp_tracks_real_fstat_and_rejects_non_regular() {
+            let root = temp_dir("stamp");
+            let a = root.join("a.bin");
+            let b = root.join("b.bin");
+            let link = root.join("link.bin");
+            let subdir = root.join("sub");
+            std::fs::create_dir_all(&subdir).unwrap();
+            std::fs::write(&a, b"hello").unwrap();
+            std::fs::write(&b, b"hello").unwrap();
+            std::os::unix::fs::symlink(&a, &link).unwrap();
+
+            let fa = std::fs::File::open(&a).unwrap();
+            let fb = std::fs::File::open(&b).unwrap();
+            let sa = local_handle_stamp(&fa).unwrap();
+            let sb = local_handle_stamp(&fb).unwrap();
+            assert_ne!(sa.ino, 0);
+            assert_ne!(sa.ino, sb.ino, "distinct inodes must produce distinct stamps");
+            assert_eq!(sa.byte_len, 5);
+
+            // In-place mutation changes stamp even when byte length stays identical.
+            std::fs::write(&a, b"HELLO").unwrap();
+            let sa_after = local_handle_stamp(&fa).unwrap();
+            assert_ne!(sa, sa_after, "in-place mutation must invalidate handle stamp");
+
+            // Symlink rejected by open_local_regular_file (O_NOFOLLOW).
+            assert!(
+                open_local_regular_file(&link).is_err(),
+                "symlink must be refused by O_NOFOLLOW"
+            );
+            // Directory rejected by local_handle_stamp (!S_ISREG).
+            let fdir = std::fs::File::open(&subdir).unwrap();
+            assert_eq!(
+                local_handle_stamp(&fdir).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn redteam_sha256_mismatch_deletes_corrupted_remote_file_and_redacts_cleanup_errors() {
+            let root = temp_dir("mismatch-cleanup");
+            let f = root.join("data.bin");
+            std::fs::write(&f, b"ABCDEFGH").unwrap();
+
+            // 1. Corrupted readback deletes the published corrupted file from remote.
+            let mut mock = MockRemote::new();
+            mock.corrupt_readback = Some(b"ABCDEXYZ".to_vec());
+            let err = upload_and_verify_batch_with(
+                &mut mock,
+                &[f.clone()],
+                "sftp://alice:SECRET_99@mock/out",
+                MAX_REMOTE_VERIFY_BYTES,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(
+                !mock
+                    .files
+                    .contains_key("sftp://alice:SECRET_99@mock/out/data.bin"),
+                "corrupted remote file must be removed on SHA-256 mismatch"
+            );
+            assert_eq!(mock.deleted_urls.len(), 1);
+            assert!(!err.to_string().contains("SECRET_99"));
+
+            // 2. If remote delete fails during mismatch cleanup, error stays redacted.
+            let mut mock_fail_del = MockRemote::new();
+            mock_fail_del.corrupt_readback = Some(b"ABCDEXYZ".to_vec());
+            mock_fail_del.fail_delete = true;
+            let err2 = upload_and_verify_batch_with(
+                &mut mock_fail_del,
+                &[f.clone()],
+                "sftp://alice:SECRET_99@mock/out",
+                MAX_REMOTE_VERIFY_BYTES,
+            )
+            .unwrap_err();
+            let msg2 = err2.to_string();
+            assert!(msg2.contains("mismatch"), "{msg2}");
+            assert!(msg2.contains("failed deleting unverified remote file"), "{msg2}");
+            assert!(!msg2.contains("SECRET_99"), "cleanup error leaked secret: {msg2}");
+            assert!(!msg2.contains("alice"), "cleanup error leaked user: {msg2}");
+
+            // 3. Mid-upload local mutation detected via real fstat stamp.
+            let mut mock_mut = MockRemote::new();
+            mock_mut.mutate_source_after_open = Some(f.clone());
+            let err3 = upload_and_verify_batch_with(
+                &mut mock_mut,
+                &[f],
+                "sftp://mock/out",
+                MAX_REMOTE_VERIFY_BYTES,
+            )
+            .unwrap_err();
+            assert_eq!(err3.kind(), std::io::ErrorKind::InvalidData);
+            assert!(err3.to_string().contains("changed"), "{err3}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn redteam_unsafe_local_basename_rejected_before_upload() {
+            let root = temp_dir("unsafe-name");
+            let bad = root.join("evil:ads");
+            std::fs::write(&bad, b"x").unwrap();
+            let mut mock = MockRemote::new();
+            let err = upload_and_verify_batch_with(
+                &mut mock,
+                &[bad],
+                "sftp://mock/out",
+                MAX_REMOTE_VERIFY_BYTES,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(mock.files.is_empty());
+            let _ = std::fs::remove_dir_all(&root);
+        }
 
         #[test]
         fn redact_remote_url_strips_special_char_credentials() {

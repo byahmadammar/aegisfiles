@@ -39,11 +39,14 @@ static SLOT: Mutex<Option<Ahead>> = Mutex::new(None);
 fn eligible(path: &Path) -> bool {
     let s = path.as_os_str().to_string_lossy();
     let b = s.as_bytes();
-    let drive_letter = b.len() >= 3
+    #[cfg(windows)]
+    let local_root = b.len() >= 3
         && b[0].is_ascii_alphabetic()
         && b[1] == b':'
         && (b[2] == b'\\' || b[2] == b'/');
-    drive_letter
+    #[cfg(not(windows))]
+    let local_root = b.first() == Some(&b'/') && !s.starts_with("//");
+    local_root
         && !rf_win::ftp::is_ftp(path)
         && !rf_win::sftp::is_sftp(path)
         && crate::archive_view::split(path).is_none()
@@ -126,8 +129,16 @@ mod tests {
 
     #[test]
     fn only_plain_local_folders_are_read_ahead() {
-        assert!(eligible(Path::new(r"C:\Users")));
-        assert!(eligible(Path::new("D:/data")));
+        #[cfg(windows)]
+        {
+            assert!(eligible(Path::new(r"C:\Users")));
+            assert!(eligible(Path::new("D:/data")));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(eligible(Path::new("/tmp")));
+            assert!(!eligible(Path::new("//server/share/folder")));
+        }
         assert!(!eligible(Path::new(r"\\server\share\folder")));
         assert!(!eligible(Path::new("ftp://host/folder")));
         assert!(!eligible(Path::new("sftp://user@host/folder")));

@@ -129,24 +129,103 @@ pub fn dir_identity(p: &Path) -> std::io::Result<(u32, u32, u32)> {
     dir_identity_of_handle(&f)
 }
 
-/// Returns `true` if `root` or any intermediate ancestor directory between `root` and `target`
-/// (excluding `target`'s own leaf, which is opened with `FILE_FLAG_OPEN_REPARSE_POINT`) has turned
-/// into a reparse point (junction / directory symlink) or cannot be inspected.
-pub fn has_reparse_between(root: &Path, target: &Path) -> bool {
-    let norm = |p: &Path| {
-        p.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
+/// NTFS-accurate case folding matching NTFS `$UpCase`: folds ASCII `A-Z` -> `a-z`, and folds
+/// non-ASCII BMP characters ONLY via 1-to-1 single-char BMP `.to_uppercase()` (never aliasing
+/// `U+212A`, `U+1E9E`/`U+00DF`, `U+212B`/`U+00C5`, `U+2126`/`U+03A9`, `U+03F4`/`U+0398`, `U+0130`, `U+0131`, `U+017F`).
+fn ntfs_fold_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else if (c as u32) <= 0xFFFF {
+            let mut it = c.to_uppercase();
+            match (it.next(), it.next()) {
+                (Some(up), None) if !up.is_ascii() && (up as u32) <= 0xFFFF => out.push(up),
+                _ => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn norm_reparse_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let unprefixed = if s.as_bytes().get(..8).is_some_and(|b| {
+        b.eq_ignore_ascii_case(br"\\?\unc\")
+            || b.eq_ignore_ascii_case(br"\??\unc\")
+            || b.eq_ignore_ascii_case(br"\\.\unc\")
+    }) {
+        format!(r"\\{}", &s[8..])
+    } else if let Some(rest) = s
+        .strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix(r"\??\"))
+        .or_else(|| s.strip_prefix(r"\\.\"))
+    {
+        rest.to_string()
+    } else {
+        s
     };
-    let root_norm = norm(root);
+    ntfs_fold_case(unprefixed.trim_end_matches('\\'))
+}
+
+fn has_raw_parent_traversal(p: &Path) -> bool {
+    p.to_string_lossy()
+        .replace('/', "\\")
+        .split('\\')
+        .any(|seg| seg.trim_end_matches(' ') == "..")
+}
+
+/// Pure containment check used by [`has_reparse_between`]: returns `Some(false)` when `target`
+/// equals `root` (caller must still check `symlink_metadata(root)`), `Some(true)` when `target`
+/// is strictly under `root`, and `None` when `target` is outside `root`, empty, or contains `..`
+/// traversal (caller must fail closed).
+fn classify_reparse_walk_scope(root: &Path, target: &Path) -> Option<bool> {
+    if has_raw_parent_traversal(root) || has_raw_parent_traversal(target) {
+        return None;
+    }
+    let root_norm = norm_reparse_key(root);
+    let target_norm = norm_reparse_key(target);
+    if root_norm.is_empty() || target_norm.is_empty() {
+        return None;
+    }
+    if target_norm == root_norm {
+        return Some(false);
+    }
+    if target_norm
+        .strip_prefix(&root_norm)
+        .is_some_and(|r| r.starts_with('\\'))
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `root` or any intermediate ancestor directory between `root` and `target`
+/// has turned into a reparse point (junction / directory symlink), cannot be inspected, or
+/// `target` escapes `root` (fails closed on mismatch/traversal).
+pub fn has_reparse_between(root: &Path, target: &Path) -> bool {
+    match classify_reparse_walk_scope(root, target) {
+        None => return true,
+        Some(false) => {
+            return match std::fs::symlink_metadata(root) {
+                Ok(m) => is_reparse(&m),
+                Err(_) => true,
+            };
+        }
+        Some(true) => {}
+    }
+    let root_norm = norm_reparse_key(root);
     let mut chain = Vec::new();
     let mut cur = target.parent();
+    let mut reached_root = false;
     while let Some(dir) = cur {
         if dir.as_os_str().is_empty() {
             break;
         }
-        let d_norm = norm(dir);
+        let d_norm = norm_reparse_key(dir);
         let under_root = d_norm == root_norm
             || d_norm
                 .strip_prefix(&root_norm)
@@ -156,13 +235,17 @@ pub fn has_reparse_between(root: &Path, target: &Path) -> bool {
         }
         chain.push(dir);
         if d_norm == root_norm {
+            reached_root = true;
             break;
         }
         cur = dir.parent();
     }
+    if !reached_root || chain.is_empty() {
+        return true;
+    }
     for dir in chain.into_iter().rev() {
         match std::fs::symlink_metadata(dir) {
-            Ok(m) if !is_reparse(&m) => {}
+            Ok(m) if !is_reparse(&m) && m.is_dir() => {}
             _ => return true,
         }
     }
@@ -1542,39 +1625,117 @@ fn dir_attr(m: &std::fs::Metadata) -> bool {
     m.file_attributes() & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0 != 0
 }
 
-/// Removes a file, clearing the read-only attribute if that is what stops it.
+/// Clears `FILE_ATTRIBUTE_READONLY` on `p` strictly via an open `FILE_FLAG_OPEN_REPARSE_POINT`
+/// handle (`FileBasicInfo`), so a symlink or junction's target outside the deleted tree NEVER has
+/// its attributes modified. Returns `Ok(Some(original_attrs))` if READONLY was cleared.
+fn clear_readonly_nofollow(p: &Path, backup_semantics: bool) -> std::io::Result<Option<u32>> {
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT
+        | if backup_semantics {
+            FILE_FLAG_BACKUP_SEMANTICS_RAW
+        } else {
+            0
+        };
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES_RIGHT | FILE_WRITE_ATTRIBUTES_RIGHT)
+        .share_mode(7)
+        .custom_flags(flags)
+        .open(p)?;
+    let h = HANDLE(handle.as_raw_handle());
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(h, &mut info) }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_READONLY.0 == 0 {
+        return Ok(None);
+    }
+    let mut cleared = info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY.0;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 && cleared == 0 {
+        cleared = FILE_ATTRIBUTE_NORMAL.0;
+    }
+    let basic = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: cleared,
+    };
+    unsafe {
+        SetFileInformationByHandle(
+            h,
+            FileBasicInfo,
+            (&basic as *const FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    }
+    .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))?;
+    Ok(Some(info.dwFileAttributes))
+}
+
+/// Restores `orig_attrs` on `p` strictly via an open `FILE_FLAG_OPEN_REPARSE_POINT` handle when
+/// removal still failed after clearing READONLY (e.g. non-empty dir or ACL-denied), never
+/// following a junction/symlink.
+fn restore_attributes_nofollow(
+    p: &Path,
+    backup_semantics: bool,
+    orig_attrs: u32,
+) -> std::io::Result<()> {
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT
+        | if backup_semantics {
+            FILE_FLAG_BACKUP_SEMANTICS_RAW
+        } else {
+            0
+        };
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES_RIGHT)
+        .share_mode(7)
+        .custom_flags(flags)
+        .open(p)?;
+    let basic = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: orig_attrs,
+    };
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(handle.as_raw_handle()),
+            FileBasicInfo,
+            (&basic as *const FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    }
+    .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+}
+
+/// Removes a file, clearing the read-only attribute via a non-reparse-following handle if that is
+/// what stops it and restoring original attributes if removal still fails.
 fn remove_file(p: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(p) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            let mut perm = std::fs::symlink_metadata(p)?.permissions();
-            if !perm.readonly() {
+            let Some(orig_attrs) = clear_readonly_nofollow(p, false)? else {
                 return Err(e);
+            };
+            if let Err(e2) = std::fs::remove_file(p) {
+                let _ = restore_attributes_nofollow(p, false, orig_attrs);
+                return Err(e2);
             }
-            #[allow(clippy::permissions_set_readonly_false)]
-            perm.set_readonly(false);
-            std::fs::set_permissions(p, perm)?;
-            std::fs::remove_file(p)
+            Ok(())
         }
         r => r,
     }
 }
 
-/// A folder entry: links / junctions to folders are removed with `remove_dir` (the link only).
+/// A folder entry: links / junctions to folders are removed with `remove_dir` (the link only),
+/// clearing read-only strictly on the entry handle itself (never following junctions/symlinks)
+/// on `PermissionDenied` and restoring it if removal still fails.
 fn remove_link_or_dir(p: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir(p) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            // a read-only folder can't be removed either; only clear READONLY on PermissionDenied
-            // and restore it if removal still fails (e.g. non-empty or ACL-denied).
-            let mut perm = std::fs::symlink_metadata(p)?.permissions();
-            if !perm.readonly() {
+            let Some(orig_attrs) = clear_readonly_nofollow(p, true)? else {
                 return Err(e);
-            }
-            #[allow(clippy::permissions_set_readonly_false)]
-            perm.set_readonly(false);
-            std::fs::set_permissions(p, perm.clone())?;
+            };
             if let Err(e2) = std::fs::remove_dir(p) {
-                perm.set_readonly(true);
-                let _ = std::fs::set_permissions(p, perm);
+                let _ = restore_attributes_nofollow(p, true, orig_attrs);
                 return Err(e2);
             }
             Ok(())
@@ -1613,7 +1774,8 @@ fn wait_if_paused(tracker: &Tracker) -> bool {
 }
 
 /// Walks `root` without following links: files (including links to files), folder links,
-/// and real folders in walk order (parents before children).
+/// and real folders in walk order (parents before children). Re-verifies every popped directory
+/// against reparse/junction swaps before opening `read_dir`.
 fn walk(
     root: &Path,
     tracker: &Tracker,
@@ -1630,6 +1792,12 @@ fn walk(
             ));
         }
         let _pinned = verify_non_reparse_dir_open(&d)?;
+        if has_reparse_between(root, &d) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "directory ancestor turned into a reparse point during delete walk",
+            ));
+        }
         for e in std::fs::read_dir(&d)? {
             if wait_if_paused(tracker) {
                 return Err(std::io::Error::new(
@@ -1786,9 +1954,9 @@ fn delete_inner(
     threads: usize,
     shell_fallback: bool,
 ) -> anyhow::Result<bool> {
-    let mut files = Vec::new();
-    let mut links = Vec::new();
-    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut links: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut to_shell = Vec::new();
     for p in paths {
         if wait_if_paused(&tracker) {
@@ -1805,9 +1973,9 @@ fn delete_inner(
         };
         if is_reparse(&m) {
             if dir_attr(&m) {
-                links.push(p.clone())
+                links.push((p.clone(), None))
             } else {
-                files.push(p.clone())
+                files.push((p.clone(), None))
             }
         } else if m.is_dir() {
             let (mut f, mut l, mut d) = (Vec::new(), Vec::new(), Vec::new());
@@ -1820,11 +1988,11 @@ fn delete_inner(
                 }
                 Ok(()) => {}
             }
-            files.extend(f);
-            links.extend(l);
-            dirs.extend(d);
+            files.extend(f.into_iter().map(|path| (path, Some(p.clone()))));
+            links.extend(l.into_iter().map(|path| (path, Some(p.clone()))));
+            dirs.extend(d.into_iter().map(|path| (path, p.clone())));
         } else {
-            files.push(p.clone());
+            files.push((p.clone(), None));
         }
     }
     let total = (files.len() + links.len() + dirs.len()).max(1);
@@ -1839,8 +2007,17 @@ fn delete_inner(
             s.spawn(|| {
                 while !wait_if_paused(&tracker) {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(f) = files.get(i) else { return };
-                    if let Err(e) = remove_file(f) {
+                    let Some((f, root_opt)) = files.get(i) else {
+                        return;
+                    };
+                    if let Some(root) = root_opt
+                        && has_reparse_between(root, f)
+                    {
+                        log::warn!(
+                            "fastdelete: skipping {} because an ancestor became a reparse point after walk",
+                            f.display()
+                        );
+                    } else if let Err(e) = remove_file(f) {
                         log::info!("fastdelete: {} ({e})", f.display());
                     }
                     let n = done.fetch_add(1, Ordering::Relaxed);
@@ -1854,21 +2031,33 @@ fn delete_inner(
     if tracker.cancel.load(Ordering::Relaxed) {
         return Ok(false);
     }
-    for l in &links {
+    for (l, root_opt) in &links {
         if wait_if_paused(&tracker) {
             return Ok(false);
         }
-        if let Err(e) = remove_link_or_dir(l) {
+        if let Some(root) = root_opt
+            && has_reparse_between(root, l)
+        {
+            log::warn!(
+                "fastdelete: skipping link {} because an ancestor became a reparse point after walk",
+                l.display()
+            );
+        } else if let Err(e) = remove_link_or_dir(l) {
             log::info!("fastdelete: link {} ({e})", l.display());
         }
         done.fetch_add(1, Ordering::Relaxed);
     }
     // deepest first: walk order puts parents before their children
-    for d in dirs.iter().rev() {
+    for (d, root) in dirs.iter().rev() {
         if wait_if_paused(&tracker) {
             return Ok(false);
         }
-        if let Err(e) = remove_link_or_dir(d) {
+        if has_reparse_between(root, d) {
+            log::warn!(
+                "fastdelete: skipping dir {} because an ancestor became a reparse point after walk",
+                d.display()
+            );
+        } else if let Err(e) = remove_link_or_dir(d) {
             log::info!("fastdelete: dir {} ({e})", d.display());
         }
         done.fetch_add(1, Ordering::Relaxed);
@@ -2112,5 +2301,58 @@ mod tests {
                 "NextEntryOffset pointing into truncated second header must fail"
             );
         }
+    }
+
+    #[test]
+    fn redteam_reparse_walk_scope_fails_closed_on_escape_and_normalizes_prefixes() {
+        // 1. Mixed `\\?\` / plain / `\\?\unc\` prefixes must match consistently (never fail-open empty chain).
+        assert_eq!(
+            classify_reparse_walk_scope(Path::new(r"C:\src"), Path::new(r"\\?\C:\src\sub\a.txt")),
+            Some(true)
+        );
+        assert_eq!(
+            classify_reparse_walk_scope(Path::new(r"\\?\C:\src"), Path::new(r"C:\src\sub\a.txt")),
+            Some(true)
+        );
+        assert_eq!(
+            classify_reparse_walk_scope(
+                Path::new(r"\\server\share\root"),
+                Path::new(r"\\?\unc\SERVER\SHARE\root\sub\a.txt")
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            classify_reparse_walk_scope(Path::new(r"C:\src"), Path::new(r"\\?\C:\src\")),
+            Some(false)
+        );
+
+        // 2. Out-of-root target, sibling prefix collision, Kelvin sign `U+212A` NTFS alias,
+        //    empty root, and `..` / `".. "` traversal must fail closed (`None` -> `true`).
+        for (root, target) in [
+            (r"C:\src", r"C:\other\a.txt"),
+            (r"C:\src", r"C:\src2\a.txt"),
+            (r"C:\Desk", "C:\\Des\u{212A}\\sub\\a.txt"),
+            (r"C:\src", r"C:\src\..\other\a.txt"),
+            (r"C:\src", "C:\\src\\.. \\other\\a.txt"),
+            (r"C:\src", r"\\?\C:\src\..\other\a.txt"),
+            ("", r"C:\src\a.txt"),
+            (r"C:\src", ""),
+        ] {
+            assert_eq!(
+                classify_reparse_walk_scope(Path::new(root), Path::new(target)),
+                None,
+                "expected fail-closed None for root={root:?} target={target:?}"
+            );
+            assert!(
+                has_reparse_between(Path::new(root), Path::new(target)),
+                "has_reparse_between must fail closed (true) for root={root:?} target={target:?}"
+            );
+        }
+        // 3. When `target == root`, `has_reparse_between` still inspects `root` on disk (failing
+        //    closed if `root` is missing or a reparse point).
+        assert!(has_reparse_between(
+            Path::new(r"C:\definitely-nonexistent-rf-reparse-root-xyz"),
+            Path::new(r"C:\definitely-nonexistent-rf-reparse-root-xyz"),
+        ));
     }
 }

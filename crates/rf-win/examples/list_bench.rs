@@ -1,6 +1,8 @@
 //! Directory listing speed, single thread, whole tree: FindFirstFileExW (large fetch) vs
 //! GetFileInformationByHandleEx(FileFullDirectoryInfo) with big buffers.
 //! `cargo run --release -p rf-win --example list_bench -- <dir>`
+#[cfg(windows)]
+mod win_example {
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -130,7 +132,7 @@ fn info_walk(dir: &Path, t: &mut T, buf: &mut Vec<u64>) {
     }
 }
 
-fn main() {
+pub(super) fn main() {
     let dir = PathBuf::from(std::env::args().nth(1).expect("dir"));
     for round in 0..2 {
         let t0 = Instant::now();
@@ -152,3 +154,12 @@ fn main() {
         }
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

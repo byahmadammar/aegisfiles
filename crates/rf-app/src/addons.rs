@@ -265,13 +265,149 @@ pub fn sync_start_entries() {
     }
 }
 
-pub(crate) fn dir_of(id: &str) -> Option<PathBuf> {
-    // (an id from the list becomes a folder name: only plain names)
-    if id.is_empty()
-        || !id
+pub(crate) fn is_reserved_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub(crate) fn is_safe_addon_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !is_reserved_windows_name(id)
+}
+
+fn is_safe_exe_name(exe: &str) -> bool {
+    !exe.is_empty()
+        && exe.len() <= 128
+        && exe == exe.trim()
+        && exe != "."
+        && exe != ".."
+        && !exe.contains("..")
+        && !exe.contains(['/', '\\', ':', '\0'])
+        && !exe.chars().any(|c| c.is_control())
+        && !exe.ends_with('.')
+        && !is_reserved_windows_name(exe)
+}
+
+fn ensure_not_symlink_or_reparse(path: &Path, label: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || rf_core::sec::is_symlink_or_reparse(path).unwrap_or(true)
+            {
+                return Err(format!(
+                    "refusing symlink/reparse point at {label} '{}'",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn ensure_plain_dir_nofollow(path: &Path, label: &str) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("{label} '{}': {e}", path.display()))?;
+    if !meta.is_dir()
+        || meta.file_type().is_symlink()
+        || rf_core::sec::is_symlink_or_reparse(path).unwrap_or(true)
     {
+        return Err(format!(
+            "refusing non-directory or symlink/reparse point at {label} '{}'",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_tree_contains_no_symlinks(root: &Path) -> Result<(), String> {
+    ensure_plain_dir_nofollow(root, "extracted directory")?;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in rd {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let p = entry.path();
+            let meta = std::fs::symlink_metadata(&p)
+                .map_err(|e| format!("{}: {e}", p.display()))?;
+            if meta.file_type().is_symlink()
+                || rf_core::sec::is_symlink_or_reparse(&p).unwrap_or(true)
+            {
+                return Err(format!(
+                    "refusing symlink/reparse point inside extracted archive: '{}'",
+                    p.display()
+                ));
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else if !meta.is_file() {
+                return Err(format!(
+                    "refusing non-regular file inside extracted archive: '{}'",
+                    p.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn create_unique_staging_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    let safe_prefix: String = prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+        .take(32)
+        .collect();
+    let pid = std::process::id();
+    for attempt in 0..64u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let rand = RandomState::new().hash_one((pid, nanos, attempt));
+        let candidate = parent.join(format!(".{safe_prefix}.{pid}.{rand:016x}.staging"));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", candidate.display())),
+        }
+    }
+    Err("failed to allocate unique staging directory".into())
+}
+
+pub(crate) fn dir_of(id: &str) -> Option<PathBuf> {
+    // (an id from the list becomes a folder name: only plain names)
+    if !is_safe_addon_id(id) {
         return None;
     }
     let new = root()?.join(id);
@@ -325,6 +461,9 @@ fn move_addons(old: &Path, new: &Path) -> Vec<String> {
     for e in rd.flatten() {
         let from = e.path();
         let id = e.file_name().to_string_lossy().into_owned();
+        if !is_safe_addon_id(&id) || ensure_plain_dir_nofollow(&from, "addon dir").is_err() {
+            continue;
+        }
         // (only an installed add-on, and never over one that is already in the new place)
         if !from.join(INSTALLED).is_file() || new.join(&id).join(INSTALLED).is_file() {
             continue;
@@ -371,23 +510,29 @@ fn move_addons(old: &Path, new: &Path) -> Vec<String> {
 }
 
 /// Whether a version from the list may become a folder name: dotted numbers and letters (`1.2.0`, `0.3.0-beta.1`), nothing that
-/// climbs out of the add-on's folder. The id was checked from the start (`dir_of`), the version was joined as it came, so a list
-/// with `..\..` in it could have made the installer empty or replace another folder (reported privately).
+/// climbs out of the add-on's folder or matches a Windows reserved device name.
 pub(crate) fn valid_version(v: &str) -> bool {
     !v.is_empty()
         && v.len() <= 64
         && v.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
         && v.split('.').all(|part| !part.is_empty())
+        && !is_reserved_windows_name(v)
 }
 
 /// The version of `id` that is installed, if one is.
 pub fn installed(id: &str) -> Option<Installed> {
     let d = dir_of(id)?;
-    let i: Installed = serde_json::from_slice(&std::fs::read(d.join(INSTALLED)).ok()?).ok()?;
+    let bytes = rf_core::sec::read_regular_to_vec_nofollow(&d.join(INSTALLED), Some(1 << 20)).ok()?;
+    let i: Installed = serde_json::from_slice(&bytes).ok()?;
+    let ver_dir = d.join(&i.version);
+    let exe_path = ver_dir.join(&i.exe);
     (valid_version(&i.version)
-        && !i.exe.contains(['/', '\\', ':'])
-        && d.join(&i.version).join(&i.exe).is_file())
+        && is_safe_exe_name(&i.exe)
+        && ensure_plain_dir_nofollow(&ver_dir, "version dir").is_ok()
+        && std::fs::symlink_metadata(&exe_path)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        && !rf_core::sec::is_symlink_or_reparse(&exe_path).unwrap_or(true))
     .then_some(i)
 }
 
@@ -410,22 +555,33 @@ const EXTENSION_DIR: &str = "extension";
 /// Where the browser extension of `id` is unpacked. ONE place for every version: a browser remembers an extension loaded by hand
 /// by its folder, so the folder must not move when the add-on is updated.
 pub fn extension_dir(id: &str) -> Option<PathBuf> {
+    // Validate `id` BEFORE probing any path on disk (prevents traversal / UNC oracle).
+    if !is_safe_addon_id(id) {
+        return None;
+    }
+    let current = dir_of(id)?;
     // (an extension unpacked before the add-ons moved out of rustyfiles' folder stays there, where the browser knows it)
     if let Some(old) = old_root()
         .map(|r| r.join(id).join(EXTENSION_DIR))
-        .filter(|d| d.join("manifest.json").is_file())
-        && dir_of(id).is_some()
+        .filter(|d| {
+            ensure_plain_dir_nofollow(d, "extension dir").is_ok()
+                && std::fs::symlink_metadata(d.join("manifest.json"))
+                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        })
     {
         return Some(old);
     }
-    dir_of(id).map(|d| d.join(EXTENSION_DIR))
+    Some(current.join(EXTENSION_DIR))
 }
 
 /// The version of the extension unpacked in `dir` (its manifest's "version"), when there is one.
 fn extension_version_in(dir: &Path) -> Option<String> {
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join(EXTENSION_DIR).join("manifest.json")).ok()?)
+    let ext_dir = dir.join(EXTENSION_DIR);
+    ensure_plain_dir_nofollow(&ext_dir, "extension dir").ok()?;
+    let bytes =
+        rf_core::sec::read_regular_to_vec_nofollow(&ext_dir.join("manifest.json"), Some(1 << 20))
             .ok()?;
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     manifest.get("version")?.as_str().map(str::to_string)
 }
 
@@ -434,43 +590,71 @@ pub fn extension_version(id: &str) -> Option<String> {
     extension_version_in(extension_dir(id)?.parent()?)
 }
 
-/// Brings `file` (the extension's zip), checks its SHA-256 and unpacks it into `dir`'s extension folder, in place of what was
+/// Brings `file` (the extension's zip), checks its SHA-256 in constant time and unpacks it into `dir`'s extension folder, in place of what was
 /// there. Gives the folder. A zip that is not the listed one, or that has no manifest.json at its top, changes nothing.
 fn unpack_extension(
     dir: &Path,
     file: &FileRef,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<PathBuf, String> {
+    let Some(expected_sha) = rf_core::sec::decode_sha256_hex(&file.sha256) else {
+        return Err(
+            "the list carries an invalid SHA-256 digest for the extension: it was not unpacked"
+                .into(),
+        );
+    };
+    ensure_not_symlink_or_reparse(dir, "extension parent dir")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let zip = dir.join(".extension.zip");
-    let sha = match download(&file.url, &zip, file.size, &|_| {}, cancelled) {
+    ensure_plain_dir_nofollow(dir, "extension parent dir")?;
+
+    let (zip, sha_bytes) =
+        download_to_unique_temp(dir, "extension-zip", &file.url, file.size, &|_| {}, cancelled)?;
+    if !rf_core::sec::ct_eq_bytes(&sha_bytes, &expected_sha) {
+        let _ = std::fs::remove_file(&zip);
+        return Err("the download is not the file the list names (its SHA-256 differs): it was not unpacked".into());
+    }
+    let staging = match create_unique_staging_dir(dir, "extension") {
         Ok(s) => s,
         Err(e) => {
             let _ = std::fs::remove_file(&zip);
             return Err(e);
         }
     };
-    if !sha.eq_ignore_ascii_case(file.sha256.trim()) {
-        let _ = std::fs::remove_file(&zip);
-        return Err("the download is not the file the list names (its SHA-256 differs): it was not unpacked".into());
-    }
-    let staging = dir.join(".extension.tmp");
-    let _ = std::fs::remove_dir_all(&staging);
     let unpacked = rf_archive::extract(&zip, &staging, &mut |_| {}, cancelled);
     let _ = std::fs::remove_file(&zip);
     if let Err(e) = unpacked {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e.to_string());
     }
-    if !staging.join("manifest.json").is_file() {
+    if let Err(e) = ensure_tree_contains_no_symlinks(&staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    let manifest_path = staging.join("manifest.json");
+    if !std::fs::symlink_metadata(&manifest_path)
+        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+    {
         let _ = std::fs::remove_dir_all(&staging);
         return Err("manifest.json is not at the top of the extension's zip".into());
     }
     let target = dir.join(EXTENSION_DIR);
-    if target.exists() {
-        std::fs::remove_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+    ensure_not_symlink_or_reparse(&target, "extension target dir").inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&staging);
+    })?;
+    if std::fs::symlink_metadata(&target).is_ok() {
+        ensure_tree_contains_no_symlinks(&target).inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&staging);
+        })?;
+        std::fs::remove_dir_all(&target).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&staging);
+            format!("{}: {e}", target.display())
+        })?;
     }
-    std::fs::rename(&staging, &target).map_err(|e| e.to_string())?;
+    std::fs::rename(&staging, &target).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&staging);
+        e.to_string()
+    })?;
+    let _ = rf_core::sec::sync_parent_dir(&target);
     Ok(target)
 }
 
@@ -582,6 +766,23 @@ fn proxy_url(server: &str) -> Option<String> {
     None
 }
 
+fn is_http_or_https(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn is_remote_uri_scheme(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("ftps://")
+        || lower.starts_with("sftp://")
+        || lower.starts_with("file://")
+        || lower.starts_with("smb://")
+        || lower.starts_with("dav://")
+}
+
 /// Reads the add-ons list. In CE Stable, remote executable add-on manifests are disabled by default
 /// for supply-chain safety; only an explicit local file path via `RUSTYFILES_ADDONS_MANIFEST` is accepted.
 pub fn fetch_manifest() -> Result<Manifest, String> {
@@ -591,7 +792,7 @@ pub fn fetch_manifest() -> Result<Manifest, String> {
     else {
         return Err("Remote executable add-ons are disabled in RustyFiles CE for security.".into());
     };
-    if from.starts_with("http://") || from.starts_with("https://") {
+    if is_remote_uri_scheme(&from) {
         return Err(
             "Remote add-on manifest URLs are disabled in RustyFiles CE for security.".into(),
         );
@@ -608,8 +809,8 @@ pub(crate) fn read_source(from: &str) -> Result<Vec<u8>, String> {
 /// [`read_source`] with its own size limit. A list longer than the limit is an error that says so: it was cut at the limit before,
 /// and the store's theme list (1.17 MB) came out as "EOF while parsing a string".
 pub(crate) fn read_source_max(from: &str, max: u64) -> Result<Vec<u8>, String> {
-    if from.starts_with("http://") || from.starts_with("https://") {
-        let resp = agent().get(from).call().map_err(|e| e.to_string())?;
+    if is_http_or_https(from) {
+        let resp = agent().get(from.trim()).call().map_err(|e| e.to_string())?;
         if resp.status().as_u16() != 200 {
             return Err(format!("HTTP {}", resp.status().as_u16()));
         }
@@ -625,7 +826,8 @@ pub(crate) fn read_source_max(from: &str, max: u64) -> Result<Vec<u8>, String> {
         Ok(v)
     } else {
         let local = rf_win::drives::validate_local_disk_path(from)?;
-        std::fs::read(&local).map_err(|e| format!("{from}: {e}"))
+        rf_core::sec::read_regular_to_vec_nofollow(&local, Some(max))
+            .map_err(|e| format!("{from}: {e}"))
     }
 }
 
@@ -728,12 +930,13 @@ pub fn kept_stats() -> (
     let Some(path) = root().map(|r| r.join(STATS)) else {
         return Default::default();
     };
-    let kept = std::fs::read(&path)
+    let kept = rf_core::sec::read_regular_to_vec_nofollow(&path, Some(1 << 20))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    let age = std::fs::metadata(&path)
+    let age = std::fs::symlink_metadata(&path)
         .ok()
+        .filter(|m| m.is_file() && !m.file_type().is_symlink())
         .and_then(|m| m.modified().ok())
         .map(|t| t.elapsed().unwrap_or_default());
     (kept, age)
@@ -742,10 +945,13 @@ pub fn kept_stats() -> (
 /// Keeps the numbers for [`kept_stats`].
 pub fn keep_stats(stats: &std::collections::HashMap<String, Stats>) {
     let Some(dir) = root() else { return };
+    if ensure_not_symlink_or_reparse(&dir, "addons root").is_err() {
+        return;
+    }
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(
-        dir.join(STATS),
-        serde_json::to_vec(stats).unwrap_or_default(),
+    let _ = rf_core::sec::atomic_write_bytes_nofollow(
+        &dir.join(STATS),
+        &serde_json::to_vec(stats).unwrap_or_default(),
     );
 }
 
@@ -826,43 +1032,27 @@ fn fetch(
 /// How many requests in a row may bring nothing new before a download is given up.
 const DRY_TRIES: u32 = 3;
 
-/// The bytes of `url` (a URL, or for testing a file path) into `to`, with the bytes so far told to `progress`; the SHA-256 of what
-/// was written. `total` is the size the list names (0: not known).
-///
-/// A TRANSFER THAT BREAKS OFF IS CONTINUED (issue 1042: "timeout: receive body" at every try, on a connection that brings 50 to
-/// 300 KB/s). The time limit of a request covers its whole body, so a 7 MB file never arrived within it, and each try began again
-/// from nothing. Now the next request asks for the rest (`Range`), the file and its hash go on from where they stood, and the
-/// download is given up only when [`DRY_TRIES`] requests in a row bring nothing. The SHA-256 check afterwards is unchanged, so a
-/// file put together wrongly is still refused.
-pub(crate) fn download(
-    url: &str,
-    to: &Path,
-    total: u64,
-    progress: &dyn Fn(u64),
-    cancelled: &dyn Fn() -> bool,
-) -> Result<String, String> {
-    download_within(BODY_LIMIT, url, to, total, progress, cancelled)
-}
-
-/// [`download`] with the time one request may take (the tests use a short one).
-fn download_within(
+/// Streams `url` into an already exclusively-created (`create_new(true)`) `File` handle,
+/// flushing and syncing it on success, and returning the 32-byte SHA-256 digest of all written bytes.
+fn download_into_file(
     body_limit: std::time::Duration,
     url: &str,
-    to: &Path,
+    out: std::fs::File,
     total: u64,
     progress: &dyn Fn(u64),
     cancelled: &dyn Fn() -> bool,
-) -> Result<String, String> {
-    let out = std::fs::File::create(to).map_err(|e| format!("{}: {e}", to.display()))?;
+) -> Result<[u8; 32], String> {
+    use std::io::Write;
     let mut sink = Sink {
         out,
         hash: Sha256::new(),
         done: 0,
         progress,
     };
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    if !is_http_or_https(url) {
         let local = rf_win::drives::validate_local_disk_path(url)?;
-        let mut reader = std::fs::File::open(&local).map_err(|e| format!("{url}: {e}"))?;
+        let mut reader =
+            rf_core::sec::open_regular_read_nofollow(&local).map_err(|e| format!("{url}: {e}"))?;
         let mut buf = vec![0u8; 256 * 1024];
         loop {
             if cancelled() {
@@ -875,10 +1065,11 @@ fn download_within(
             sink.take(&buf[..n])?;
         }
     } else {
+        let url_trimmed = url.trim();
         let mut dry = 0u32;
         while total == 0 || sink.done < total {
             let before = sink.done;
-            let why = match fetch(url, &mut sink, body_limit, cancelled)? {
+            let why = match fetch(url_trimmed, &mut sink, body_limit, cancelled)? {
                 Got::All if total == 0 || sink.done >= total => break,
                 Got::All => "the connection closed before the file was complete".to_string(),
                 Got::Cut(e) => e,
@@ -898,16 +1089,114 @@ fn download_within(
             );
         }
     }
-    Ok(sink
-        .hash
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    sink.out.flush().map_err(|e| e.to_string())?;
+    sink.out.sync_all().map_err(|e| e.to_string())?;
+    Ok(sink.hash.finalize().into())
 }
 
-/// Installs (or updates to) `info`'s version for this machine: download, SHA-256 check, unpack beside any older version, switch
-/// `installed.json`, remove the older versions. Blocking.
+/// Downloads `url` into a fresh unpredictable `create_new(true)` temporary file in `dir`,
+/// returning `(temp_path, sha256_bytes)`. Removes the temp file automatically on any error.
+fn create_unique_zip_temp_file(
+    dir: &Path,
+    prefix: &str,
+) -> std::io::Result<(std::fs::File, PathBuf)> {
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let nonce = rf_core::sec::next_entropy_u64();
+        let candidate = dir.join(format!(".{prefix}.{pid}.{nonce:016x}.zip"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => return Ok((f, candidate)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary zip file after 32 attempts",
+    ))
+}
+
+pub(crate) fn download_to_unique_temp(
+    dir: &Path,
+    prefix: &str,
+    url: &str,
+    total: u64,
+    progress: &dyn Fn(u64),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(PathBuf, [u8; 32]), String> {
+    let (file, tmp_path) =
+        create_unique_zip_temp_file(dir, prefix).map_err(|e| e.to_string())?;
+    match download_into_file(BODY_LIMIT, url, file, total, progress, cancelled) {
+        Ok(digest) => Ok((tmp_path, digest)),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
+}
+
+/// The bytes of `url` (a URL, or for testing a file path) into `to`, with the bytes so far told to `progress`; the SHA-256 of what
+/// was written. `total` is the size the list names (0: not known).
+///
+/// Writes to a unique `create_new(true)` temporary file in `to`'s parent directory, syncs, refuses
+/// symlinks/reparse points at `to`, and atomically renames into place.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn download(
+    url: &str,
+    to: &Path,
+    total: u64,
+    progress: &dyn Fn(u64),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    download_within(BODY_LIMIT, url, to, total, progress, cancelled)
+}
+
+/// [`download`] with the time one request may take (the tests use a short one).
+#[cfg_attr(not(test), allow(dead_code))]
+fn download_within(
+    body_limit: std::time::Duration,
+    url: &str,
+    to: &Path,
+    total: u64,
+    progress: &dyn Fn(u64),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    ensure_not_symlink_or_reparse(to, "download destination")?;
+    let parent = to
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let prefix = to.file_name().and_then(|n| n.to_str()).unwrap_or("dl");
+    let (out, tmp_path) =
+        rf_core::sec::create_unique_temp_file(parent, prefix).map_err(|e| format!("{}: {e}", to.display()))?;
+    let digest = match download_into_file(body_limit, url, out, total, progress, cancelled) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+    if let Err(e) = ensure_not_symlink_or_reparse(to, "download destination") {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, to) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("{}: {e}", to.display()));
+    }
+    let _ = rf_core::sec::sync_parent_dir(to);
+    Ok(rf_core::sec::encode_hex_lower(&digest))
+}
+
+/// Installs (or updates to) `info`'s version for this machine: download, constant-time SHA-256 check,
+/// unpack beside any older version, atomically switch `installed.json`, remove the older versions. Blocking.
 pub fn install(
     info: &AddonInfo,
     progress: &dyn Fn(u64, u64),
@@ -916,7 +1205,7 @@ pub fn install(
     let file = info
         .file()
         .ok_or_else(|| format!("no {} build of {}", arch(), info.name))?;
-    if file.url.starts_with("http://") || file.url.starts_with("https://") {
+    if is_remote_uri_scheme(&file.url) {
         return Err(
             "Remote executable add-on downloads are disabled in RustyFiles CE for security.".into(),
         );
@@ -927,57 +1216,97 @@ pub fn install(
             info.version
         ));
     }
+    let Some(expected_sha) = rf_core::sec::decode_sha256_hex(&file.sha256) else {
+        return Err("the list carries an invalid SHA-256 digest: it was not installed".into());
+    };
     let dir = dir_of(&info.id).ok_or("no folder for add-ons")?;
+    ensure_not_symlink_or_reparse(&dir, "add-on folder")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let zip = dir.join(".download.zip");
+    ensure_plain_dir_nofollow(&dir, "add-on folder")?;
+
     let total = file.size;
-    let got = download(&file.url, &zip, total, &|n| progress(n, total), cancelled);
-    let sha = match got {
-        Ok(s) => s,
+    let (zip, sha_bytes) = match download_to_unique_temp(
+        &dir,
+        "addon-zip",
+        &file.url,
+        total,
+        &|n| progress(n, total),
+        cancelled,
+    ) {
+        Ok(res) => res,
         Err(e) => {
-            let _ = std::fs::remove_file(&zip);
             // (nothing of an add-on that never arrived stays behind: an empty folder looked like a half install, issue 1042.
             // `remove_dir` takes an empty folder only, so an installed version is safe)
             let _ = std::fs::remove_dir(&dir);
             return Err(e);
         }
     };
-    if !sha.eq_ignore_ascii_case(file.sha256.trim()) {
+    if !rf_core::sec::ct_eq_bytes(&sha_bytes, &expected_sha) {
         let _ = std::fs::remove_file(&zip);
         return Err("the download is not the file the list names (its SHA-256 differs): it was not installed".into());
     }
-    let staging = dir.join(format!(".{}.tmp", info.version));
-    let _ = std::fs::remove_dir_all(&staging);
+    let staging = match create_unique_staging_dir(&dir, &info.version) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_file(&zip);
+            return Err(e);
+        }
+    };
     let unpacked = rf_archive::extract(&zip, &staging, &mut |_| {}, cancelled);
     let _ = std::fs::remove_file(&zip);
     if let Err(e) = unpacked {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e.to_string());
     }
+    if let Err(e) = ensure_tree_contains_no_symlinks(&staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
     let exe = format!("{}.exe", info.id);
-    if !staging.join(&exe).is_file() {
+    if !is_safe_exe_name(&exe)
+        || !std::fs::symlink_metadata(staging.join(&exe))
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+    {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(format!("{exe} is not in the zip"));
     }
     let target = dir.join(&info.version);
-    let _ = std::fs::remove_dir_all(&target);
-    std::fs::rename(&staging, &target).map_err(|e| e.to_string())?;
+    ensure_not_symlink_or_reparse(&target, "add-on version target").inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&staging);
+    })?;
+    if std::fs::symlink_metadata(&target).is_ok() {
+        ensure_tree_contains_no_symlinks(&target).inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&staging);
+        })?;
+        let _ = std::fs::remove_dir_all(&target);
+    }
+    std::fs::rename(&staging, &target).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&staging);
+        e.to_string()
+    })?;
+    let _ = rf_core::sec::sync_parent_dir(&target);
     let now = Installed {
         version: info.version.clone(),
         exe,
     };
-    std::fs::write(
-        dir.join(INSTALLED),
-        serde_json::to_vec_pretty(&now).unwrap_or_default(),
+    rf_core::sec::atomic_write_bytes_nofollow(
+        &dir.join(INSTALLED),
+        &serde_json::to_vec_pretty(&now).unwrap_or_default(),
     )
     .map_err(|e| e.to_string())?;
     // the older versions (one still running keeps its files until it ends: what cannot be removed now is left)
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
+            let p = e.path();
             // (the browser extension's folder is no version: it stays where the browser knows it)
-            if e.path().is_dir() && n != info.version && n != EXTENSION_DIR && !n.starts_with('.') {
-                let _ = std::fs::remove_dir_all(e.path());
+            if n != info.version
+                && n != EXTENSION_DIR
+                && !n.starts_with('.')
+                && ensure_plain_dir_nofollow(&p, "old addon version").is_ok()
+                && ensure_tree_contains_no_symlinks(&p).is_ok()
+            {
+                let _ = std::fs::remove_dir_all(&p);
             }
         }
     }
@@ -998,17 +1327,21 @@ pub fn install(
     Ok(now)
 }
 
-/// Removes `id` (its folder; its own data elsewhere stays).
+/// Removes `id` (its folder; its own data elsewhere stays), refusing symlinks/reparse points.
 pub fn remove(id: &str) -> Result<(), String> {
     let dir = dir_of(id).ok_or("no folder for add-ons")?;
     // (with its browser extension, which may still be in rustyfiles' own folder: see [`extension_dir`])
     if let Some(old) = old_root()
         .map(|r| r.join(id))
-        .filter(|o| *o != dir && o.is_dir())
+        .filter(|o| *o != dir && ensure_plain_dir_nofollow(o, "old addon dir").is_ok())
+        && ensure_tree_contains_no_symlinks(&old).is_ok()
     {
         let _ = std::fs::remove_dir_all(old);
     }
+    ensure_plain_dir_nofollow(&dir, "addon dir")?;
+    ensure_tree_contains_no_symlinks(&dir)?;
     let r = std::fs::remove_dir_all(&dir).map_err(|e| e.to_string());
+    let _ = rf_core::sec::sync_parent_dir(&dir);
     sync_start_entries();
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     r
@@ -1079,6 +1412,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_start_entry_follows_the_add_on_and_leaves_other_shortcuts_alone() {
         use std::path::Path;
@@ -1643,5 +1977,93 @@ mod tests {
         )
         .unwrap();
         assert!(old.addons[0].summary.is_none() && old.addons[0].screenshots.is_empty());
+    }
+
+    #[test]
+    fn redteam_addon_ids_versions_exes_and_remote_schemes_validated() {
+        for bad_id in ["", ".", "..", "../x", "a/b", r"a\b", "CON", "nul", "LPT1", "a\0b"] {
+            assert!(!super::is_safe_addon_id(bad_id), "must reject id {bad_id:?}");
+            assert!(super::extension_dir(bad_id).is_none());
+        }
+        for bad_ver in ["", ".", "..", "1..0", "CON", "NUL.1", "com1.2", "1.0/2"] {
+            assert!(!super::valid_version(bad_ver), "must reject version {bad_ver:?}");
+        }
+        for bad_exe in ["", ".", "..", "a..b", "a/b.exe", r"a\b.exe", "C:x.exe", "CON.exe", "x.exe ", "x.exe.", "x\0.exe"] {
+            assert!(!super::is_safe_exe_name(bad_exe), "must reject exe {bad_exe:?}");
+        }
+        for remote in [
+            "https://evil.example/a.zip",
+            "HTTPS://evil.example/a.zip",
+            "  HTTP://evil.example/a.zip",
+            "FILE://server/share/a.zip",
+            "smb://server/share/a.zip",
+        ] {
+            assert!(super::is_remote_uri_scheme(remote), "must block remote URI {remote:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redteam_unpack_extension_and_download_resist_symlink_clobber_and_bad_sha256() {
+        let base = scratch_file("redteam-ext");
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        let dir = base.join("addon");
+        let src = base.join("src");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, b"UNTOUCHED").unwrap();
+
+        std::fs::write(src.join("manifest.json"), r#"{"manifest_version":3,"version":"1.0.0"}"#).unwrap();
+        let zip = base.join("ext.zip");
+        rf_archive::compress(
+            &[src.join("manifest.json")],
+            &zip,
+            rf_archive::Format::Zip,
+            5,
+            &mut |_| {},
+            &|| false,
+        )
+        .unwrap();
+        let zip_bytes = std::fs::read(&zip).unwrap();
+        let good_sha = sha_of(&zip_bytes);
+
+        // 1. Pre-planted predictable `.extension.zip` symlink must NOT be followed or clobber victim.
+        let trap_zip = dir.join(".extension.zip");
+        std::os::unix::fs::symlink(&victim, &trap_zip).unwrap();
+        let ok_ref = FileRef {
+            url: zip.to_string_lossy().into_owned(),
+            sha256: good_sha.clone(),
+            size: zip_bytes.len() as u64,
+        };
+        assert!(unpack_extension(&dir, &ok_ref, &|| false).is_ok());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"UNTOUCHED");
+
+        // 2. Whitespace-padded or malformed SHA-256 must be rejected.
+        for bad_sha in [String::new(), format!(" {good_sha}"), format!("{good_sha}\n"), "00".into()] {
+            let bad_ref = FileRef {
+                url: zip.to_string_lossy().into_owned(),
+                sha256: bad_sha,
+                size: zip_bytes.len() as u64,
+            };
+            assert!(unpack_extension(&dir, &bad_ref, &|| false).is_err());
+        }
+
+        // 3. Symlinked destination for `download()` must be refused without clobbering victim.
+        let dl_link = base.join("dl-link.zip");
+        std::os::unix::fs::symlink(&victim, &dl_link).unwrap();
+        assert!(download(&zip.to_string_lossy(), &dl_link, 0, &|_| {}, &|| false).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"UNTOUCHED");
+
+        // 4. Symlinked extension target dir must be refused by unpack_extension.
+        std::fs::remove_dir_all(dir.join(EXTENSION_DIR)).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(EXTENSION_DIR)).unwrap();
+        assert!(unpack_extension(&dir, &ok_ref, &|| false).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"UNTOUCHED");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

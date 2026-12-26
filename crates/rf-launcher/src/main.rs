@@ -13,10 +13,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::ffi::OsStr;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, ExitCode, Stdio};
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
@@ -26,6 +30,7 @@ unsafe extern "system" {
 /// Whether the first argument requests a headless AegisFiles `--ce-*` CLI command
 /// (e.g. `--ce-doctor`, `--ce-mcp`, `--ce-verify-sha256=...`, `--ce-version`) that must run
 /// synchronously with inherited stdio and forward its exit code.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_ce_headless_arg(first: Option<&OsStr>) -> bool {
     first
         .and_then(OsStr::to_str)
@@ -35,6 +40,7 @@ fn is_ce_headless_arg(first: Option<&OsStr>) -> bool {
 /// Resolves the direct target executable for portable / Inno Setup layouts and synchronous
 /// `--ce-*` CLI pass-through: prefers `<root>\current\rustyfiles.exe`, then
 /// `<root>\current\<same-name>`, then sibling `rustyfiles.exe` (never self-exec).
+#[cfg(windows)]
 fn resolve_direct_target(me: &Path) -> Option<PathBuf> {
     let current_dir = me.parent().map(|d| d.join("current"));
     let current_rusty = current_dir.as_ref().map(|d| d.join("rustyfiles.exe"));
@@ -48,6 +54,7 @@ fn resolve_direct_target(me: &Path) -> Option<PathBuf> {
         .or_else(|| (sibling_rusty.is_file() && sibling_rusty != me).then_some(sibling_rusty))
 }
 
+#[cfg(windows)]
 fn main() -> ExitCode {
     unsafe {
         const EMPTY: [u16; 1] = [0];
@@ -105,6 +112,9 @@ fn main() -> ExitCode {
         Err(_) => ExitCode::FAILURE,
     }
 }
+
+#[cfg(not(windows))]
+fn main() {}
 
 #[cfg(test)]
 mod tests {

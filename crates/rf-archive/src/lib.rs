@@ -55,6 +55,8 @@ mod names;
 mod own;
 mod pardeflate;
 mod parwrite;
+#[cfg(unix)]
+pub(crate) mod posix_fs;
 mod rar;
 mod timeconv;
 pub mod tr;
@@ -261,8 +263,9 @@ pub(crate) fn current_approved_targets() -> Option<HashMap<PathBuf, (u32, u32, u
     JOB_APPROVED_TARGETS.with(|m| m.borrow().clone())
 }
 
-pub(crate) fn lookup_approved_target_id_in(
+pub(crate) fn lookup_approved_target_id_with(
     approved: Option<&HashMap<PathBuf, (u32, u32, u32)>>,
+    parent_dir: Option<&ConfinedDir>,
     wanted: &Path,
 ) -> Result<(Option<(u32, u32, u32)>, bool)> {
     let from_map = approved.and_then(|map| {
@@ -285,14 +288,23 @@ pub(crate) fn lookup_approved_target_id_in(
         None => {
             // Direct programmatic `extract_with` with `Taken::Replace` (no interactive approval map):
             // capture existing regular non-reparse file identity right before staging; refuse missing/dir/reparse.
-            let id = capture_regular_file_id(wanted)?;
+            let id = capture_regular_file_id_in(parent_dir, wanted)?;
             Ok((id, false))
         }
     }
 }
 
+pub(crate) fn lookup_approved_target_id_in(
+    parent_dir: Option<&ConfinedDir>,
+    wanted: &Path,
+) -> Result<(Option<(u32, u32, u32)>, bool)> {
+    JOB_APPROVED_TARGETS
+        .with(|m| lookup_approved_target_id_with(m.borrow().as_ref(), parent_dir, wanted))
+}
+
+#[allow(dead_code)]
 pub(crate) fn lookup_approved_target_id(wanted: &Path) -> Result<(Option<(u32, u32, u32)>, bool)> {
-    JOB_APPROVED_TARGETS.with(|m| lookup_approved_target_id_in(m.borrow().as_ref(), wanted))
+    lookup_approved_target_id_in(None, wanted)
 }
 
 static METADATA_WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -329,6 +341,7 @@ pub(crate) fn record_metadata_warning_to(target: Option<&WarningLog>, msg: Strin
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn record_metadata_warning(msg: String) {
     record_metadata_warning_to(None, msg);
 }
@@ -384,9 +397,52 @@ pub(crate) fn capture_regular_file_id(path: &Path) -> Result<Option<(u32, u32, u
     )))
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub(crate) fn capture_regular_file_id(path: &Path) -> Result<Option<(u32, u32, u32)>> {
+    match posix_fs::capture_regular_file_id(path) {
+        Ok(id) => Ok(id),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            anyhow::bail!(
+                "{}",
+                crate::tr::tr("Yazılamadı: {path}").replace("{path}", &path.display().to_string())
+            );
+        }
+        Err(e) => {
+            Err(anyhow::Error::new(e)
+                .context(format!("Cannot inspect target '{}'", path.display())))
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 pub(crate) fn capture_regular_file_id(_path: &Path) -> Result<Option<(u32, u32, u32)>> {
     Ok(None)
+}
+
+pub(crate) fn capture_regular_file_id_in(
+    parent_dir: Option<&ConfinedDir>,
+    path: &Path,
+) -> Result<Option<(u32, u32, u32)>> {
+    #[cfg(unix)]
+    if let Some(dir) = parent_dir
+        && let Some(leaf) = path.file_name()
+    {
+        return match posix_fs::capture_regular_file_id_in_dir(&dir.fd, path, leaf) {
+            Ok(id) => Ok(id),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                anyhow::bail!(
+                    "{}",
+                    crate::tr::tr("Yazılamadı: {path}")
+                        .replace("{path}", &path.display().to_string())
+                );
+            }
+            Err(e) => Err(anyhow::Error::new(e)
+                .context(format!("Cannot inspect target '{}'", path.display()))),
+        };
+    }
+    #[cfg(not(unix))]
+    let _ = parent_dir;
+    capture_regular_file_id(path)
 }
 
 #[cfg(windows)]
@@ -485,7 +541,7 @@ fn staging_rfpart_path(wanted: &Path, nonce: u64) -> PathBuf {
     ))
 }
 
-fn next_part_nonce() -> u64 {
+pub(crate) fn next_part_nonce() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NONCE: AtomicU64 = AtomicU64::new(1);
     let ts = SystemTime::now()
@@ -497,15 +553,32 @@ fn next_part_nonce() -> u64 {
 }
 
 /// Creates an exclusive hidden sibling `.<name>.<pid>.<nonce>.rfpart` file via `create_new(true)`.
-pub(crate) fn create_staging_rfpart(wanted: &Path) -> io::Result<(File, PathBuf)> {
+/// On Unix, when `parent_dir` is supplied, opens strictly inside the pinned directory fd (`openat`
+/// with `O_CREAT | O_EXCL | O_NOFOLLOW`) so intermediate-directory symlink swaps cannot escape.
+pub(crate) fn create_staging_rfpart_in(
+    parent_dir: Option<&ConfinedDir>,
+    wanted: &Path,
+) -> io::Result<(File, PathBuf)> {
     let mut part = staging_rfpart_path(wanted, next_part_nonce());
     let mut tries = 0u32;
     loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&part)
+        #[cfg(unix)]
+        let open_res = if let Some(dir) = parent_dir
+            && let Some(leaf) = part.file_name()
         {
+            posix_fs::create_new_nofollow_in_dir(&dir.fd, leaf)
+        } else {
+            posix_fs::create_new_nofollow(&part, None)
+        };
+        #[cfg(not(unix))]
+        let open_res = {
+            let _ = parent_dir;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part)
+        };
+        match open_res {
             Ok(f) => return Ok((f, part)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 64 => {
                 tries += 1;
@@ -516,12 +589,32 @@ pub(crate) fn create_staging_rfpart(wanted: &Path) -> io::Result<(File, PathBuf)
     }
 }
 
+#[allow(dead_code)]
+pub(crate) fn create_staging_rfpart(wanted: &Path) -> io::Result<(File, PathBuf)> {
+    create_staging_rfpart_in(None, wanted)
+}
+
+/// Removes a staged `.rfpart` file strictly inside `parent_dir` when pinned (on Unix), or by path.
+pub(crate) fn remove_staged_rfpart_in(parent_dir: Option<&ConfinedDir>, part: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = parent_dir
+        && let Some(leaf) = part.file_name()
+    {
+        let _ = posix_fs::unlinkat_in_dir(&dir.fd, leaf);
+        return;
+    }
+    #[cfg(not(unix))]
+    let _ = parent_dir;
+    let _ = fs::remove_file(part);
+}
+
 /// Commits a synced `.rfpart` staging file to `wanted`:
 /// - Writes NTFS `:Zone.Identifier:$DATA` when `zone` is present (recording explicit warning on failure).
 /// - When `over` is `true`, verifies target identity (`expected_id`) and type, clears `READONLY` only
-///   for replace, restores `READONLY` if replace fails, and calls `MOVEFILE_REPLACE_EXISTING`.
-/// - When `over` is `false`, uses non-replacing atomic `move_file_ex` retrying with numbered siblings
-///   so existing files are NEVER overwritten. Returns `Ok(renamed)`.
+///   for replace, restores `READONLY` if replace fails, and uses handle-bound replace-aside recovery.
+/// - When `over` is `false`, uses non-replacing atomic rename (dirfd-pinned `renameat2(RENAME_NOREPLACE)`
+///   when `parent_dir` is pinned on Unix) retrying with numbered siblings so existing files are NEVER
+///   overwritten, followed by parent-directory `fsync`. Returns `Ok(renamed)`.
 /// Removes `part` on any error.
 #[allow(dead_code)]
 pub(crate) fn commit_staged_rfpart_checked(
@@ -531,10 +624,34 @@ pub(crate) fn commit_staged_rfpart_checked(
     expected_id: Option<(u32, u32, u32)>,
     zone: Option<&[u8]>,
 ) -> Result<bool> {
-    commit_staged_rfpart_with_ctx(part, wanted, over, expected_id, zone, None, None)
+    commit_staged_rfpart_in(None, part, wanted, over, expected_id, zone, None, None)
 }
 
+#[allow(dead_code)]
 pub(crate) fn commit_staged_rfpart_with_ctx(
+    part: &Path,
+    wanted: &Path,
+    over: bool,
+    expected_id: Option<(u32, u32, u32)>,
+    zone: Option<&[u8]>,
+    recovery_dir: Option<&Path>,
+    warnings: Option<&WarningLog>,
+) -> Result<bool> {
+    commit_staged_rfpart_in(
+        None,
+        part,
+        wanted,
+        over,
+        expected_id,
+        zone,
+        recovery_dir,
+        warnings,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_staged_rfpart_in(
+    parent_dir: Option<&ConfinedDir>,
     part: &Path,
     wanted: &Path,
     over: bool,
@@ -549,13 +666,59 @@ pub(crate) fn commit_staged_rfpart_with_ctx(
         record_metadata_warning_to(warnings, warn);
     }
     let res = if over {
-        put_over_with_recovery(part, wanted, expected_id, recovery_dir, warnings).map(|_| false)
+        put_over_with_recovery_in(parent_dir, part, wanted, expected_id, recovery_dir, warnings)
+            .map(|_| false)
     } else {
+        #[cfg(unix)]
+        if let Some(dir) = parent_dir
+            && let (Some(part_leaf), Some(wanted_leaf_os)) = (part.file_name(), wanted.file_name())
+        {
+            let wanted_name = wanted_leaf_os.to_string_lossy().into_owned();
+            let (stem, ext) = split_name(&wanted_name);
+            let mut cand_leaf = wanted_leaf_os.to_os_string();
+            let mut attempts = 0u32;
+            let pinned_res = loop {
+                match posix_fs::renameat_noreplace_in_dir(&dir.fd, part_leaf, &cand_leaf) {
+                    Ok(()) => {
+                        let _ = dir.fd.sync_all();
+                        break Ok(cand_leaf.as_os_str() != wanted_leaf_os);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        attempts += 1;
+                        if attempts >= 1000 {
+                            break Err(anyhow::Error::new(e).context(
+                                crate::tr::tr("Dosya oluşturulamadı: {path}")
+                                    .replace("{path}", &wanted.display().to_string()),
+                            ));
+                        }
+                        cand_leaf =
+                            std::ffi::OsString::from(format!("{stem} ({}){ext}", attempts + 1));
+                    }
+                    Err(e) => {
+                        break Err(anyhow::Error::new(e).context(
+                            crate::tr::tr("Yazılamadı: {path}")
+                                .replace("{path}", &wanted.display().to_string()),
+                        ));
+                    }
+                }
+            };
+            if pinned_res.is_err() {
+                remove_staged_rfpart_in(parent_dir, part);
+            }
+            return pinned_res;
+        }
+        #[cfg(not(unix))]
+        let _ = parent_dir;
+
         let mut candidate = unique_path(wanted, true);
         let mut attempts = 0u32;
         loop {
             match move_file_ex(part, &candidate, false) {
-                Ok(()) => break Ok(candidate != wanted),
+                Ok(()) => {
+                    #[cfg(unix)]
+                    posix_fs::fsync_parent_dir(&candidate);
+                    break Ok(candidate != wanted);
+                }
                 Err(e)
                     if matches!(e.kind(), io::ErrorKind::AlreadyExists)
                         || matches!(e.raw_os_error(), Some(80 | 183)) =>
@@ -570,17 +733,12 @@ pub(crate) fn commit_staged_rfpart_with_ctx(
                     let next = unique_path(wanted, true);
                     if next == candidate {
                         let alt_parent = wanted.parent().unwrap_or_else(|| Path::new("."));
-                        let stem = wanted
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("file");
-                        let ext = wanted.extension().and_then(|s| s.to_str());
-                        candidate = match ext {
-                            Some(ex) if !ex.is_empty() => {
-                                alt_parent.join(format!("{stem} ({attempts}).{ex}"))
-                            }
-                            _ => alt_parent.join(format!("{stem} ({attempts})")),
-                        };
+                        let fname = wanted
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "file".to_string());
+                        let (stem, ext) = split_name(&fname);
+                        candidate = alt_parent.join(format!("{stem} ({}){ext}", attempts + 1));
                     } else {
                         candidate = next;
                     }
@@ -595,7 +753,7 @@ pub(crate) fn commit_staged_rfpart_with_ctx(
         }
     };
     if res.is_err() {
-        let _ = fs::remove_file(part);
+        remove_staged_rfpart_in(parent_dir, part);
     }
     res
 }
@@ -636,7 +794,16 @@ fn move_file_ex(from: &Path, to: &Path, replace_existing: bool) -> io::Result<()
         .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn move_file_ex(from: &Path, to: &Path, replace_existing: bool) -> io::Result<()> {
+    if !replace_existing {
+        posix_fs::rename_noreplace(from, to)
+    } else {
+        fs::rename(from, to)
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 fn move_file_ex(from: &Path, to: &Path, replace_existing: bool) -> io::Result<()> {
     if !replace_existing && fs::symlink_metadata(to).is_ok() {
         return Err(io::Error::new(
@@ -930,8 +1097,31 @@ fn kind_of(path: &Path) -> Option<Kind> {
     kind_of_name(&n)
 }
 
+/// Verifies `path` is a regular file (without blocking on FIFOs on Unix) before passing it to
+/// external archive readers such as `rarchive` that use blocking `File::open`.
+pub(crate) fn ensure_regular_archive_source(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        posix_fs::open_regular_nonblock_read(path).map(|_| ())
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing non-regular archive '{}'", path.display()),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Detects zip / 7z / rar by magic bytes.
 fn sniff_kind(path: &Path) -> Option<Kind> {
+    #[cfg(unix)]
+    let mut f = posix_fs::open_regular_nonblock_read(path).ok()?;
+    #[cfg(not(unix))]
     let mut f = File::open(path).ok()?;
     let mut b = [0u8; 6];
     f.read_exact(&mut b).ok()?;
@@ -1055,6 +1245,127 @@ pub(crate) fn unlinked(
     Ok(out)
 }
 
+/// Handle to a destination subdirectory pinned via `openat(..., O_DIRECTORY | O_NOFOLLOW)` on
+/// Unix so staging/commit operations stay bound to the verified real directory inode even if an
+/// attacker later swaps an intermediate directory component to a symlink.
+pub(crate) struct ConfinedDir {
+    #[cfg(unix)]
+    fd: File,
+}
+
+/// Creates `target_dir` strictly inside `dest`, refusing to follow any symlink/reparse directory
+/// at any component strictly below `dest` (using `mkdirat` + `openat(..., O_DIRECTORY | O_NOFOLLOW)`
+/// on Unix) and returning a pinned [`ConfinedDir`] handle. `dest` itself may be reached through a
+/// user-chosen symlink.
+pub(crate) fn create_dir_all_confined(dest: &Path, target_dir: &Path) -> io::Result<ConfinedDir> {
+    #[cfg(unix)]
+    {
+        posix_fs::create_dir_all_confined(dest, target_dir).map(|fd| ConfinedDir { fd })
+    }
+    #[cfg(not(unix))]
+    {
+        let rel = target_dir.strip_prefix(dest).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "path '{}' escapes destination '{}'",
+                    target_dir.display(),
+                    dest.display()
+                ),
+            )
+        })?;
+        if !dest.exists() {
+            fs::create_dir_all(dest)?;
+        }
+        let mut cur = dest.to_path_buf();
+        for comp in rel.components() {
+            let std::path::Component::Normal(seg) = comp else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsafe directory component in '{}'", target_dir.display()),
+                ));
+            };
+            cur.push(seg);
+            match fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&cur)?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing symlink or non-directory inside destination '{}'",
+                                cur.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(ConfinedDir {})
+    }
+}
+
+/// Verifies every directory component strictly inside `dest` down to `target_dir` is a real
+/// non-symlink directory, returning a pinned [`ConfinedDir`] handle.
+pub(crate) fn verify_confined_dir(dest: &Path, target_dir: &Path) -> io::Result<ConfinedDir> {
+    #[cfg(unix)]
+    {
+        posix_fs::verify_confined_dir(dest, target_dir).map(|fd| ConfinedDir { fd })
+    }
+    #[cfg(not(unix))]
+    {
+        let rel = target_dir.strip_prefix(dest).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "path '{}' escapes destination '{}'",
+                    target_dir.display(),
+                    dest.display()
+                ),
+            )
+        })?;
+        let mut cur = dest.to_path_buf();
+        for comp in rel.components() {
+            let std::path::Component::Normal(seg) = comp else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsafe directory component in '{}'", target_dir.display()),
+                ));
+            };
+            cur.push(seg);
+            let meta = fs::symlink_metadata(&cur)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symlink or non-directory inside destination '{}'",
+                        cur.display()
+                    ),
+                ));
+            }
+        }
+        Ok(ConfinedDir {})
+    }
+}
+
+/// Derives a traversal-safe, Windows-safe single path component from an archive's filename stem
+/// (e.g. `photos.tar.gz` -> `photos`, while hostile names like `...zip` whose stem is `..` or
+/// `CON.zip` fall back safely instead of escaping the destination directory).
+pub(crate) fn safe_archive_stem(name: &str) -> String {
+    let (stem, _) = split_name(name);
+    if stem.is_empty()
+        || stem == "."
+        || stem == ".."
+        || stem.contains(['/', '\\', '\0'])
+        || stem.trim_end_matches(['.', ' ']).is_empty()
+    {
+        return "Arşiv".to_string();
+    }
+    windows_safe(&legal_chars(stem))
+}
+
 /// Files' "Extract to <name>\" target: a folder next to the archive, named after it without the
 /// archive extension (`photos.tar.gz` -> `photos`), made unique (`photos (2)`) if it exists.
 pub fn smart_extract_dir(archive: &Path) -> PathBuf {
@@ -1062,26 +1373,38 @@ pub fn smart_extract_dir(archive: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let (stem, _) = split_name(&name);
-    let stem = if stem.is_empty() { "Arşiv" } else { stem };
+    let stem = safe_archive_stem(&name);
     let dir = archive.parent().unwrap_or(Path::new("")).join(stem);
     unique_path(&dir, false)
 }
 
 /// The one top-level name everything in the archive is under (`photos/a.jpg`, `photos/b/c.jpg`
 /// -> `photos`), when it is a folder. None for loose members, several top-level names, a
-/// single file, or an empty archive.
+/// single file, unsafe/traversal names, or an empty archive.
 pub fn single_root(entries: &[ArchiveEntry]) -> Option<String> {
     let mut root: Option<&str> = None;
     let mut is_dir = false;
     for e in entries {
-        let p = e.path.trim_matches(|c| c == '/' || c == '\\');
-        if p.is_empty() {
+        // Any hostile, absolute, UNC, NUL, drive-prefix, or traversal entry disqualifies unwrapping.
+        let Ok(sanitized) = sanitize(&e.path) else {
+            return None;
+        };
+        if sanitized.is_none() {
             continue;
         }
-        let (top, rest) = match p.find(['/', '\\']) {
-            Some(i) => (&p[..i], true),
-            None => (p, false),
+        let mut trimmed = e.path.trim_end_matches(|c| c == '/' || c == '\\');
+        while let Some(rest) = trimmed
+            .strip_prefix("./")
+            .or_else(|| trimmed.strip_prefix(".\\"))
+        {
+            trimmed = rest.trim_start_matches(|c| c == '/' || c == '\\');
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (top, rest) = match trimmed.find(['/', '\\']) {
+            Some(i) => (&trimmed[..i], true),
+            None => (trimmed, false),
         };
         match root {
             None => root = Some(top),
@@ -1099,13 +1422,19 @@ pub fn single_root(entries: &[ArchiveEntry]) -> Option<String> {
 /// after the archive.
 pub fn smart_dest(archive: &Path, into: &Path, entries: &[ArchiveEntry]) -> (PathBuf, PathBuf) {
     if let Some(root) = single_root(entries) {
-        return (into.to_path_buf(), into.join(windows_safe(&root)));
+        if let Ok(Some(safe_root)) = sanitize(&root)
+            && safe_root.components().count() == 1
+        {
+            return (into.to_path_buf(), into.join(safe_root));
+        }
     }
     let files = entries.iter().filter(|e| !e.is_dir).count();
     if files == 1
-        && entries
-            .iter()
-            .all(|e| !e.path.trim_matches('/').contains(['/', '\\']))
+        && entries.iter().all(|e| match sanitize(&e.path) {
+            Ok(Some(rel)) => rel.components().count() == 1,
+            Ok(None) => true,
+            Err(_) => false,
+        })
     {
         return (into.to_path_buf(), into.to_path_buf());
     }
@@ -1124,8 +1453,7 @@ fn own_dir(archive: &Path, into: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let (stem, _) = split_name(&name);
-    let stem = if stem.is_empty() { "Arşiv" } else { stem };
+    let stem = safe_archive_stem(&name);
     into.join(stem)
 }
 
@@ -1145,7 +1473,7 @@ fn windows_safe(comp: &str) -> String {
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
     ) || ((base.starts_with("COM") || base.starts_with("LPT"))
         && base.len() == 4
-        && matches!(base.as_bytes()[3], b'1'..=b'9'))
+        && matches!(base.as_bytes()[3], b'0'..=b'9'))
         || ((base.starts_with("COM") || base.starts_with("LPT"))
             && ["¹", "²", "³"].iter().any(|s| base[3..] == **s));
     if !reserved {
@@ -1183,15 +1511,30 @@ fn legal_chars(comp: &str) -> String {
 /// Validates an archive member name and turns it into a relative path. `Ok(None)` for names
 /// that denote the archive root (`./`, empty). Errors on anything that could escape the target.
 fn sanitize(name: &str) -> Result<Option<PathBuf>> {
+    if name.contains('\0') {
+        bail!(
+            crate::tr::tr("Güvensiz arşiv girdisi (yol geçişi): {name}").replace("{name}", name)
+        );
+    }
     let n = name.replace('\\', "/");
-    let bytes = n.as_bytes();
+    if n.starts_with('/') {
+        bail!(
+            crate::tr::tr("Güvensiz arşiv girdisi (mutlak yol): {name}").replace("{name}", name)
+        );
+    }
+    // Strip leading `./` / `.//` before checking for Windows drive-root prefixes (e.g. `./C:/evil`).
+    let mut stripped = n.as_str();
+    while let Some(rest) = stripped.strip_prefix("./") {
+        stripped = rest.trim_start_matches('/');
+    }
+    let bytes = stripped.as_bytes();
     let has_drive_root = bytes.len() >= 2
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes.len() == 2 || bytes[2] == b'/');
-    if n.starts_with('/') || has_drive_root {
+    if has_drive_root {
         bail!(
-            crate::tr::tr("Güvensiz arşiv girdisi (mutlak yol): {name}").replace("{name}", &name)
+            crate::tr::tr("Güvensiz arşiv girdisi (mutlak yol): {name}").replace("{name}", name)
         );
     }
     let mut out = PathBuf::new();
@@ -1201,15 +1544,25 @@ fn sanitize(name: &str) -> Result<Option<PathBuf>> {
         }
         if comp == ".." || comp.contains('\0') {
             bail!(
-                crate::tr::tr("Güvensiz arşiv girdisi (yol geçişi): {name}")
-                    .replace("{name}", &name)
+                crate::tr::tr("Güvensiz arşiv girdisi (yol geçişi): {name}").replace("{name}", name)
+            );
+        }
+        // Reject drive-relative traversal/dot components such as `C:../evil`, `C:..`, `C:.`.
+        let cb = comp.as_bytes();
+        if cb.len() >= 2
+            && cb[0].is_ascii_alphabetic()
+            && cb[1] == b':'
+            && comp[2..].trim_end_matches(['.', ' ']).is_empty()
+        {
+            bail!(
+                crate::tr::tr("Güvensiz arşiv girdisi (yol geçişi): {name}").replace("{name}", name)
             );
         }
         // Win32 strips trailing dots/spaces, so ".. " would resolve to "..".
         if comp.trim_end_matches(['.', ' ']).is_empty() {
             bail!(
                 crate::tr::tr("Güvensiz arşiv girdisi (geçersiz ad): {name}")
-                    .replace("{name}", &name)
+                    .replace("{name}", name)
             );
         }
         out.push(windows_safe(&legal_chars(comp)));
@@ -1396,6 +1749,9 @@ fn list_stored(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
         crate::tr::tr("Desteklenmeyen arşiv türü: {path}")
             .replace("{path}", &path.display().to_string())
     })?;
+    ensure_regular_archive_source(path).with_context(|| {
+        crate::tr::tr("Arşiv açılamadı: {path}").replace("{path}", &path.display().to_string())
+    })?;
     // opened once: each open reads the archive's whole directory
     let opened = match kind {
         Kind::Zip => rarchive::Archive::open(path).ok(),
@@ -1525,6 +1881,9 @@ pub fn needs_password(path: &Path) -> Result<bool> {
         crate::tr::tr("Desteklenmeyen arşiv türü: {path}")
             .replace("{path}", &path.display().to_string())
     })?;
+    ensure_regular_archive_source(path).with_context(|| {
+        crate::tr::tr("Arşiv açılamadı: {path}").replace("{path}", &path.display().to_string())
+    })?;
     let opened = if kind == Kind::Zip {
         own_zip(path, &Options::default())
     } else {
@@ -1626,10 +1985,15 @@ fn single_name(path: &Path) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let (stem, _) = split_name(&n);
-    if stem.is_empty() {
+    if stem.is_empty()
+        || stem == "."
+        || stem == ".."
+        || stem.contains(['/', '\\', '\0'])
+        || stem.trim_end_matches(['.', ' ']).is_empty()
+    {
         "çıktı".to_string()
     } else {
-        stem.to_string()
+        windows_safe(&legal_chars(stem))
     }
 }
 
@@ -1723,7 +2087,7 @@ impl<'a> Extractor<'a> {
             return Ok(());
         }
         let target = self.dest.join(self.unlinked(rel, true)?);
-        fs::create_dir_all(&target).with_context(|| {
+        create_dir_all_confined(self.dest, &target).with_context(|| {
             crate::tr::tr("Klasör oluşturulamadı: {path}")
                 .replace("{path}", &target.display().to_string())
         })?;
@@ -1759,17 +2123,19 @@ impl<'a> Extractor<'a> {
         }
         let at = self.dest.join(self.unlinked(rel, false)?);
         let (wanted, over) = self.only.settle(rel, at);
-        if let Some(parent) = wanted.parent() {
-            fs::create_dir_all(parent).with_context(|| {
+        let pinned_parent = match wanted.parent() {
+            Some(parent) => Some(create_dir_all_confined(self.dest, parent).with_context(|| {
                 crate::tr::tr("Klasör oluşturulamadı: {path}")
                     .replace("{path}", &parent.display().to_string())
-            })?;
-        }
+            })?),
+            None => None,
+        };
         // Always stage into an exclusive hidden sibling `.<name>.<pid>.<nonce>.rfpart` file first.
-        // Final commit uses MoveFileExW with MOVEFILE_REPLACE_EXISTING ONLY when Overwrite (`over`)
-        // was explicitly selected; otherwise non-replacing atomic rename protects existing targets.
+        // On Unix, staging and commit stay bound to `pinned_parent` (`openat` / `renameat2`) so an
+        // intermediate-directory symlink swap cannot escape `self.dest`.
         let expected_id = if over {
-            let (id, from_approval) = lookup_approved_target_id(&wanted)?;
+            let (id, from_approval) =
+                lookup_approved_target_id_in(pinned_parent.as_ref(), &wanted)?;
             if from_approval && id.is_none() {
                 anyhow::bail!(
                     "Approved destination '{}' is missing; replacement aborted",
@@ -1780,10 +2146,11 @@ impl<'a> Extractor<'a> {
         } else {
             None
         };
-        let (mut file, part) = create_staging_rfpart(&wanted).with_context(|| {
-            crate::tr::tr("Dosya oluşturulamadı: {path}")
-                .replace("{path}", &wanted.display().to_string())
-        })?;
+        let (mut file, part) = create_staging_rfpart_in(pinned_parent.as_ref(), &wanted)
+            .with_context(|| {
+                crate::tr::tr("Dosya oluşturulamadı: {path}")
+                    .replace("{path}", &wanted.display().to_string())
+            })?;
         let packed_len = ARCHIVE_PACKED_LEN.with(|c| c.get());
         let explicit_max = EXPLICIT_MAX.with(|c| c.get());
         self.emit(display, true);
@@ -1836,7 +2203,8 @@ impl<'a> Extractor<'a> {
         let rec_dir = current_recovery_dir();
         let job_warns = current_job_warnings();
         let commit = res.and_then(|n| {
-            commit_staged_rfpart_with_ctx(
+            commit_staged_rfpart_in(
+                pinned_parent.as_ref(),
                 &part,
                 &wanted,
                 over,
@@ -1858,7 +2226,7 @@ impl<'a> Extractor<'a> {
                 Ok(())
             }
             Err(e) => {
-                let _ = fs::remove_file(&part); // cleanup partial staging file; original target preserved
+                remove_staged_rfpart_in(pinned_parent.as_ref(), &part); // cleanup partial staging file; original target preserved
                 Err(e)
             }
         }
@@ -2367,34 +2735,68 @@ fn crc_line(fields: &[&str]) -> String {
 }
 
 fn read_crc_records(path: &Path) -> io::Result<(Vec<Vec<String>>, bool)> {
+    const MAX_REC_BYTES: u64 = 1024 * 1024;
+    #[cfg(unix)]
+    let bytes = {
+        let f = posix_fs::open_regular_nofollow_read(path)?;
+        let mut buf = Vec::new();
+        f.take(MAX_REC_BYTES + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_REC_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "recovery record exceeds maximum size",
+            ));
+        }
+        buf
+    };
     #[cfg(windows)]
     let bytes = {
-        use std::io::Read as _;
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_OPEN_REPARSE_POINT_RAW: u32 = 0x0020_0000;
-        const FILE_ATTRIBUTE_REPARSE_POINT_RAW: u32 = 0x0400;
-        let mut f = fs::OpenOptions::new()
+        let f = fs::OpenOptions::new()
             .read(true)
             .share_mode(1 | 2)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT_RAW)
             .open(path)?;
-        if (f.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_RAW) != 0 {
+        let meta = f.metadata()?;
+        if (meta.file_attributes() & REPARSE_POINT) != 0 || !meta.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("refusing reparse-point archive recovery record '{}'", path.display()),
+                format!(
+                    "refusing non-regular or reparse-point archive recovery record '{}'",
+                    path.display()
+                ),
+            ));
+        }
+        if meta.len() > MAX_REC_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "recovery record exceeds maximum size",
             ));
         }
         let mut buf = Vec::new();
-        f.read_to_end(&mut buf)?;
+        f.take(MAX_REC_BYTES + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_REC_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "recovery record exceeds maximum size",
+            ));
+        }
         buf
     };
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     let bytes = {
         let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
+        if is_reparse(&meta) || !meta.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("refusing symlink archive recovery record '{}'", path.display()),
+                format!("refusing non-regular recovery record '{}'", path.display()),
+            ));
+        }
+        if meta.len() > MAX_REC_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "recovery record exceeds maximum size",
             ));
         }
         fs::read(path)?
@@ -2450,39 +2852,64 @@ fn write_aside_recovery_record(
     part: &Path,
     part_id: (u32, u32, u32),
 ) -> io::Result<()> {
+    let w_s = wanted.to_string_lossy();
+    let a_s = aside.to_string_lossy();
+    let p_s = part.to_string_lossy();
+    if [tx_id, w_s.as_ref(), a_s.as_ref(), p_s.as_ref()]
+        .iter()
+        .any(|s| s.contains(['\t', '\n', '\r', '\0']))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "recovery record path contains forbidden control character",
+        ));
+    }
     if let Some(parent) = rec_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    #[cfg(unix)]
+    let mut f = posix_fs::create_new_nofollow(rec_path, Some(0o600))?;
+    #[cfg(not(unix))]
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(rec_path)?;
-    let w_s = wanted.to_string_lossy();
-    let a_s = aside.to_string_lossy();
-    let p_s = part.to_string_lossy();
     let id_s = fmt_id(approved_id);
     let pid_s = fmt_id(part_id);
     let attrs_s = orig_attrs.to_string();
-    f.write_all(crc_line(&["V", "1", tx_id]).as_bytes())?;
-    f.write_all(crc_line(&["R", &w_s, &a_s, &id_s, &attrs_s, &p_s, &pid_s]).as_bytes())?;
-    f.sync_all()
+    let write_res = (|| -> io::Result<()> {
+        f.write_all(crc_line(&["V", "1", tx_id]).as_bytes())?;
+        f.write_all(crc_line(&["R", &w_s, &a_s, &id_s, &attrs_s, &p_s, &pid_s]).as_bytes())?;
+        f.sync_all()
+    })();
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(rec_path);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    posix_fs::fsync_parent_dir(rec_path);
+    Ok(())
 }
 
 fn unique_aside_path(wanted: &Path) -> Result<(String, PathBuf)> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let parent = wanted.parent().unwrap_or_else(|| Path::new("."));
-    let base = wanted
+    let raw_base = wanted
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
+    let base = if raw_base.len() > 80 {
+        &raw_base[..raw_base.floor_char_boundary(80)]
+    } else {
+        raw_base
+    };
     let pid = std::process::id();
     for _ in 0..1024 {
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let ts = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let tx_id = format!("rfaside-{pid}-{ts:x}-{seq:x}");
-        let cand = parent.join(format!(".{base}.{pid}.{seq:x}.rfaside"));
+        let nonce = next_part_nonce();
+        let tx_id = format!("rfaside-{pid}-{nonce:x}-{seq:x}");
+        let cand = parent.join(format!(".{base}.{pid}.{nonce:x}.{seq:x}.rfaside"));
         if matches!(fs::symlink_metadata(&cand), Err(e) if e.kind() == io::ErrorKind::NotFound) {
             return Ok((tx_id, cand));
         }
@@ -2510,8 +2937,20 @@ pub(crate) fn put_over_with_recovery(
     recovery_dir: Option<&Path>,
     warnings: Option<&WarningLog>,
 ) -> Result<()> {
+    put_over_with_recovery_in(None, new, old, expected_id, recovery_dir, warnings)
+}
+
+pub(crate) fn put_over_with_recovery_in(
+    parent_dir: Option<&ConfinedDir>,
+    new: &Path,
+    old: &Path,
+    expected_id: Option<(u32, u32, u32)>,
+    recovery_dir: Option<&Path>,
+    warnings: Option<&WarningLog>,
+) -> Result<()> {
     #[cfg(windows)]
     {
+        let _ = parent_dir;
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
@@ -2774,9 +3213,313 @@ pub(crate) fn put_over_with_recovery(
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = (expected_id, recovery_dir, warnings);
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let same_parent_dir = if let Some(dir) = parent_dir
+            && new.parent() == old.parent()
+            && new.file_name().is_some()
+            && old.file_name().is_some()
+        {
+            Some(&dir.fd)
+        } else {
+            None
+        };
+        let open_in = |p: &Path| -> io::Result<File> {
+            if let Some(dfd) = same_parent_dir
+                && let Some(leaf) = p.file_name()
+            {
+                posix_fs::open_regular_nofollow_read_in_dir(dfd, p, leaf)
+            } else {
+                posix_fs::open_regular_nofollow_read(p)
+            }
+        };
+        let capture_in = |p: &Path| -> Option<(u32, u32, u32)> {
+            if let Some(dfd) = same_parent_dir
+                && let Some(leaf) = p.file_name()
+            {
+                posix_fs::capture_regular_file_id_in_dir(dfd, p, leaf)
+                    .ok()
+                    .flatten()
+            } else {
+                capture_regular_file_id(p).ok().flatten()
+            }
+        };
+        let rename_in = |from: &Path, to: &Path| -> io::Result<()> {
+            if let Some(dfd) = same_parent_dir
+                && let (Some(fl), Some(tl)) = (from.file_name(), to.file_name())
+            {
+                posix_fs::renameat_noreplace_in_dir(dfd, fl, tl)
+            } else {
+                posix_fs::rename_noreplace(from, to)
+            }
+        };
+        let unlink_in = |p: &Path| -> io::Result<()> {
+            if let Some(dfd) = same_parent_dir
+                && let Some(leaf) = p.file_name()
+            {
+                posix_fs::unlinkat_in_dir(dfd, leaf)
+            } else {
+                fs::remove_file(p)
+            }
+        };
+        let sync_target_dir = |p: &Path| {
+            if let Some(dfd) = same_parent_dir {
+                let _ = dfd.sync_all();
+            } else {
+                posix_fs::fsync_parent_dir(p);
+            }
+        };
+
+        // 1. Open staged replacement (`new`) without following symlinks and verify regular file.
+        let part_handle = open_in(new).with_context(|| {
+            format!(
+                "Cannot open staged replacement '{}' exclusively",
+                new.display()
+            )
+        })?;
+        let part_meta = part_handle.metadata().with_context(|| {
+            format!("Cannot inspect staged replacement '{}'", new.display())
+        })?;
+        let part_id = posix_fs::file_id_from_meta(&part_meta);
+
+        // 2. Open existing destination (`old`) without following symlinks and verify identity.
+        let orig_handle = match open_in(old) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if expected_id.is_some() {
+                    anyhow::bail!(
+                        "Approved destination '{}' disappeared before replacement; aborted",
+                        old.display()
+                    );
+                }
+                if capture_in(new) != Some(part_id) {
+                    anyhow::bail!(
+                        "Staged replacement '{}' changed identity before publish",
+                        new.display()
+                    );
+                }
+                rename_in(new, old).with_context(|| {
+                    crate::tr::tr("Yazılamadı: {path}")
+                        .replace("{path}", &old.display().to_string())
+                })?;
+                sync_target_dir(old);
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                anyhow::bail!(
+                    "{}",
+                    crate::tr::tr("Yazılamadı: {path}")
+                        .replace("{path}", &old.display().to_string())
+                );
+            }
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!(
+                    "Cannot lock overwrite target '{}' exclusively; original preserved",
+                    old.display()
+                )));
+            }
+        };
+
+        let orig_meta = orig_handle
+            .metadata()
+            .with_context(|| format!("Cannot inspect overwrite target '{}'", old.display()))?;
+        let actual_id = posix_fs::file_id_from_meta(&orig_meta);
+        let Some(exp) = expected_id else {
+            anyhow::bail!(
+                "Refusing unapproved overwrite of existing file '{}' without verified target identity; original preserved",
+                old.display()
+            );
+        };
+        if actual_id != exp {
+            anyhow::bail!(
+                "Overwrite target '{}' changed identity before commit; original preserved",
+                old.display()
+            );
+        }
+        let orig_mode = orig_meta.mode() & 0o7777;
+
+        // 3. Allocate unique collision-safe `.rfaside` path and persist durable recovery record
+        //    BEFORE clearing readonly bits or moving the original aside.
+        let (tx_id, aside_path) = unique_aside_path(old)?;
+        let rec_path = match recovery_dir {
+            Some(rd) => rd.join(format!("{tx_id}.rfaside.rec")),
+            None => old
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!(".{tx_id}.rfaside.rec")),
+        };
+        write_aside_recovery_record(
+            &rec_path,
+            &tx_id,
+            old,
+            &aside_path,
+            actual_id,
+            orig_mode,
+            new,
+            part_id,
+        )
+        .with_context(|| {
+            format!(
+                "Cannot write durable archive replacement recovery record '{}'; original preserved",
+                rec_path.display()
+            )
+        })?;
+
+        // 4. Preserve original POSIX mode bits; temporarily allow owner-write if readonly so
+        //    permissions and rollback restoration match the handle-bound Windows contract.
+        let cleared_ro = (orig_mode & 0o222) == 0;
+        if cleared_ro {
+            if let Err(e) =
+                orig_handle.set_permissions(fs::Permissions::from_mode(orig_mode | 0o200))
+            {
+                let _ = fs::remove_file(&rec_path);
+                return Err(anyhow::Error::new(e).context(format!(
+                    "Cannot clear READONLY on '{}' for replacement; original preserved",
+                    old.display()
+                )));
+            }
+        }
+
+        // 5. Move approved original aside strictly non-replacing (`RENAME_NOREPLACE`).
+        if let Err(e) = rename_in(old, &aside_path) {
+            let mut restore_note = String::new();
+            if cleared_ro {
+                if let Err(ae) = inject_archive_fault(ArchiveReplaceFault::AttrRestoreFails)
+                    .and_then(|()| {
+                        orig_handle.set_permissions(fs::Permissions::from_mode(orig_mode))
+                    })
+                {
+                    let msg = format!(
+                        "Failed restoring original attributes ({orig_mode:#o}) on '{}': {ae}",
+                        old.display()
+                    );
+                    record_metadata_warning_to(warnings, msg.clone());
+                    restore_note = format!("; {msg}");
+                } else {
+                    let _ = fs::remove_file(&rec_path);
+                }
+            } else {
+                let _ = fs::remove_file(&rec_path);
+            }
+            anyhow::bail!(
+                "Failed staging original '{}' aside to '{}': {e}{restore_note}",
+                old.display(),
+                aside_path.display()
+            );
+        }
+
+        // Verify the file moved aside is indeed the pinned `actual_id` (defends against a swap race
+        // between opening `old` and `renameat2`).
+        if capture_in(&aside_path) != Some(actual_id) {
+            let rb = rename_in(&aside_path, old);
+            if cleared_ro {
+                let _ = orig_handle.set_permissions(fs::Permissions::from_mode(orig_mode));
+            }
+            if rb.is_ok() {
+                let _ = fs::remove_file(&rec_path);
+            }
+            anyhow::bail!(
+                "Overwrite target '{}' changed identity before commit; original preserved",
+                old.display()
+            );
+        }
+        sync_target_dir(&aside_path);
+
+        // Deterministic crash simulation hook right after moving original to `.rfaside`.
+        if let Err(e) = inject_archive_fault(ArchiveReplaceFault::AfterMoveAsideBeforePublish) {
+            anyhow::bail!(
+                "Simulated interruption after moving '{}' to '{}' (recovery record '{}'): {e}",
+                old.display(),
+                aside_path.display(),
+                rec_path.display()
+            );
+        }
+
+        // 6. Publish staged replacement strictly non-replacing (`RENAME_NOREPLACE`).
+        let pub_res = if capture_in(new) != Some(part_id) {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged replacement changed identity before publish",
+            ))
+        } else {
+            inject_archive_fault(ArchiveReplaceFault::PublishFails)
+                .and_then(|()| rename_in(new, old))
+        };
+        if let Err(pub_err) = pub_res {
+            // Roll the original back strictly non-replacing (NEVER overwrite an unrelated occupant!).
+            let rb_res = inject_archive_fault(ArchiveReplaceFault::RollbackFails)
+                .and_then(|()| rename_in(&aside_path, old));
+            let attr_res = if cleared_ro {
+                inject_archive_fault(ArchiveReplaceFault::AttrRestoreFails).and_then(|()| {
+                    orig_handle.set_permissions(fs::Permissions::from_mode(orig_mode))
+                })
+            } else {
+                Ok(())
+            };
+            if let Err(ref ae) = attr_res {
+                record_metadata_warning_to(
+                    warnings,
+                    format!(
+                        "Failed restoring original attributes ({orig_mode:#o}) on '{}': {ae}",
+                        old.display()
+                    ),
+                );
+            }
+            match (rb_res, attr_res) {
+                (Ok(()), Ok(())) => {
+                    sync_target_dir(old);
+                    let _ = fs::remove_file(&rec_path);
+                    posix_fs::fsync_parent_dir(&rec_path);
+                    anyhow::bail!(
+                        "Failed publishing replacement to '{}': {pub_err}; original restored intact",
+                        old.display()
+                    );
+                }
+                (Ok(()), Err(ae)) => {
+                    sync_target_dir(old);
+                    anyhow::bail!(
+                        "Replacement failed ({pub_err}) and original was restored to '{}', but restoring attributes failed ({ae}); recovery record retained at '{}'",
+                        old.display(),
+                        rec_path.display()
+                    );
+                }
+                (Err(rbe), _) => {
+                    anyhow::bail!(
+                        "Replacement failed ({pub_err}) and non-replacing rollback to '{}' was blocked ({rbe}); original preserved at '{}' and recovery record retained at '{}'",
+                        old.display(),
+                        aside_path.display(),
+                        rec_path.display()
+                    );
+                }
+            }
+        }
+        sync_target_dir(old);
+
+        // 7. Publication succeeded! Verify `aside_path` still matches `actual_id` before unlinking.
+        drop(orig_handle);
+        drop(part_handle);
+        if capture_in(&aside_path) == Some(actual_id) && unlink_in(&aside_path).is_ok() {
+            sync_target_dir(&aside_path);
+            let _ = fs::remove_file(&rec_path);
+            posix_fs::fsync_parent_dir(&rec_path);
+        } else {
+            record_metadata_warning_to(
+                warnings,
+                format!(
+                    "Published '{}' but could not remove superseded backup '{}'; recovery record retained at '{}'",
+                    old.display(),
+                    aside_path.display(),
+                    rec_path.display()
+                ),
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (parent_dir, expected_id, recovery_dir, warnings);
         if let Ok(meta) = fs::symlink_metadata(old)
             && (meta.is_dir() || meta.file_type().is_symlink())
         {
@@ -2813,19 +3556,23 @@ pub(crate) fn put_over(new: &Path, old: &Path) -> Result<()> {
 
 /// Lists pending `.rfaside.rec` archive replacement recovery records in `rec_dir`.
 pub fn list_pending_archive_replacements(rec_dir: &Path) -> Vec<PathBuf> {
-    let Ok(dir_meta) = fs::symlink_metadata(rec_dir) else {
+    #[cfg(unix)]
+    if posix_fs::open_dir_nofollow(rec_dir).is_err() {
         return Vec::new();
-    };
-    #[cfg(windows)]
+    }
+    #[cfg(not(unix))]
     {
-        use std::os::windows::fs::MetadataExt;
-        if (dir_meta.file_attributes() & 0x0400) != 0 || !dir_meta.is_dir() {
+        let Ok(dir_meta) = fs::symlink_metadata(rec_dir) else {
+            return Vec::new();
+        };
+        #[cfg(windows)]
+        if (dir_meta.file_attributes() & REPARSE_POINT) != 0 || !dir_meta.is_dir() {
             return Vec::new();
         }
-    }
-    #[cfg(not(windows))]
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return Vec::new();
+        #[cfg(not(windows))]
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Vec::new();
+        }
     }
     let Ok(rd) = fs::read_dir(rec_dir) else {
         return Vec::new();
@@ -2896,6 +3643,45 @@ pub fn recover_archive_replacements_in_dir(rec_dir: &Path) -> ArchiveRecoveryOut
             out.retained_records += 1;
             continue;
         };
+        let has_parent_dir = |p: &Path| {
+            p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        };
+        let aside_is_valid_sibling = wanted.file_name().is_some()
+            && !has_parent_dir(&wanted)
+            && !has_parent_dir(&aside)
+            && aside.parent() == wanted.parent()
+            && aside != wanted
+            && aside
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".rfaside"));
+        if !aside_is_valid_sibling {
+            out.errors.push(format!(
+                "archive recovery record '{}' has invalid/non-sibling aside path '{}'; retained",
+                rec_path.display(),
+                aside.display()
+            ));
+            out.retained_records += 1;
+            continue;
+        }
+        let part_is_valid_sibling = !has_parent_dir(&part)
+            && part.parent() == wanted.parent()
+            && part != wanted
+            && part != aside
+            && part
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".rfpart"));
+        if !part_is_valid_sibling {
+            out.errors.push(format!(
+                "archive recovery record '{}' has invalid/non-sibling part path '{}'; retained",
+                rec_path.display(),
+                part.display()
+            ));
+            out.retained_records += 1;
+            continue;
+        }
 
         #[cfg(windows)]
         {
@@ -2903,8 +3689,8 @@ pub fn recover_archive_replacements_in_dir(rec_dir: &Path) -> ArchiveRecoveryOut
             use std::os::windows::io::AsRawHandle;
             use windows::Win32::Foundation::HANDLE;
             use windows::Win32::Storage::FileSystem::{
-                BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
-                FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+                BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
             };
             const ACCESS: u32 = 0x0001_0000 | 0x0080 | 0x0100 | 0x0010_0000;
             let aside_state = fs::OpenOptions::new()
@@ -3055,7 +3841,10 @@ pub fn recover_archive_replacements_in_dir(rec_dir: &Path) -> ArchiveRecoveryOut
                         Ok(Some(wid)) if wid == part_id => {
                             // New replacement was already published before crash; safely dispose verified aside.
                             if (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY.0) != 0 {
-                                let cleared = info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY.0;
+                                let mut cleared = info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY.0;
+                                if cleared == 0 {
+                                    cleared = FILE_ATTRIBUTE_NORMAL.0;
+                                }
                                 if let Err(e) = set_handle_attrs_win32(&aside_file, cleared) {
                                     out.errors.push(format!(
                                         "failed clearing readonly on superseded aside '{}': {e}; record retained",
@@ -3100,7 +3889,152 @@ pub fn recover_archive_replacements_in_dir(rec_dir: &Path) -> ArchiveRecoveryOut
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let aside_state = posix_fs::open_regular_nofollow_read(&aside);
+            let wanted_id_res = capture_regular_file_id(&wanted);
+
+            match aside_state {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    match wanted_id_res {
+                        Ok(Some(wid)) if wid == approved_id || wid == part_id => {
+                            if capture_regular_file_id(&part).ok().flatten() == Some(part_id) {
+                                let _ = fs::remove_file(&part);
+                            }
+                            if fs::remove_file(&rec_path).is_err() {
+                                out.retained_records += 1;
+                            } else {
+                                posix_fs::fsync_parent_dir(&rec_path);
+                            }
+                        }
+                        _ => {
+                            out.conflicts += 1;
+                            out.errors.push(format!(
+                                "aside backup '{}' missing and destination '{}' state is ambiguous; record retained",
+                                aside.display(),
+                                wanted.display()
+                            ));
+                            out.retained_records += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    out.errors.push(format!(
+                        "cannot inspect aside backup '{}': {e}; record retained",
+                        aside.display()
+                    ));
+                    out.retained_records += 1;
+                }
+                Ok(aside_file) => {
+                    let aside_meta_ok = aside_file
+                        .metadata()
+                        .ok()
+                        .filter(|m| m.file_type().is_file())
+                        .is_some_and(|m| posix_fs::file_id_from_meta(&m) == approved_id);
+                    if !aside_meta_ok {
+                        out.conflicts += 1;
+                        out.errors.push(format!(
+                            "aside backup '{}' identity mismatch; preserved untouched",
+                            aside.display()
+                        ));
+                        out.retained_records += 1;
+                        continue;
+                    }
+                    match wanted_id_res {
+                        Ok(None) => {
+                            // `wanted` is absent: roll `aside` back non-replacing & restore mode!
+                            if let Err(e) =
+                                inject_archive_fault(ArchiveReplaceFault::DuringRecoveryMove)
+                                    .and_then(|()| posix_fs::rename_noreplace(&aside, &wanted))
+                            {
+                                out.errors.push(format!(
+                                    "failed restoring '{}' -> '{}': {e}; record retained",
+                                    aside.display(),
+                                    wanted.display()
+                                ));
+                                out.retained_records += 1;
+                                continue;
+                            }
+                            if let Err(e) = aside_file
+                                .set_permissions(fs::Permissions::from_mode(orig_attrs & 0o7777))
+                            {
+                                out.errors.push(format!(
+                                    "restored '{}' but failed restoring attributes ({orig_attrs:#o}): {e}",
+                                    wanted.display()
+                                ));
+                                out.retained_records += 1;
+                                continue;
+                            }
+                            posix_fs::fsync_parent_dir(&wanted);
+                            if capture_regular_file_id(&part).ok().flatten() == Some(part_id) {
+                                let _ = fs::remove_file(&part);
+                            }
+                            match fs::remove_file(&rec_path) {
+                                Ok(()) => {
+                                    posix_fs::fsync_parent_dir(&rec_path);
+                                    out.restored += 1;
+                                }
+                                Err(e) => {
+                                    out.errors.push(format!(
+                                        "failed removing '{}': {e}",
+                                        rec_path.display()
+                                    ));
+                                    out.retained_records += 1;
+                                }
+                            }
+                        }
+                        Ok(Some(wid)) if wid == part_id => {
+                            // New replacement was already published before crash; safely unlink verified aside.
+                            drop(aside_file);
+                            if capture_regular_file_id(&aside).ok().flatten() != Some(approved_id) {
+                                out.conflicts += 1;
+                                out.errors.push(format!(
+                                    "aside backup '{}' changed identity before disposal; record retained",
+                                    aside.display()
+                                ));
+                                out.retained_records += 1;
+                                continue;
+                            }
+                            if let Err(e) = fs::remove_file(&aside) {
+                                out.errors.push(format!(
+                                    "failed disposing superseded aside '{}': {e}; record retained",
+                                    aside.display()
+                                ));
+                                out.retained_records += 1;
+                                continue;
+                            }
+                            posix_fs::fsync_parent_dir(&aside);
+                            match fs::remove_file(&rec_path) {
+                                Ok(()) => {
+                                    posix_fs::fsync_parent_dir(&rec_path);
+                                    out.cleaned_superseded += 1;
+                                }
+                                Err(e) => {
+                                    out.errors.push(format!(
+                                        "failed removing '{}': {e}",
+                                        rec_path.display()
+                                    ));
+                                    out.retained_records += 1;
+                                }
+                            }
+                        }
+                        _ => {
+                            out.conflicts += 1;
+                            out.errors.push(format!(
+                                "destination '{}' is occupied by an unrelated file or unreadable; preserved both '{}' and '{}'",
+                                wanted.display(),
+                                wanted.display(),
+                                aside.display()
+                            ));
+                            out.retained_records += 1;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = (wanted, aside, approved_id, orig_attrs, part, part_id);
             out.retained_records += 1;
@@ -3123,20 +4057,23 @@ fn extract_aside(
         crate::tr::tr("Klasör oluşturulamadı: {path}")
             .replace("{path}", &into.display().to_string())
     })?;
-    let work = loop {
-        let stamp = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let w = into.join(format!(".rf-extract-{}-{stamp}", std::process::id()));
-        match fs::create_dir(&w) {
-            Ok(()) => break w,
-            // (another archive being extracted into the same folder at the same moment)
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    crate::tr::tr("Klasör oluşturulamadı: {path}")
-                        .replace("{path}", &w.display().to_string())
-                });
+    let work = {
+        let mut tries = 0u32;
+        loop {
+            let nonce = next_part_nonce();
+            let w = into.join(format!(".rf-extract-{}-{nonce:x}", std::process::id()));
+            match fs::create_dir(&w) {
+                Ok(()) => break w,
+                // (another archive being extracted into the same folder at the same moment)
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 1024 => {
+                    tries += 1;
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        crate::tr::tr("Klasör oluşturulamadı: {path}")
+                            .replace("{path}", &w.display().to_string())
+                    });
+                }
             }
         }
     };
@@ -3222,6 +4159,29 @@ fn children(dir: &Path) -> Result<Vec<(PathBuf, bool)>> {
     })
 }
 
+/// Moves an already-extracted file from a temporary work dir into a unique sibling `.rfpart` next
+/// to `dst` using atomic non-replacing rename so `.rfaside.rec` recovery records always reference
+/// a `.rfpart` sibling inside `dst.parent()`.
+fn move_to_sibling_rfpart(src: &Path, dst: &Path) -> Result<PathBuf> {
+    for _ in 0..64 {
+        let cand = staging_rfpart_path(dst, next_part_nonce());
+        match rename_new(src, &cand) {
+            Ok(()) => return Ok(cand),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(
+                    crate::tr::tr("Dosya oluşturulamadı: {path}")
+                        .replace("{path}", &dst.display().to_string()),
+                ));
+            }
+        }
+    }
+    anyhow::bail!(
+        "{}",
+        crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &dst.display().to_string())
+    )
+}
+
 /// Moves everything in `from` into `to` as an extraction does: folders merge, a taken name gets a free one unless `taken` (by the
 /// path in `to`) says otherwise, no link is followed.
 fn move_into(
@@ -3247,7 +4207,17 @@ fn move_into(
                     dst.display()
                 );
             };
-            put_over_with_recovery(&src, &dst, Some(approved_id), recovery_dir, warnings)?;
+            let staged_part = move_to_sibling_rfpart(&src, &dst)?;
+            if let Err(e) = put_over_with_recovery(
+                &staged_part,
+                &dst,
+                Some(approved_id),
+                recovery_dir,
+                warnings,
+            ) {
+                let _ = fs::remove_file(&staged_part);
+                return Err(e);
+            }
             dst
         } else if !is_dir {
             let dst = renamed_as(answer, dst);
@@ -3296,7 +4266,7 @@ fn place_dir(from: &Path, to: &Path, renamed: &mut u64) -> Result<PathBuf> {
 }
 
 /// Renames `from` to `to`, or to the first free name after it (`a (2).txt`) when that is taken; never over anything.
-fn rename_free(from: &Path, to: &Path, keep_ext: bool) -> io::Result<PathBuf> {
+pub(crate) fn rename_free(from: &Path, to: &Path, keep_ext: bool) -> io::Result<PathBuf> {
     let mut target = unique_path(to, keep_ext);
     loop {
         match rename_new(from, &target) {
@@ -3316,7 +4286,7 @@ fn rename_free(from: &Path, to: &Path, keep_ext: bool) -> io::Result<PathBuf> {
 
 /// `fs::rename`, failing with `AlreadyExists` where that would replace a file (on Windows it does).
 #[cfg(windows)]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
     use windows::core::PCWSTR;
@@ -3362,8 +4332,13 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(not(windows))]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+#[cfg(unix)]
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    posix_fs::rename_noreplace(from, to)
+}
+
+#[cfg(not(any(windows, unix)))]
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     if fs::symlink_metadata(to).is_ok() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
@@ -3384,6 +4359,16 @@ fn extract_zip(
         }
         return own::extract(a, dest, &Only::new(opts), progress, cancelled);
     }
+    extract_zip_fallback(archive, dest, opts, progress, cancelled)
+}
+
+fn extract_zip_fallback(
+    archive: &Path,
+    dest: &Path,
+    opts: &Options,
+    progress: &mut dyn FnMut(Progress),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ExtractStats> {
     let mut za = zip::ZipArchive::new(BufReader::new(open_source(archive)?))
         .context(crate::tr::tr("Zip dosyası okunamadı"))?;
     // Validate every name first so a hostile archive writes nothing at all.
@@ -3401,7 +4386,7 @@ fn extract_zip(
         if f.encrypted() && !f.is_dir() && first_encrypted.is_none() {
             first_encrypted = Some(i);
         }
-        total += f.size();
+        total = total.saturating_add(f.size());
     }
     let pw = opts.pw().map(|p| p.as_bytes());
     if let Some(i) = first_encrypted {
@@ -3424,7 +4409,15 @@ fn extract_zip(
             continue;
         };
         let encrypted = f.encrypted();
-        let r = if f.is_symlink() {
+        let is_unix_special = f.unix_mode().is_some_and(|m| {
+            let ft = m & 0o170_000;
+            ft != 0 && ft != 0o100_000 && ft != 0o040_000
+        });
+        let is_win_reparse = matches!(
+            f.system(),
+            zip::System::Dos | zip::System::WindowsNTFS | zip::System::VFAT
+        ) && (f.external_attributes() & REPARSE_POINT) != 0;
+        let r = if f.is_symlink() || is_unix_special || is_win_reparse {
             ex.stats.skipped += 1;
             Ok(())
         } else if f.is_dir() {
@@ -3449,6 +4442,9 @@ fn extract_zip(
 /// The archive through our own decoder when it can do all of it; password problems come
 /// back as [`PasswordError`] (archives with encrypted names need the password to open).
 fn own_archive(path: &Path, opts: &Options) -> Result<Option<rarchive::Archive>> {
+    ensure_regular_archive_source(path).with_context(|| {
+        crate::tr::tr("Arşiv açılamadı: {path}").replace("{path}", &path.display().to_string())
+    })?;
     match rarchive::Archive::open_with_password(path, opts.pw()) {
         Ok(a) if a.can_extract() => Ok(Some(a)),
         Err(e @ (rarchive::Error::NeedPassword | rarchive::Error::BadPassword)) => {
@@ -3476,6 +4472,7 @@ fn own_entries(a: &rarchive::Archive) -> Vec<ArchiveEntry> {
 /// The ZIP through our own decoder, when it can do all of it (split and spanned sets
 /// included; unsupported methods / encryption go through the zip crate).
 fn own_zip(path: &Path, opts: &Options) -> Option<rarchive::Archive> {
+    ensure_regular_archive_source(path).ok()?;
     rarchive::Archive::open_with_password(path, opts.pw())
         .ok()
         .filter(|a| a.can_extract())
@@ -3526,7 +4523,7 @@ fn extract_7z(
     for e in &reader.archive().files {
         sanitize(&e.name)?;
         if !e.is_directory {
-            total += e.size;
+            total = total.saturating_add(e.size);
         }
     }
     let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(opts));
@@ -3539,7 +4536,14 @@ fn extract_7z(
             let Some(rel) = sanitize(&e.name)? else {
                 return Ok(());
             };
-            if e.has_windows_attributes && e.windows_attributes & REPARSE_POINT != 0 {
+            let unix_file_type = (e.windows_attributes >> 16) & 0o170_000;
+            let is_unix_special = e.has_windows_attributes
+                && unix_file_type != 0
+                && unix_file_type != 0o100_000
+                && unix_file_type != 0o040_000;
+            if (e.has_windows_attributes && e.windows_attributes & REPARSE_POINT != 0)
+                || is_unix_special
+            {
                 ex.stats.skipped += 1;
             } else if e.is_directory {
                 ex.dir(&rel, &e.name)?;
@@ -3583,6 +4587,7 @@ fn extract_tar(
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter)?);
     // small files are written by a pool while the stream keeps decoding (see parwrite)
     let pw = parwrite::ParWriter::new_with_warnings(
+        dest.to_path_buf(),
         parwrite::threads(),
         current_zone_id(),
         current_job_warnings(),
@@ -3614,6 +4619,14 @@ fn extract_tar(
                 // (one that replaces a file is written below: the pool only writes new ones)
                 if size <= parwrite::SMALL && !ex.only.settle(&rel, PathBuf::new()).1 {
                     ex.check_cancel()?;
+                    if exceeds_stream_caps(
+                        ex.written_all.saturating_add(pooled).saturating_add(size),
+                        ex.max,
+                        packed_len,
+                        explicit_max,
+                    ) {
+                        return Err(too_big());
+                    }
                     let mut data = Vec::with_capacity(size as usize);
                     if let Err(err) = e.read_to_end(&mut data) {
                         ex.read_failed = true;
@@ -3636,11 +4649,18 @@ fn extract_tar(
                     }
                     pooled += data.len() as u64;
                     ex.emit(&name, false);
-                    pw.submit(dest.join(ex.unlinked(&rel, false)?), data, mt)?;
+                    let at = dest.join(ex.unlinked(&rel, false)?);
+                    let (wanted, _) = ex.only.settle(&rel, at);
+                    pw.submit(wanted, data, mt)?;
                 } else {
                     ex.file(&rel, &name, &mut e, mt)?;
                 }
-            } else if t.is_symlink() || t.is_hard_link() {
+            } else if t.is_symlink()
+                || t.is_hard_link()
+                || t.is_fifo()
+                || t.is_character_special()
+                || t.is_block_special()
+            {
                 sanitize(&name)?;
                 ex.stats.skipped += 1;
             }
@@ -3985,13 +5005,29 @@ pub fn compress_with(
         Ok(()) => {
             let (path, archive_bytes) = match part {
                 Part::One(file, _) => {
+                    let sync_res = file.sync_all();
                     drop(file);
+                    if let Err(e) = sync_res {
+                        let _ = fs::remove_file(&part_path);
+                        return Err(anyhow::Error::new(e).context(
+                            crate::tr::tr("Arşiv kaydedilemedi: {path}")
+                                .replace("{path}", &final_path.display().to_string()),
+                        ));
+                    }
                     let archive_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-                    fs::rename(&part_path, &final_path).with_context(|| {
-                        crate::tr::tr("Arşiv kaydedilemedi: {path}")
-                            .replace("{path}", &final_path.display().to_string())
-                    })?;
-                    (final_path.clone(), archive_bytes)
+                    let placed = match rename_free(&part_path, &final_path, true) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = fs::remove_file(&part_path);
+                            return Err(anyhow::Error::new(e).context(
+                                crate::tr::tr("Arşiv kaydedilemedi: {path}")
+                                    .replace("{path}", &final_path.display().to_string()),
+                            ));
+                        }
+                    };
+                    #[cfg(unix)]
+                    posix_fs::fsync_parent_dir(&placed);
+                    (placed, archive_bytes)
                 }
                 Part::Split(parts) => {
                     let archive_bytes = parts.len();
@@ -4052,7 +5088,11 @@ fn unique_split_path(p: &Path) -> PathBuf {
 fn feed<'a, 'b>(item: &Item, ctx: &'a mut CompressCtx<'b>) -> Result<Feed<'a, 'b>> {
     ctx.current = item.name.clone();
     ctx.emit(true);
-    let file = File::open(&item.path).with_context(|| {
+    #[cfg(unix)]
+    let open_res = posix_fs::open_regular_nofollow_read(&item.path);
+    #[cfg(not(unix))]
+    let open_res = File::open(&item.path);
+    let file = open_res.with_context(|| {
         crate::tr::tr("Dosya açılamadı: {path}").replace("{path}", &item.path.display().to_string())
     })?;
     Ok(Feed { file, ctx })
@@ -4207,7 +5247,11 @@ impl Read for LazySource<'_, '_> {
             }
         }
         if self.file.is_none() {
-            let f = File::open(&self.path).map_err(|e| {
+            #[cfg(unix)]
+            let open_res = posix_fs::open_regular_nofollow_read(&self.path);
+            #[cfg(not(unix))]
+            let open_res = File::open(&self.path);
+            let f = open_res.map_err(|e| {
                 io::Error::new(
                     e.kind(),
                     crate::tr::tr("Dosya açılamadı: {path}: {error}")
@@ -4274,10 +5318,17 @@ const SOLID_BLOCK: u64 = 1 << 30;
 /// anything at the name fails instead of following it.
 pub(crate) fn create_part(part: &Path) -> std::io::Result<File> {
     let _ = fs::remove_file(part);
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(part)
+    #[cfg(unix)]
+    {
+        posix_fs::create_new_nofollow(part, None)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(part)
+    }
 }
 
 /// What [`compress_with`] writes an archive into before it gets its name: its `.part` file, or the parts it is split into.
@@ -4423,19 +5474,30 @@ fn tar_put<W: Write>(tb: &mut tar::Builder<W>, item: &Item, ctx: &mut CompressCt
         ctx.was_cancelled = true;
         bail!("iptal");
     }
-    let meta = fs::metadata(&item.path).with_context(|| {
-        crate::tr::tr("Okunamadı: {path}").replace("{path}", &item.path.display().to_string())
-    })?;
     let mut h = tar::Header::new_gnu();
-    h.set_metadata(&meta);
     if item.is_dir {
+        let meta = fs::symlink_metadata(&item.path).with_context(|| {
+            crate::tr::tr("Okunamadı: {path}").replace("{path}", &item.path.display().to_string())
+        })?;
+        if is_reparse(&meta) || !meta.is_dir() {
+            bail!(
+                "{}",
+                crate::tr::tr("Okunamadı: {path}")
+                    .replace("{path}", &item.path.display().to_string())
+            );
+        }
+        h.set_metadata(&meta);
         h.set_entry_type(tar::EntryType::Directory);
         h.set_size(0);
         tb.append_data(&mut h, format!("{}/", item.name), io::empty())?;
     } else {
-        h.set_entry_type(tar::EntryType::Regular);
-        h.set_size(item.size);
         let src = feed(item, ctx)?;
+        let meta = src.file.metadata().with_context(|| {
+            crate::tr::tr("Okunamadı: {path}").replace("{path}", &item.path.display().to_string())
+        })?;
+        h.set_metadata(&meta);
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(meta.len());
         tb.append_data(&mut h, &item.name, BufReader::with_capacity(CHUNK, src))
             .with_context(|| format!("Eklenemedi: {}", item.path.display()))?;
     }
@@ -7788,6 +8850,96 @@ mod a09_v3_tests {
             set_attrs(&orig, ARCHIVE);
         }
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+            let orig = root.join("secret_ro_unix.txt");
+            fs::write(&orig, b"ORIGINAL-RO-UNIX").unwrap();
+            fs::set_permissions(&orig, fs::Permissions::from_mode(0o440)).unwrap();
+            let orig_id = capture_regular_file_id(&orig).unwrap().unwrap();
+            let part = root.join(".secret.rfpart");
+            fs::write(&part, b"NEW-CONTENT").unwrap();
+            let warns: WarningLog = Default::default();
+
+            // 1. Publication failure rolls back byte-identical original AND preserves exact POSIX mode 0o440!
+            set_fault(Some(Box::new(|pt| {
+                if pt == ArchiveReplaceFault::PublishFails {
+                    Err(io::Error::other("injected publish failure"))
+                } else {
+                    Ok(())
+                }
+            })));
+            let err = put_over_with_recovery(&part, &orig, Some(orig_id), Some(&rec), Some(&warns))
+                .unwrap_err();
+            set_fault(None);
+            assert!(err.to_string().contains("original restored"), "{err}");
+            assert_eq!(fs::read(&orig).unwrap(), b"ORIGINAL-RO-UNIX");
+            assert_eq!(
+                fs::metadata(&orig).unwrap().mode() & 0o7777,
+                0o440,
+                "POSIX readonly mode bits must be restored intact"
+            );
+            assert!(
+                list_pending_archive_replacements(&rec).is_empty(),
+                "clean rollback removes .rfaside.rec"
+            );
+
+            // 2. AttrRestoreFails surfaces explicit warning/error and keeps recovery record.
+            set_fault(Some(Box::new(|pt| {
+                if pt == ArchiveReplaceFault::PublishFails
+                    || pt == ArchiveReplaceFault::AttrRestoreFails
+                {
+                    Err(io::Error::other("injected fault"))
+                } else {
+                    Ok(())
+                }
+            })));
+            let err2 =
+                put_over_with_recovery(&part, &orig, Some(orig_id), Some(&rec), Some(&warns))
+                    .unwrap_err();
+            set_fault(None);
+            assert!(err2.to_string().contains("restoring attributes"), "{err2}");
+            assert!(!warns.lock().unwrap().is_empty());
+            for r in list_pending_archive_replacements(&rec) {
+                let _ = fs::remove_file(r);
+            }
+            fs::set_permissions(&orig, fs::Permissions::from_mode(0o440)).unwrap();
+
+            // 3. Simulated crash after moving original to `.rfaside` -> idempotent recovery restores!
+            let orig_id2 = capture_regular_file_id(&orig).unwrap().unwrap();
+            set_fault(Some(Box::new(|pt| {
+                if pt == ArchiveReplaceFault::AfterMoveAsideBeforePublish {
+                    Err(io::Error::other("simulated power loss"))
+                } else {
+                    Ok(())
+                }
+            })));
+            assert!(
+                put_over_with_recovery(&part, &orig, Some(orig_id2), Some(&rec), Some(&warns))
+                    .is_err()
+            );
+            set_fault(None);
+            assert!(!orig.exists());
+            assert_eq!(list_pending_archive_replacements(&rec).len(), 1);
+            // Unrelated occupant during recovery -> BOTH preserved!
+            fs::write(&orig, b"UNRELATED-RACER").unwrap();
+            let rec_conf = recover_archive_replacements_in_dir(&rec);
+            assert_eq!(rec_conf.conflicts, 1);
+            assert_eq!(rec_conf.retained_records, 1);
+            assert_eq!(fs::read(&orig).unwrap(), b"UNRELATED-RACER");
+            // Remove unrelated racer -> recovery restores original + exact 0o440 mode, repeat is no-op!
+            fs::remove_file(&orig).unwrap();
+            let rec_ok = recover_archive_replacements_in_dir(&rec);
+            assert_eq!(rec_ok.restored, 1, "{rec_ok:?}");
+            assert_eq!(fs::read(&orig).unwrap(), b"ORIGINAL-RO-UNIX");
+            assert_eq!(fs::metadata(&orig).unwrap().mode() & 0o7777, 0o440);
+            let rec_noop = recover_archive_replacements_in_dir(&rec);
+            assert_eq!(rec_noop.restored, 0);
+            assert_eq!(rec_noop.retained_records, 0);
+            fs::set_permissions(&orig, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
         // 4. Disappeared target after approval MUST fail!
         let vanished = root.join("vanished.txt");
         let vp = root.join(".v.rfpart");
@@ -7811,5 +8963,823 @@ mod a09_v3_tests {
         assert_eq!(w2.lock().unwrap().as_slice(), ["JOB2-ADS-FAIL"]);
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod redteam_tests {
+    use super::*;
+
+    fn rt_tmp(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let d = std::env::temp_dir().join("rf-archive-tests").join(format!(
+            "redteam-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn redteam_path_traversal_all_vectors_and_extractors() {
+        // 1. Every hostile escape vector must be rejected by `sanitize()`.
+        for hostile in [
+            "../evil.txt",
+            "..\\evil.txt",
+            "foo/..\\bar",
+            "foo\\../bar",
+            "/etc/passwd",
+            "\\windows\\win.ini",
+            "C:\\evil.txt",
+            "C:/evil.txt",
+            "C:",
+            "./C:/evil.txt",
+            "./C:\\evil.txt",
+            ".//./C:/evil.txt",
+            "C:..",
+            "C:../evil.txt",
+            "C:..\\evil.txt",
+            "C:.",
+            "C:./evil.txt",
+            "\\\\server\\share\\x.txt",
+            "\\\\?\\C:\\evil.txt",
+            "\\??\\C:\\evil.txt",
+            "a\0b.txt",
+            "dir/a\0b/c.txt",
+            "a/.. /b",
+            "a/.../b",
+            "a/   /b",
+        ] {
+            assert!(
+                sanitize(hostile).is_err(),
+                "expected sanitize() to reject hostile vector {hostile:?}"
+            );
+        }
+
+        // 2. Windows reserved devices (including COM0/LPT0, superscripts, space before dot) and ADS
+        //    are safely neutralized without leaving colons or bare device names.
+        for (input, forbidden_stem) in [
+            ("CON", "CON"),
+            ("PRN", "PRN"),
+            ("AUX", "AUX"),
+            ("NUL", "NUL"),
+            ("CON.txt", "CON"),
+            ("CON .txt", "CON"),
+            ("COM0", "COM0"),
+            ("COM1.bin", "COM1"),
+            ("COM9", "COM9"),
+            ("LPT0", "LPT0"),
+            ("LPT1.log", "LPT1"),
+            ("LPT9", "LPT9"),
+            ("COM¹", "COM¹"),
+            ("COM².txt", "COM²"),
+            ("COM³", "COM³"),
+            ("LPT¹", "LPT¹"),
+            ("LPT²", "LPT²"),
+            ("LPT³.dat", "LPT³"),
+        ] {
+            let clean = sanitize(input).unwrap().unwrap();
+            let s = clean.to_string_lossy();
+            let stem = s.split('.').next().unwrap().trim_end_matches(' ');
+            assert!(
+                !stem.eq_ignore_ascii_case(forbidden_stem),
+                "device name {input:?} was not neutralized: got {s:?}"
+            );
+        }
+        let ads = sanitize("file:stream").unwrap().unwrap();
+        assert!(!ads.to_string_lossy().contains(':'));
+        let drive_rel = sanitize("C:foo").unwrap().unwrap();
+        assert_eq!(drive_rel, PathBuf::from("C_foo"));
+
+        // 3. `single_root`, `smart_dest`, `safe_archive_stem`, `smart_extract_dir`, and `own_dir`
+        //    never escape parent directories on hostile archive names or entries.
+        let mk_entry = |p: &str| ArchiveEntry {
+            path: p.into(),
+            size: 1,
+            packed: 0,
+            is_dir: false,
+            modified_ms: 0,
+            encrypted: false,
+        };
+        assert_eq!(single_root(&[mk_entry("../evil/a.txt")]), None);
+        assert_eq!(single_root(&[mk_entry("C:/Windows/a.txt")]), None);
+        assert_eq!(single_root(&[mk_entry(".../a.txt")]), None);
+        assert_eq!(single_root(&[mk_entry("bad\0root/a.txt")]), None);
+
+        let base = rt_tmp("stem-escape");
+        let into = base.join("into");
+        fs::create_dir_all(&into).unwrap();
+        for bad_arch in ["...zip", "..zip", "....tar.gz", "CON.zip"] {
+            let arch_path = base.join(bad_arch);
+            let extract_dir = smart_extract_dir(&arch_path);
+            assert!(
+                extract_dir.starts_with(&base) && extract_dir != base,
+                "smart_extract_dir escaped for {bad_arch}: {}",
+                extract_dir.display()
+            );
+            let (_, smart_out) = smart_dest(&arch_path, &into, &[mk_entry("../evil/a.txt")]);
+            assert!(
+                smart_out.starts_with(&into) && smart_out != into,
+                "smart_dest escaped for {bad_arch}: {}",
+                smart_out.display()
+            );
+        }
+
+        // 4. End-to-end TAR-slip and 7z-slip extraction tests: nothing written outside `dest`.
+        let tar_slip = base.join("slip.tar");
+        {
+            let mut tb = tar::Builder::new(File::create(&tar_slip).unwrap());
+            let mut h = tar::Header::new_gnu();
+            let raw_name = b"../tar_pwned.txt";
+            h.as_old_mut().name[..raw_name.len()].copy_from_slice(raw_name);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_size(3);
+            h.set_mode(0o644);
+            h.set_cksum();
+            tb.append(&h, &b"pwn"[..]).unwrap();
+            tb.finish().unwrap();
+        }
+        let dest_tar = base.join("dest_tar");
+        assert!(extract(&tar_slip, &dest_tar, &mut |_| {}, &|| false).is_err());
+        assert!(!base.join("tar_pwned.txt").exists());
+
+        let sz_slip = base.join("slip.7z");
+        {
+            let mut sw = sevenz_rust2::ArchiveWriter::create(&sz_slip).unwrap();
+            sw.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("sub/../../7z_pwned.txt"),
+                Some(&b"pwn"[..]),
+            )
+            .unwrap();
+            sw.finish().unwrap();
+        }
+        let dest_7z = base.join("dest_7z");
+        assert!(extract(&sz_slip, &dest_7z, &mut |_| {}, &|| false).is_err());
+        assert!(!base.join("7z_pwned.txt").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redteam_two_stage_symlink_attack_zip_tar_7z() {
+        let base = rt_tmp("two-stage");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        // 1. Two-stage ZIP symlink attack: authentic Unix symlink `sub -> <outside>` then `sub/pwned.txt`.
+        let zip_path = base.join("twostage.zip");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            zw.add_symlink(
+                "sub",
+                outside.to_string_lossy(),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            let file_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o644);
+            zw.start_file("sub/pwned.txt", file_opts).unwrap();
+            zw.write_all(b"escaped?").unwrap();
+            zw.finish().unwrap();
+        }
+        let dest_zip = base.join("dest_zip");
+        let st_zip = extract(&zip_path, &dest_zip, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(st_zip.skipped, 1, "ZIP symlink member must be skipped");
+        assert!(!outside.join("pwned.txt").exists());
+        assert_eq!(
+            fs::read(dest_zip.join("sub").join("pwned.txt")).unwrap(),
+            b"escaped?"
+        );
+
+        // 2. Two-stage TAR symlink + hardlink + FIFO attack.
+        let tar_path = base.join("twostage.tar");
+        {
+            let mut tb = tar::Builder::new(File::create(&tar_path).unwrap());
+            let mut h_sym = tar::Header::new_gnu();
+            h_sym.set_entry_type(tar::EntryType::Symlink);
+            h_sym.set_size(0);
+            h_sym.set_mode(0o777);
+            tb.append_link(&mut h_sym, "sub", &outside).unwrap();
+
+            let mut h_hard = tar::Header::new_gnu();
+            h_hard.set_entry_type(tar::EntryType::Link);
+            h_hard.set_size(0);
+            h_hard.set_mode(0o644);
+            tb.append_link(&mut h_hard, "hard.txt", outside.join("victim.txt"))
+                .unwrap();
+
+            let mut h_fifo = tar::Header::new_gnu();
+            h_fifo.set_entry_type(tar::EntryType::Fifo);
+            h_fifo.set_size(0);
+            h_fifo.set_mode(0o644);
+            tb.append_data(&mut h_fifo, "pipe.fifo", io::empty())
+                .unwrap();
+
+            let mut h_file = tar::Header::new_gnu();
+            h_file.set_entry_type(tar::EntryType::Regular);
+            h_file.set_size(4);
+            h_file.set_mode(0o644);
+            tb.append_data(&mut h_file, "sub/pwned.txt", &b"safe"[..])
+                .unwrap();
+            tb.finish().unwrap();
+        }
+        let dest_tar = base.join("dest_tar");
+        let st_tar = extract(&tar_path, &dest_tar, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(st_tar.skipped, 3, "symlink + hardlink + FIFO must be skipped");
+        assert!(!outside.join("pwned.txt").exists());
+        assert!(!dest_tar.join("hard.txt").exists());
+        assert!(!dest_tar.join("pipe.fifo").exists());
+        assert_eq!(
+            fs::read(dest_tar.join("sub").join("pwned.txt")).unwrap(),
+            b"safe"
+        );
+
+        // 3. 7z POSIX symlink (S_IFLNK in upper 16 bits without Windows REPARSE_POINT) skipped!
+        let sz_path = base.join("posix_link.7z");
+        {
+            let mut sw = sevenz_rust2::ArchiveWriter::create(&sz_path).unwrap();
+            let mut link_entry = sevenz_rust2::ArchiveEntry::new_file("sub");
+            link_entry.has_windows_attributes = true;
+            link_entry.windows_attributes = (0o120_777u32 << 16) | 0x8000;
+            sw.push_archive_entry(link_entry, Some(outside.to_string_lossy().as_bytes()))
+                .unwrap();
+            sw.push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("sub/inside.txt"),
+                Some(&b"safe7z"[..]),
+            )
+            .unwrap();
+            sw.finish().unwrap();
+        }
+        let dest_7z = base.join("dest_7z");
+        let st_7z = extract(&sz_path, &dest_7z, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(st_7z.skipped, 1, "7z POSIX symlink must be skipped");
+        assert!(!outside.join("inside.txt").exists());
+        assert_eq!(
+            fs::read(dest_7z.join("sub").join("inside.txt")).unwrap(),
+            b"safe7z"
+        );
+
+        // 4. Direct confined directory creation rejects pre-existing intermediate symlink!
+        #[cfg(unix)]
+        {
+            let dest_conf = base.join("confined");
+            fs::create_dir_all(&dest_conf).unwrap();
+            std::os::unix::fs::symlink(&outside, dest_conf.join("hop")).unwrap();
+            assert!(
+                create_dir_all_confined(&dest_conf, &dest_conf.join("hop/nested")).is_err(),
+                "create_dir_all_confined MUST reject symlink hop inside dest"
+            );
+            assert!(!outside.join("nested").exists());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redteam_atomic_noreplace_race_and_special_targets() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Barrier};
+
+        let base = rt_tmp("atomic-unix");
+
+        // 1. Both native `rename_new` (SYS_renameat2) and `rename_noreplace_fallback` refuse
+        //    existing regular files, directories, live symlinks, and DANGLING symlinks.
+        let existing = base.join("existing.txt");
+        fs::write(&existing, b"KEEP").unwrap();
+        let existing_dir = base.join("existing_dir");
+        fs::create_dir_all(&existing_dir).unwrap();
+        let live_sym = base.join("live_sym");
+        std::os::unix::fs::symlink(&existing, &live_sym).unwrap();
+        let dangling_sym = base.join("dangling_sym");
+        std::os::unix::fs::symlink(base.join("does_not_exist"), &dangling_sym).unwrap();
+
+        for (label, fn_under_test) in [
+            ("rename_new", rename_new as fn(&Path, &Path) -> io::Result<()>),
+            ("fallback", posix_fs::rename_noreplace_fallback as fn(&Path, &Path) -> io::Result<()>),
+        ] {
+            for target in [&existing, &existing_dir, &live_sym, &dangling_sym] {
+                let src = base.join(format!("src-{label}.tmp"));
+                fs::write(&src, b"CLOBBER").unwrap();
+                let err = fn_under_test(&src, target).expect_err("must not overwrite");
+                assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::AlreadyExists,
+                    "{label} against {}: {err}",
+                    target.display()
+                );
+                assert!(src.exists(), "source must remain intact on EEXIST");
+                fs::remove_file(&src).unwrap();
+            }
+            assert_eq!(fs::read(&existing).unwrap(), b"KEEP");
+            assert!(fs::symlink_metadata(&dangling_sym).unwrap().file_type().is_symlink());
+            assert!(!base.join("does_not_exist").exists());
+        }
+
+        // 2. Concurrent race test: 16 threads race `rename_new` to the SAME target -> EXACTLY 1 wins!
+        let n_threads = 16usize;
+        let race_target = Arc::new(base.join("race_winner.txt"));
+        let barrier = Arc::new(Barrier::new(n_threads));
+        let mut handles = Vec::new();
+        for i in 0..n_threads {
+            let src = base.join(format!("racer-{i}.tmp"));
+            fs::write(&src, format!("racer-{i}")).unwrap();
+            let target = race_target.clone();
+            let bar = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                match rename_new(&src, &target) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        let _ = fs::remove_file(&src);
+                        false
+                    }
+                    Err(e) => panic!("unexpected rename_new error: {e}"),
+                }
+            }));
+        }
+        let winners: usize = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|&won| won)
+            .count();
+        assert_eq!(winners, 1, "atomic RENAME_NOREPLACE must yield exactly 1 winner");
+        assert!(race_target.exists());
+
+        // 3. `capture_regular_file_id` rejects symlinks (live & dangling), dirs, and FIFOs (non-blocking),
+        //    and inspects both 0o444 and 0o000 regular files cleanly.
+        assert!(capture_regular_file_id(&live_sym).is_err());
+        assert!(capture_regular_file_id(&dangling_sym).is_err());
+        assert!(capture_regular_file_id(&existing_dir).is_err());
+        assert_eq!(capture_regular_file_id(&base.join("absent.txt")).unwrap(), None);
+
+        let fifo = base.join("id.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            capture_regular_file_id(&fifo).is_err(),
+            "capture_regular_file_id must reject FIFO immediately without hanging"
+        );
+
+        let zero_mode = base.join("mode000.txt");
+        fs::write(&zero_mode, b"secret").unwrap();
+        fs::set_permissions(&zero_mode, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            capture_regular_file_id(&zero_mode).unwrap().is_some(),
+            "Linux O_PATH|O_NOFOLLOW should capture identity even on 0o000 regular files"
+        );
+        fs::set_permissions(&zero_mode, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // 4. `put_over_with_recovery` refuses unapproved overwrite, symlink/dir/FIFO targets, and
+        //    symlink staged `.rfpart`, and retains corrupt/symlink `.rfaside.rec` records safely.
+        let rec_dir = base.join("rec");
+        fs::create_dir_all(&rec_dir).unwrap();
+        let staged = base.join(".ok.rfpart");
+        fs::write(&staged, b"NEW").unwrap();
+        assert!(put_over_with_recovery(&staged, &existing, None, Some(&rec_dir), None).is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"KEEP");
+        assert!(put_over_with_recovery(&staged, &live_sym, Some((1, 2, 3)), Some(&rec_dir), None).is_err());
+        assert!(put_over_with_recovery(&staged, &existing_dir, Some((1, 2, 3)), Some(&rec_dir), None).is_err());
+        assert!(put_over_with_recovery(&staged, &fifo, Some((1, 2, 3)), Some(&rec_dir), None).is_err());
+        assert!(put_over_with_recovery(&live_sym, &existing, capture_regular_file_id(&existing).unwrap(), Some(&rec_dir), None).is_err());
+
+        // Corrupt CRC record and rogue symlink/FIFO record in `rec_dir` must be retained / rejected safely.
+        fs::write(rec_dir.join("bad.rfaside.rec"), b"deadbeef\tR\tcorrupt\n").unwrap();
+        std::os::unix::fs::symlink(&existing, rec_dir.join("sym.rfaside.rec")).unwrap();
+        let fifo_rec = rec_dir.join("fifo.rfaside.rec");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo_rec)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let outcome = recover_archive_replacements_in_dir(&rec_dir);
+        assert_eq!(outcome.retained_records, 3);
+        assert_eq!(outcome.restored, 0);
+        assert_eq!(outcome.errors.len(), 3);
+
+        // Superseded backup cleanup when `wanted` already holds `part_id`:
+        let rec_sup = base.join("rec_sup");
+        fs::create_dir_all(&rec_sup).unwrap();
+        let sup_wanted = base.join("sup_wanted.txt");
+        let sup_aside = base.join(".sup_wanted.rfaside");
+        let sup_part = base.join(".sup_wanted.rfpart");
+        fs::write(&sup_wanted, b"ALREADY-PUBLISHED").unwrap();
+        fs::write(&sup_aside, b"OLD-BACKUP").unwrap();
+        let wid = capture_regular_file_id(&sup_wanted).unwrap().unwrap();
+        let aid = capture_regular_file_id(&sup_aside).unwrap().unwrap();
+        write_aside_recovery_record(
+            &rec_sup.join("sup.rfaside.rec"),
+            "tx-sup",
+            &sup_wanted,
+            &sup_aside,
+            aid,
+            0o644,
+            &sup_part,
+            wid,
+        )
+        .unwrap();
+        let sup_out = recover_archive_replacements_in_dir(&rec_sup);
+        assert_eq!(sup_out.cleaned_superseded, 1, "{sup_out:?}");
+        assert!(!sup_aside.exists());
+        assert_eq!(fs::read(&sup_wanted).unwrap(), b"ALREADY-PUBLISHED");
+
+        // 5. Forged `.rfaside.rec` whose `aside` is outside `wanted.parent()`, lacks `.rfaside`
+        //    suffix, or uses `..` MUST be rejected and leave victim files untouched!
+        let rec_forged = base.join("rec_forged");
+        let victim_dir = base.join("victim_dir");
+        fs::create_dir_all(&rec_forged).unwrap();
+        fs::create_dir_all(&victim_dir).unwrap();
+        let victim_file = victim_dir.join("important.rfaside");
+        fs::write(&victim_file, b"VICTIM-FILE").unwrap();
+        let vid = capture_regular_file_id(&victim_file).unwrap().unwrap();
+        let fake_wanted = base.join("nonexistent_wanted.txt");
+        write_aside_recovery_record(
+            &rec_forged.join("crossdir.rfaside.rec"),
+            "tx-cross",
+            &fake_wanted,
+            &victim_file,
+            vid,
+            0o644,
+            &sup_part,
+            wid,
+        )
+        .unwrap();
+        let bad_suffix = base.join("not_an_aside.txt");
+        fs::write(&bad_suffix, b"KEEP-ME").unwrap();
+        let bid = capture_regular_file_id(&bad_suffix).unwrap().unwrap();
+        write_aside_recovery_record(
+            &rec_forged.join("badsuffix.rfaside.rec"),
+            "tx-suffix",
+            &fake_wanted,
+            &bad_suffix,
+            bid,
+            0o644,
+            &sup_part,
+            wid,
+        )
+        .unwrap();
+        let forged_out = recover_archive_replacements_in_dir(&rec_forged);
+        assert_eq!(forged_out.retained_records, 2, "{forged_out:?}");
+        assert_eq!(forged_out.restored, 0);
+        assert_eq!(fs::read(&victim_file).unwrap(), b"VICTIM-FILE");
+        assert_eq!(fs::read(&bad_suffix).unwrap(), b"KEEP-ME");
+        assert!(!fake_wanted.exists());
+
+        // 6. FIFO disguised as `.001`, `.cbz`, `.zip`, `.7z`, `.rar`, or `.tar` MUST fail
+        //    immediately without hanging in `sniff_kind`, `list`, `needs_password`, or `extract`!
+        let fifo_dest = base.join("fifo_dest");
+        for name in ["trap.001", "trap.cbz", "trap.zip", "trap.7z", "trap.rar", "trap.tar"] {
+            let fifo_arch = base.join(name);
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo_arch)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(sniff_kind(&fifo_arch), None);
+            assert!(list(&fifo_arch).is_err());
+            assert!(needs_password(&fifo_arch).is_err());
+            assert!(extract(&fifo_arch, &fifo_dest, &mut |_| {}, &|| false).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redteam_single_name_smart_dest_conin_and_zip_fallback_specials() {
+        // 1. CONIN$ / CONOUT$ / space-before-dot / superscript device names neutralized in sanitize().
+        for (input, forbidden) in [
+            ("CONIN$", "CONIN$"),
+            ("CONOUT$", "CONOUT$"),
+            ("CONIN$.txt", "CONIN$"),
+            ("CONIN$ .txt", "CONIN$"),
+            ("CONOUT$   .log", "CONOUT$"),
+            ("COM¹ .txt", "COM¹"),
+            ("LPT³ .log", "LPT³"),
+        ] {
+            let clean = sanitize(input).unwrap().unwrap();
+            let s = clean.to_string_lossy();
+            let stem = s.split('.').next().unwrap().trim_end_matches(' ');
+            assert!(
+                !stem.eq_ignore_ascii_case(forbidden),
+                "expected neutralization of {input:?}, got {s:?}"
+            );
+        }
+
+        // 2. single_root() & smart_dest() refuse leading '/', '\', UNC, and deep '..' traversals.
+        let mk_entry = |p: &str| ArchiveEntry {
+            path: p.into(),
+            size: 1,
+            packed: 0,
+            is_dir: false,
+            modified_ms: 0,
+            encrypted: false,
+        };
+        for hostile in [
+            "/etc/passwd",
+            "\\windows\\win.ini",
+            "\\\\server\\share\\x.txt",
+            "safe/../../evil.txt",
+            "safe/a\\..\\..\\evil.txt",
+        ] {
+            assert_eq!(
+                single_root(&[mk_entry(hostile)]),
+                None,
+                "single_root must reject {hostile:?}"
+            );
+        }
+        let base = rt_tmp("single-smart-zipfb");
+        let into = base.join("into");
+        fs::create_dir_all(&into).unwrap();
+        let dummy_arch = base.join("hostile.zip");
+        let (dest_abs, _) = smart_dest(&dummy_arch, &into, &[mk_entry("/evil.txt")]);
+        assert_ne!(
+            dest_abs, into,
+            "smart_dest must not unwrap hostile absolute single-file entry directly into `into`"
+        );
+
+        // 3. Hostile single-file `.gz` stems (`...gz`, `..gz`, `CON.gz`) never escape `into`.
+        for bad_gz in ["...gz", "..gz", "CON.gz", "CONIN$.gz"] {
+            let gz_path = base.join(bad_gz);
+            let mut enc = flate2::write::GzEncoder::new(
+                File::create(&gz_path).unwrap(),
+                flate2::Compression::fast(),
+            );
+            enc.write_all(b"payload").unwrap();
+            enc.finish().unwrap();
+
+            let listed = list(&gz_path).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_ne!(listed[0].path, "..");
+            assert_ne!(listed[0].path, ".");
+            assert!(!listed[0].path.eq_ignore_ascii_case("CON"));
+            assert!(!listed[0].path.eq_ignore_ascii_case("CONIN$"));
+
+            let out_dir = into.join(format!("out_{}", bad_gz.replace('.', "_")));
+            fs::create_dir_all(&out_dir).unwrap();
+            let (st, res_dir) = extract_asking(
+                &gz_path,
+                &out_dir,
+                Place::Smart,
+                &Options::default(),
+                &mut keep_both,
+                &mut |_| {},
+                &|| false,
+            )
+            .unwrap();
+            assert_eq!(st.files, 1);
+            assert!(res_dir.starts_with(&out_dir));
+            assert!(out_dir.join(&listed[0].path).is_file());
+        }
+
+        // 4. `extract_zip_fallback` (`zip::ZipArchive` path) skips Unix FIFO, Windows reparse
+        //    point, and Unix symlink members cleanly without creating them on disk.
+        let fb_zip = base.join("fallback_specials.zip");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&fb_zip).unwrap());
+            let fifo_opts = zip::write::SimpleFileOptions::default()
+                .system(zip::System::Unix)
+                .external_attributes(0o010_644 << 16);
+            zw.start_file("evil.fifo", fifo_opts).unwrap();
+            zw.write_all(b"").unwrap();
+
+            let win_reparse_opts = zip::write::SimpleFileOptions::default()
+                .system(zip::System::Dos)
+                .external_attributes(REPARSE_POINT);
+            zw.start_file("win_reparse.lnk", win_reparse_opts).unwrap();
+            zw.write_all(b"").unwrap();
+
+            zw.add_symlink(
+                "escape_link",
+                "/tmp",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+
+            let reg_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o644);
+            zw.start_file("ok.txt", reg_opts).unwrap();
+            zw.write_all(b"good").unwrap();
+            zw.finish().unwrap();
+        }
+        let dest_fb = base.join("dest_fb");
+        fs::create_dir_all(&dest_fb).unwrap();
+        let st_fb = extract_zip_fallback(
+            &fb_zip,
+            &dest_fb,
+            &Options::default(),
+            &mut |_| {},
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(
+            st_fb.skipped, 3,
+            "FIFO + Windows reparse + symlink must all be skipped in fallback extractor"
+        );
+        assert_eq!(st_fb.files, 1);
+        assert!(!dest_fb.join("evil.fifo").exists());
+        assert!(!dest_fb.join("win_reparse.lnk").exists());
+        assert!(!dest_fb.join("escape_link").exists());
+        assert_eq!(fs::read(dest_fb.join("ok.txt")).unwrap(), b"good");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redteam_wave4_forged_part_deletion_dirfd_toctou_and_fail_closed_fallback() {
+        let base = rt_tmp("wave4-sec");
+
+        // 1. Forged `.rfaside.rec` pointing `part` (`r_row[5]`) at an arbitrary victim file
+        //    (cross-directory, missing `.rfpart` suffix, or containing `..`) MUST be rejected
+        //    even when `wanted` exists with matching `approved_id` and `aside` is absent!
+        let rec_dir = base.join("rec_part_attack");
+        let work_dir = base.join("work_dir");
+        let victim_dir = base.join("victim_dir");
+        fs::create_dir_all(&rec_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&victim_dir).unwrap();
+
+        let existing_wanted = work_dir.join("wanted.txt");
+        fs::write(&existing_wanted, b"EXISTING").unwrap();
+        let wid = capture_regular_file_id(&existing_wanted).unwrap().unwrap();
+        let missing_aside = work_dir.join(".wanted.rfaside");
+
+        let victim_cross = victim_dir.join("victim.rfpart");
+        fs::write(&victim_cross, b"CROSS-DIR-VICTIM").unwrap();
+        let v_cross_id = capture_regular_file_id(&victim_cross).unwrap().unwrap();
+
+        let victim_same_non_rfpart = work_dir.join("important.txt");
+        fs::write(&victim_same_non_rfpart, b"SAME-DIR-VICTIM").unwrap();
+        let v_same_id = capture_regular_file_id(&victim_same_non_rfpart)
+            .unwrap()
+            .unwrap();
+
+        let victim_trav = work_dir.join("sub").join("..").join("trav_victim.rfpart");
+        let victim_trav_real = work_dir.join("trav_victim.rfpart");
+        fs::write(&victim_trav_real, b"TRAV-VICTIM").unwrap();
+        let v_trav_id = capture_regular_file_id(&victim_trav_real).unwrap().unwrap();
+
+        write_aside_recovery_record(
+            &rec_dir.join("1_cross_part.rfaside.rec"),
+            "tx-p1",
+            &existing_wanted,
+            &missing_aside,
+            wid,
+            0o644,
+            &victim_cross,
+            v_cross_id,
+        )
+        .unwrap();
+        write_aside_recovery_record(
+            &rec_dir.join("2_nonsuffix_part.rfaside.rec"),
+            "tx-p2",
+            &existing_wanted,
+            &missing_aside,
+            wid,
+            0o644,
+            &victim_same_non_rfpart,
+            v_same_id,
+        )
+        .unwrap();
+        write_aside_recovery_record(
+            &rec_dir.join("3_trav_part.rfaside.rec"),
+            "tx-p3",
+            &existing_wanted,
+            &missing_aside,
+            wid,
+            0o644,
+            &victim_trav,
+            v_trav_id,
+        )
+        .unwrap();
+        write_aside_recovery_record(
+            &rec_dir.join("4_part_eq_wanted.rfaside.rec"),
+            "tx-p4",
+            &existing_wanted,
+            &missing_aside,
+            wid,
+            0o644,
+            &existing_wanted,
+            wid,
+        )
+        .unwrap();
+
+        let out = recover_archive_replacements_in_dir(&rec_dir);
+        assert_eq!(out.retained_records, 4, "{out:?}");
+        assert_eq!(out.restored, 0);
+        assert_eq!(out.cleaned_superseded, 0);
+        assert_eq!(fs::read(&victim_cross).unwrap(), b"CROSS-DIR-VICTIM");
+        assert_eq!(fs::read(&victim_same_non_rfpart).unwrap(), b"SAME-DIR-VICTIM");
+        assert_eq!(fs::read(&victim_trav_real).unwrap(), b"TRAV-VICTIM");
+        assert_eq!(fs::read(&existing_wanted).unwrap(), b"EXISTING");
+
+        // 2. `rename_noreplace_fallback` MUST fail closed on directories (never fall back to
+        //    clobbering `fs::rename` even when target does not exist or is a dangling symlink).
+        let src_dir = base.join("dir_src");
+        let dst_dir_absent = base.join("dir_dst_absent");
+        let dst_dir_dangling = base.join("dir_dst_dangling");
+        fs::create_dir_all(&src_dir).unwrap();
+        std::os::unix::fs::symlink(base.join("nowhere"), &dst_dir_dangling).unwrap();
+        assert!(
+            posix_fs::rename_noreplace_fallback(&src_dir, &dst_dir_absent).is_err(),
+            "rename_noreplace_fallback must fail closed on directories"
+        );
+        assert!(
+            posix_fs::rename_noreplace_fallback(&src_dir, &dst_dir_dangling).is_err(),
+            "rename_noreplace_fallback must never clobber dangling symlinks on directory rename"
+        );
+        assert!(src_dir.is_dir());
+        assert!(!dst_dir_absent.exists());
+        assert!(
+            fs::symlink_metadata(&dst_dir_dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // 3. Intermediate-directory symlink swap TOCTOU AFTER `create_dir_all_confined`:
+        //    Swapping `dest/sub` to a symlink -> `outside` mid-flight MUST NOT escape `dest`
+        //    for EITHER non-overwrite (`over == false`) OR overwrite (`over == true`) commits!
+        let dest = base.join("dest");
+        let sub = dest.join("sub");
+        let sub_moved = dest.join("sub_real_moved");
+        let outside = base.join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(sub.join("existing.txt"), b"ORIGINAL-INSIDE").unwrap();
+        fs::write(outside.join("existing.txt"), b"OUTSIDE-VICTIM").unwrap();
+
+        let pinned = create_dir_all_confined(&dest, &sub).unwrap();
+
+        // Attacker swaps `dest/sub` out for a symlink pointing to `outside` right after dir check!
+        fs::rename(&sub, &sub_moved).unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+
+        // 3a. Non-overwrite stage + commit stays strictly inside the pinned real directory inode.
+        let wanted_new = sub.join("pwn.txt");
+        let (mut f1, part1) = create_staging_rfpart_in(Some(&pinned), &wanted_new).unwrap();
+        f1.write_all(b"STAGED-NEW").unwrap();
+        f1.sync_data().unwrap();
+        drop(f1);
+        let renamed = commit_staged_rfpart_in(
+            Some(&pinned),
+            &part1,
+            &wanted_new,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!renamed);
+        assert!(
+            !outside.join("pwn.txt").exists(),
+            "mid-flight symlink swap must NOT leak new file outside dest"
+        );
+        assert_eq!(fs::read(sub_moved.join("pwn.txt")).unwrap(), b"STAGED-NEW");
+
+        // 3b. Overwrite stage + commit (`over == true`) stays strictly inside the pinned inode.
+        let wanted_over = sub.join("existing.txt");
+        let orig_id = capture_regular_file_id_in(Some(&pinned), &wanted_over)
+            .unwrap()
+            .unwrap();
+        let (mut f2, part2) = create_staging_rfpart_in(Some(&pinned), &wanted_over).unwrap();
+        f2.write_all(b"REPLACED-INSIDE").unwrap();
+        f2.sync_data().unwrap();
+        drop(f2);
+        let rec_over = base.join("rec_over");
+        fs::create_dir_all(&rec_over).unwrap();
+        commit_staged_rfpart_in(
+            Some(&pinned),
+            &part2,
+            &wanted_over,
+            true,
+            Some(orig_id),
+            None,
+            Some(&rec_over),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(outside.join("existing.txt")).unwrap(),
+            b"OUTSIDE-VICTIM",
+            "mid-flight symlink swap must NOT overwrite victim file outside dest"
+        );
+        assert_eq!(
+            fs::read(sub_moved.join("existing.txt")).unwrap(),
+            b"REPLACED-INSIDE"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -2,6 +2,8 @@
 //! change things in it, and time until searches see the changes.
 //! `cargo run --release -p rf-win --example indexer_follow`
 
+#[cfg(windows)]
+mod win_example {
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -23,7 +25,7 @@ fn wait_for(what: &str, root: &Path, pattern: &str, want: bool) {
     }
 }
 
-fn main() {
+pub(super) fn main() {
     let base = std::env::temp_dir().join(format!("rf-follow-{}", std::process::id()));
     let root = base.join("root");
     std::fs::create_dir_all(root.join("a/b")).unwrap();
@@ -65,3 +67,12 @@ fn main() {
     indexer::stop();
     let _ = std::fs::remove_dir_all(&base);
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

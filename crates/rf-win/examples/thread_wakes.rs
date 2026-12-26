@@ -2,6 +2,8 @@
 //! `cargo run --release -p rf-win --example thread_wakes -- <pid> [seconds]`. A thread that waits on a timer or a channel and is woken
 //! N times a second shows about N context switches a second. Thread names: see the thread_cpu example (same thread ids).
 
+#[cfg(windows)]
+mod win_example {
 use std::time::{Duration, Instant};
 
 #[link(name = "ntdll")]
@@ -45,7 +47,7 @@ fn sample(pid: u64) -> Vec<(u64, u32)> {
     out
 }
 
-fn main() {
+pub(super) fn main() {
     let pid: u64 = std::env::args().nth(1).expect("pid").parse().unwrap();
     let secs: f64 = std::env::args()
         .nth(2)
@@ -71,3 +73,12 @@ fn main() {
         println!("{r:>8.1}/s  thread {id}");
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

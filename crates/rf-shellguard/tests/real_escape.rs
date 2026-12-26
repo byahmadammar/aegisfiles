@@ -6,6 +6,8 @@
 //! (`WaitForMultipleObjects`) and then asks `take_pressed`; with an auto-reset event the wait itself used the
 //! press up and `take_pressed` saw nothing, so the chord and `--panic` did nothing.
 
+#![cfg(windows)]
+
 use std::time::{Duration, Instant};
 
 use rf_shellguard::sys::{Hotkey, Processes, Session, Wait};

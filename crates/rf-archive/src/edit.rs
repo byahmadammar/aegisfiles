@@ -235,6 +235,7 @@ fn valid_name(name: &str) -> Result<()> {
     let bad = name.is_empty()
         || name == "."
         || name == ".."
+        || name.trim_end_matches(['.', ' ']).is_empty()
         || name.chars().any(|c| {
             matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
         });
@@ -343,15 +344,25 @@ pub fn create_dir(
     if taken.contains(&full.to_lowercase()) {
         bail!(crate::tr::tr("Bu adda bir öğe zaten var"));
     }
-    // The shared writers take an on-disk source for the metadata; use a scratch directory.
-    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let scratch = std::env::temp_dir().join(format!(
-        "rf-archive-mkdir-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&scratch)?;
-    let mtime = fs::metadata(&scratch).and_then(|m| m.modified()).ok();
+    // The shared writers take an on-disk source for the metadata; create an exclusive scratch dir.
+    let scratch = {
+        let mut tries = 0u32;
+        loop {
+            let nonce = super::next_part_nonce();
+            let cand = std::env::temp_dir().join(format!(
+                "rf-archive-mkdir-{}-{nonce:x}",
+                std::process::id()
+            ));
+            match fs::create_dir(&cand) {
+                Ok(()) => break cand,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 1024 => {
+                    tries += 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    };
+    let mtime = fs::symlink_metadata(&scratch).and_then(|m| m.modified()).ok();
     let item = Item {
         path: scratch.clone(),
         name: full,
@@ -458,6 +469,8 @@ fn rewrite(
                         .replace("{path}", &archive.display().to_string()),
                 ));
             }
+            #[cfg(unix)]
+            crate::posix_fs::fsync_parent_dir(archive);
             ctx.emit(true);
             Ok(Info {
                 removed: n,
@@ -539,7 +552,10 @@ fn rewrite_zip(
     for item in items {
         zip_put(&mut zw, item, 5, pw, ctx)?;
     }
-    zw.finish()?.flush()?;
+    zw.finish()?
+        .into_inner()
+        .map_err(|e| e.into_error())?
+        .sync_all()?;
     Ok(n_removed)
 }
 
@@ -920,7 +936,10 @@ fn rewrite_7z(
     for item in items {
         sz_put(&mut sw, item, ctx)?;
     }
-    sw.finish()?.flush()?;
+    sw.finish()?
+        .into_inner()
+        .map_err(|e| e.into_error())?
+        .sync_all()?;
     Ok(n_removed)
 }
 
@@ -939,40 +958,43 @@ fn rewrite_tar(
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter.clone())?);
     let out = BufWriter::with_capacity(CHUNK, crate::create_part(part)?);
     let n: u64;
-    let finish: Box<dyn FnOnce() -> io::Result<()>>;
+    let finish: Box<dyn FnOnce() -> io::Result<BufWriter<fs::File>>>;
     match kind {
         Kind::Tar => {
             let (k, out) = tar_copy(out, &mut ar, &counter, old_len, removed, map, items, ctx)?;
             n = k;
-            finish = Box::new(move || out.into_inner().map_err(|e| e.into_error())?.flush());
+            finish = Box::new(move || Ok(out));
         }
         Kind::TarGz => {
             let enc = flate2::write::GzEncoder::new(out, flate2::Compression::new(6));
             let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
             n = k;
-            finish = Box::new(move || enc.finish()?.flush());
+            finish = Box::new(move || enc.finish());
         }
         Kind::TarZst => {
             let enc = zstd::Encoder::new(out, zstd_level(5))?;
             let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
             n = k;
-            finish = Box::new(move || enc.finish()?.flush());
+            finish = Box::new(move || enc.finish());
         }
         Kind::TarXz => {
             let enc = lzma_rust2::XzWriter::new(out, lzma_rust2::XzOptions::with_preset(5))?;
             let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
             n = k;
-            finish = Box::new(move || enc.finish()?.flush());
+            finish = Box::new(move || enc.finish());
         }
         Kind::TarBz2 => {
             let enc = bzip2::write::BzEncoder::new(out, bzip2::Compression::new(6));
             let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
             n = k;
-            finish = Box::new(move || enc.finish()?.flush());
+            finish = Box::new(move || enc.finish());
         }
         _ => bail!(crate::tr::tr("Bu arşiv biçimi düzenlenemez")),
     }
-    finish().context(crate::tr::tr("Arşiv yazılamadı"))?;
+    let file = finish()
+        .and_then(|bw| bw.into_inner().map_err(|e| e.into_error()))
+        .context(crate::tr::tr("Arşiv yazılamadı"))?;
+    file.sync_all().context(crate::tr::tr("Arşiv yazılamadı"))?;
     Ok(n)
 }
 

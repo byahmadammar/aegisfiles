@@ -1,5 +1,7 @@
 //! Resumes every interrupted job in a journal folder (the app's "Resume" without the app):
 //! `resumecopy <journal folder>`. Prints what it found and how long resuming took.
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -19,7 +21,7 @@ impl log::Log for Out {
     fn flush(&self) {}
 }
 
-fn main() {
+pub(super) fn main() {
     let _ = log::set_logger(&Out).map(|_| log::set_max_level(log::LevelFilter::Info));
     let dir = PathBuf::from(std::env::args().nth(1).expect("journal folder"));
     rf_win::fastcopy::set_journal_dir(dir);
@@ -48,3 +50,12 @@ fn main() {
         println!("resumed in {:.2} s: {r:?}", start.elapsed().as_secs_f64());
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

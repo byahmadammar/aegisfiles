@@ -289,6 +289,7 @@ mod tests {
         assert_eq!(target_from_text(""), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_bare_name_is_no_target() {
         use std::path::Path;
@@ -298,6 +299,7 @@ mod tests {
         assert!(!is_whole_target(Path::new(r"sub\folder")));
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_list_names_each_item_by_its_last_part() {
         let names = item_names(&[

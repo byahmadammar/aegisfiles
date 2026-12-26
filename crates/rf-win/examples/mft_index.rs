@@ -2,6 +2,8 @@
 //! Needs administrator rights (the volume is read). Reads, changes nothing.
 //! `cargo run --release -p rf-win --example mft_index -- C: [--walk]`
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -12,7 +14,7 @@ fn private_mb() -> f64 {
     rf_win::bench::process_memory(std::process::id()).map_or(0.0, |m| m.1 as f64 / 1048576.0)
 }
 
-fn main() -> anyhow::Result<()> {
+pub(super) fn main() -> anyhow::Result<()> {
     let mut a = std::env::args().skip(1);
     let volume = a.next().unwrap_or_else(|| "C:".into());
     let walk_too = a.next().as_deref() == Some("--walk");
@@ -60,3 +62,12 @@ fn main() -> anyhow::Result<()> {
     }
     Ok(())
 }
+}
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

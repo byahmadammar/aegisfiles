@@ -16848,6 +16848,7 @@ mod tile_tests {
         assert_eq!(super::acted_on_of(&marked, false, Some(3)), vec![2, 5]);
     }
 
+    #[cfg(windows)]
     #[test]
     fn shell_layout_keys_and_item_paths() {
         use super::{
@@ -17077,6 +17078,7 @@ mod this_pc_home_tests {
         assert!(!this_pc_to_home(true, &Location::Path(r"C:\".into())));
     }
 
+    #[cfg(windows)]
     #[test]
     fn up_from_a_drive_root_is_a_redirect_to_home_that_ends_there() {
         let up = Location::Path(r"C:\".into()).parent().unwrap();
@@ -19378,6 +19380,7 @@ mod tagged_hit_tests {
     use super::{Path, tagged_hit};
     use rf_core::EntryKind;
 
+    #[cfg(windows)]
     #[test]
     fn unc_share_roots_show_the_share_without_adding_a_path_component() {
         for path in [
@@ -19394,6 +19397,7 @@ mod tagged_hit_tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn tagged_items_with_a_filename_keep_it() {
         for (path, name) in [

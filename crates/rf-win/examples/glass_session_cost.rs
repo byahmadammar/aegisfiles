@@ -21,6 +21,8 @@
 //! `--switch`: half way through the session is set to the battery interval, to see that a RUNNING session takes a new interval.
 //! `--window`: the emulated glass window in the primary monitor's pixels (default 150,60,1100,640).
 
+#[cfg(windows)]
+mod win_example {
 use std::time::{Duration, Instant};
 
 use rf_win::glass::check::{self, ProbeInterval, ProbeOpts};
@@ -219,7 +221,7 @@ fn arg(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
-fn main() {
+pub(super) fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("run");
     let secs: f64 = arg(&args, "--secs")
@@ -436,3 +438,12 @@ fn main() {
         }
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

@@ -211,7 +211,7 @@ fn run_rar(
     if sources.is_empty() {
         bail!(crate::tr::tr("Eklenecek öğe yok"));
     }
-    if dest.exists() {
+    if std::fs::symlink_metadata(dest).is_ok() {
         bail!("Dosya zaten var");
     }
     // Used for the statistics and the progress total; also validates the sources.
@@ -349,6 +349,30 @@ mod tests {
         .unwrap_err();
         assert!(format!("{e:#}").contains("Dosya zaten var"));
         assert_eq!(std::fs::read(&dest).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redteam_dangling_symlink_dest_is_refused() {
+        let d = scratch("dangling-dest");
+        let victim = d.join("victim_nonexistent.rar");
+        let dest = d.join("dangling.rar");
+        std::os::unix::fs::symlink(&victim, &dest).unwrap();
+        let src = d.join("s.txt");
+        std::fs::write(&src, b"s").unwrap();
+        let e = run_rar(
+            Path::new("nonexistent-rar.exe"),
+            &[src],
+            &dest,
+            3,
+            None,
+            &mut |_| {},
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("Dosya zaten var"), "{e:#}");
+        assert!(!victim.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

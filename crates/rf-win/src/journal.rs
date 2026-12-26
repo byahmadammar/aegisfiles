@@ -9,29 +9,78 @@
 //! The file is opened without write sharing, so another process can tell a running job (open)
 //! from an interrupted one (the writer died): [`in_use`].
 
+use std::collections::hash_map::RandomState;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read, Write};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, BufWriter, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const FILE_SHARE_READ: u32 = 1;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const ERROR_SHARING_VIOLATION: i32 = 32;
 
+static REWRITE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub struct Writer {
     out: BufWriter<File>,
 }
 
-fn line(fields: &[&str]) -> std::io::Result<String> {
-    for field in fields {
-        if field.contains(['\t', '\n', '\r']) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "journal record field contains disallowed tab or newline",
-            ));
-        }
+fn verify_plain_file(f: &File, path: &Path) -> io::Result<()> {
+    let meta = f.metadata()?;
+    if !meta.is_file()
+        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing symlink, reparse-point, or non-regular journal '{}'",
+                path.display()
+            ),
+        ));
     }
+    Ok(())
+}
+
+fn is_plain_file_if_present(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m)
+            if !m.is_file()
+                || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || m.file_type().is_symlink() =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing symlink, reparse-point, or non-regular journal target '{}'",
+                    path.display()
+                ),
+            ))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn validate_fields(fields: &[&str]) -> io::Result<()> {
+    if fields
+        .iter()
+        .any(|f| f.contains(['\t', '\n', '\r', '\0']))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "journal field contains forbidden delimiter or control character",
+        ));
+    }
+    Ok(())
+}
+
+fn line(fields: &[&str]) -> io::Result<String> {
+    validate_fields(fields)?;
     let payload = fields.join("\t");
     Ok(format!(
         "{:08x}\t{payload}\n",
@@ -39,52 +88,45 @@ fn line(fields: &[&str]) -> std::io::Result<String> {
     ))
 }
 
-fn reject_reparse_handle(file: &File, path: &Path) -> std::io::Result<()> {
-    let meta = file.metadata()?;
-    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing reparse-point journal '{}'", path.display()),
-        ));
-    }
-    Ok(())
-}
-
 impl Writer {
-    /// A new journal file (fails if it exists).
-    pub fn create(path: &Path) -> std::io::Result<Self> {
+    /// A new journal file (fails if it exists; never follows reparse points).
+    pub fn create(path: &Path) -> io::Result<Self> {
         let f = OpenOptions::new()
             .write(true)
             .create_new(true)
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        reject_reparse_handle(&f, path)?;
+        if let Err(e) = verify_plain_file(&f, path) {
+            drop(f);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
         Ok(Self {
             out: BufWriter::with_capacity(64 << 10, f),
         })
     }
 
-    /// An existing journal, appended to (resuming a job).
-    pub fn append(path: &Path) -> std::io::Result<Self> {
+    /// An existing journal, appended to (resuming a job; refuses symlinks/reparse points).
+    pub fn append(path: &Path) -> io::Result<Self> {
         let f = OpenOptions::new()
             .append(true)
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        reject_reparse_handle(&f, path)?;
+        verify_plain_file(&f, path)?;
         Ok(Self {
             out: BufWriter::with_capacity(64 << 10, f),
         })
     }
 
-    pub fn record(&mut self, fields: &[&str]) -> std::io::Result<()> {
+    pub fn record(&mut self, fields: &[&str]) -> io::Result<()> {
         let encoded = line(fields)?;
         self.out.write_all(encoded.as_bytes())
     }
 
     /// Everything written so far is on the disk when this returns.
-    pub fn sync(&mut self) -> std::io::Result<()> {
+    pub fn sync(&mut self) -> io::Result<()> {
         self.out.flush()?;
         self.out.get_ref().sync_data()
     }
@@ -99,20 +141,10 @@ pub struct ReadReport {
     pub has_corrupt_tail: bool,
 }
 
-/// Reads all intact prefix records of a journal and explicitly reports whether a corrupt or
-/// truncated tail followed them. Never silently treats a torn/corrupt journal as clean.
-pub fn read_checked(path: &Path) -> std::io::Result<ReadReport> {
-    let mut f = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | 2)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    reject_reparse_handle(&f, path)?;
-    let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes)?;
+fn parse_journal_bytes(bytes: &[u8]) -> ReadReport {
     let mut records = Vec::new();
     let mut has_corrupt_tail = false;
-    let mut rest = &bytes[..];
+    let mut rest = bytes;
     while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
         let (ln, tail) = rest.split_at(nl);
         rest = &tail[1..];
@@ -124,7 +156,10 @@ pub fn read_checked(path: &Path) -> std::io::Result<ReadReport> {
             has_corrupt_tail = true;
             break;
         };
-        if u32::from_str_radix(crc, 16).ok() != Some(crc32fast::hash(payload.as_bytes())) {
+        if crc.len() != 8
+            || !crc.bytes().all(|b| b.is_ascii_hexdigit())
+            || u32::from_str_radix(crc, 16).ok() != Some(crc32fast::hash(payload.as_bytes()))
+        {
             has_corrupt_tail = true;
             break;
         }
@@ -133,49 +168,74 @@ pub fn read_checked(path: &Path) -> std::io::Result<ReadReport> {
     if !has_corrupt_tail && !rest.is_empty() {
         has_corrupt_tail = true;
     }
-    Ok(ReadReport {
+    ReadReport {
         records,
         has_corrupt_tail,
-    })
+    }
+}
+
+/// Reads all intact prefix records of a journal without following reparse points and explicitly
+/// reports whether a corrupt or truncated tail followed them. Never silently treats a torn/corrupt
+/// journal as clean.
+pub fn read_checked(path: &Path) -> io::Result<ReadReport> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | 2)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    verify_plain_file(&f, path)?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)?;
+    Ok(parse_journal_bytes(&bytes))
 }
 
 /// The intact records of a journal, in order: reading stops at the first line that is torn or
 /// fails its checksum.
-pub fn read(path: &Path) -> std::io::Result<Vec<Vec<String>>> {
+pub fn read(path: &Path) -> io::Result<Vec<Vec<String>>> {
     read_checked(path).map(|r| r.records)
 }
 
-/// Replaces the journal with exactly `records` (dropping a corrupt tail before more is appended)
-/// and returns a writer that appends to it. The new file is synced before it takes the old one's
-/// place, so a crash here leaves either the old journal or the new one, never neither.
-pub fn rewrite(path: &Path, records: &[Vec<String>]) -> std::io::Result<Writer> {
-    static REWRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing reparse-point journal '{}'", path.display()),
-        ));
+fn create_unique_rewrite_tmp(path: &Path) -> io::Result<(PathBuf, Writer)> {
+    for _ in 0..32 {
+        let seq = REWRITE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(seq);
+        h.write_u32(std::process::id());
+        let nonce = h.finish();
+        let mut tmp_os = path.as_os_str().to_owned();
+        tmp_os.push(format!(".{}-{nonce:016x}-{seq:x}.jrn-new", std::process::id()));
+        let tmp = PathBuf::from(tmp_os);
+        match Writer::create(&tmp) {
+            Ok(w) => return Ok((tmp, w)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
-    let seq = REWRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let stem = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "journal".into());
-    let tmp = path.with_file_name(format!("{stem}.new-{}-{seq}", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut w = Writer::create(&tmp)?;
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique journal rewrite temp file",
+    ))
+}
+
+/// Replaces the journal with exactly `records` (dropping a corrupt tail before more is appended)
+/// and returns a writer that appends to it. The new file is created with an unpredictable unique
+/// name (`create_new`), synced before it takes the old one's place, and refuses symlink targets.
+pub fn rewrite(path: &Path, records: &[Vec<String>]) -> io::Result<Writer> {
+    is_plain_file_if_present(path)?;
+    let (tmp, mut w) = create_unique_rewrite_tmp(path)?;
+    let write_res = (|| -> io::Result<()> {
         for r in records {
             w.record(&r.iter().map(String::as_str).collect::<Vec<_>>())?;
         }
-        w.sync()
+        w.sync()?;
+        Ok(())
     })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    drop(w);
+    let commit_res = write_res.and_then(|()| {
+        is_plain_file_if_present(path)?;
+        std::fs::rename(&tmp, path)
+    });
+    if let Err(e) = commit_res {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -243,11 +303,43 @@ mod tests {
     }
 
     #[test]
+    fn redteam_rejects_delimiter_injection_and_malformed_crc_formats() {
+        // 1. Delimiter/control-character injection into fields must be rejected before writing.
+        for bad in [
+            &["E", "C:\\a", "bad\ninjected"][..],
+            &["E", "C:\\a", "bad\rinjected"][..],
+            &["E", "C:\\a", "bad\tcol"][..],
+            &["E", "C:\\a", "bad\0nul"][..],
+        ] {
+            assert!(validate_fields(bad).is_err(), "must reject {bad:?}");
+        }
+
+        // 2. Non-canonical CRC prefixes (`+` sign or short hex) must be flagged as corrupt tail.
+        let payload = "F\t0";
+        let crc = crc32fast::hash(payload.as_bytes());
+        let plus_signed = format!("+{crc:07x}\t{payload}\n");
+        let rep_plus = parse_journal_bytes(plus_signed.as_bytes());
+        assert!(rep_plus.records.is_empty() && rep_plus.has_corrupt_tail);
+
+        let short_hex = format!("{crc:x}\t{payload}\n");
+        if short_hex.split_once('\t').unwrap().0.len() != 8 {
+            let rep_short = parse_journal_bytes(short_hex.as_bytes());
+            assert!(rep_short.records.is_empty() && rep_short.has_corrupt_tail);
+        }
+
+        // Valid 8-hex CRC parses cleanly.
+        let good = line(&["F", "0"]).unwrap();
+        let rep_good = parse_journal_bytes(good.as_bytes());
+        assert_eq!(rep_good.records, vec![vec!["F".to_string(), "0".into()]]);
+        assert!(!rep_good.has_corrupt_tail);
+    }
+
+    #[test]
     fn record_rejects_tabs_newlines_and_readonly_is_not_in_use() {
         let p = tmp("sanitize-ro");
         {
             let mut w = Writer::create(&p).unwrap();
-            for bad in ["a\tb", "a\nb", "a\rb"] {
+            for bad in ["a\tb", "a\nb", "a\rb", "a\0b"] {
                 let err = w.record(&["E", "x", bad]).expect_err("must reject delimiter");
                 assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
             }

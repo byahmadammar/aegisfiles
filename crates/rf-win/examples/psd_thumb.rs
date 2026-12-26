@@ -1,5 +1,7 @@
 //! `cargo run -p rf-win --example psd_thumb -- <out dir> <size> <file.psd>…`: each file's picture as PNG, with the time.
-fn main() {
+#[cfg(windows)]
+mod win_example {
+pub(super) fn main() {
     let mut args = std::env::args().skip(1);
     let out = std::path::PathBuf::from(args.next().expect("out dir"));
     let size: u32 = args.next().expect("size").parse().unwrap();
@@ -29,3 +31,12 @@ fn main() {
         }
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

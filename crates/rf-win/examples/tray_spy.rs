@@ -42,6 +42,8 @@
 //! Options: --run, --seconds N, --out FILE, --stop-file FILE, --broadcast-start, --broadcast-exit, --show, --allow-no-target,
 //! --accept-other-hosts, --full-hex (dump up to 64 KiB per block instead of 1 KiB).
 
+#[cfg(windows)]
+mod win_example {
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -649,7 +651,7 @@ fn broadcast_taskbar_created(tc: u32) {
     }
 }
 
-fn main() {
+pub(super) fn main() {
     let Some(cfg) = parse_args() else {
         usage();
         return;
@@ -860,3 +862,12 @@ fn main() {
         }
     });
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

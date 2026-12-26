@@ -7,6 +7,8 @@
 //!
 //! Parts: tasks, pins, icons, fullscreen, known, pdh, measure, events <secs>, offscreen.
 
+#[cfg(windows)]
+mod win_example {
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{FILETIME, HWND};
@@ -649,7 +651,7 @@ fn copy() {
     }
 }
 
-fn main() {
+pub(super) fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let part = args.first().map(String::as_str).unwrap_or("all");
     let all = part == "all";
@@ -688,3 +690,12 @@ fn main() {
         offscreen();
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

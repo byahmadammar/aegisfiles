@@ -20,6 +20,7 @@ pub const PROGRAM_KEYS: &[&str] = &[
     "git_path",
     "ide_path",
     "terminal_path",
+    "terminal_profile",
     "terminal_arguments",
     "text_editor_path",
     "quicklook_path",
@@ -95,6 +96,10 @@ fn to_portable(value: &str, profile: &str) -> String {
 
 /// `value` with a leading `%USERPROFILE%` (any letter case) replaced by `profile`.
 fn from_portable(value: &str, profile: &str) -> String {
+    let clean_profile = profile.trim_end_matches('\\');
+    if clean_profile.is_empty() {
+        return value.to_string();
+    }
     let n = PROFILE_VAR.len();
     // (the variable as a whole path part: "%USERPROFILE%x" is no profile path)
     if value.len() >= n
@@ -102,7 +107,7 @@ fn from_portable(value: &str, profile: &str) -> String {
         && value[..n].eq_ignore_ascii_case(PROFILE_VAR)
         && (value.len() == n || value[n..].starts_with('\\'))
     {
-        format!("{}{}", profile.trim_end_matches('\\'), &value[n..])
+        format!("{}{}", clean_profile, &value[n..])
     } else {
         value.to_string()
     }
@@ -137,41 +142,213 @@ pub fn export_text(
     toml::to_string_pretty(&t)
 }
 
-/// Returns true when `s` points at a remote UNC/SMB/device/URI location while allowing valid
-/// extended-length local drive paths (`\\?\C:\...`, A14).
-pub fn contains_remote_path(s: &str) -> bool {
-    let t = s.trim();
+const REMOTE_SCHEMES: &[&str] = &[
+    "file:",
+    "http:",
+    "https:",
+    "ftp:",
+    "ftps:",
+    "ftpes:",
+    "sftp:",
+    "smb:",
+    "dav:",
+    "webdav:",
+    "ssh:",
+    "nfs:",
+    "afp:",
+    "ldap:",
+    "ldaps:",
+    "ms-msdt:",
+    "search-ms:",
+];
+
+fn valid_extended_local_prefix(norm_slice: &str) -> bool {
+    let Some(rest) = norm_slice.strip_prefix(r"\\?\") else {
+        return false;
+    };
+    let b = rest.as_bytes();
+    if !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\') {
+        return false;
+    }
+    // Extract the path portion up to the first quote/whitespace/command delimiter and reject `..`.
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | ';' | ',' | '|'))
+        .unwrap_or(rest.len());
+    let path_part = &rest[..end];
+    !path_part.split('\\').any(|seg| {
+        let trimmed = seg.trim_end_matches(' ');
+        seg == ".." || trimmed == ".." || (seg != "." && seg.trim_end_matches([' ', '.']).is_empty())
+    })
+}
+
+fn token_is_remote_path(token: &str) -> bool {
+    let t = token
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'));
     if t.is_empty() {
         return false;
     }
-    let lower = t.to_ascii_lowercase();
+    if t.contains('\0') || t.chars().any(|c| c.is_control()) {
+        return true;
+    }
+    // Normalize forward slashes to backslashes so mixed-slash UNC/device paths
+    // like `/\evil\share`, `\/evil/share`, `//?/UNC/host/share`, `\??/host/share`
+    // cannot bypass prefix checks.
+    let norm = t.replace('/', "\\");
+    let lower = norm.to_ascii_lowercase();
     if lower.starts_with(r"\\?\unc\")
         || lower.starts_with(r"\\?\volume")
         || lower.starts_with(r"\\?\globalroot")
         || lower.starts_with(r"\??\")
         || lower.starts_with(r"\\.\")
-        || t.starts_with("//")
-        || lower.starts_with("file:")
-        || lower.starts_with("http:")
-        || lower.starts_with("https:")
-        || lower.starts_with("ftp:")
-        || lower.starts_with("sftp:")
+        || REMOTE_SCHEMES.iter().any(|p| lower.starts_with(p))
         || lower.contains("@ssl")
         || lower.contains("davwwwroot")
     {
         return true;
     }
-    if t.starts_with(r"\\") {
-        if let Some(rest) = t.strip_prefix(r"\\?\") {
-            let b = rest.as_bytes();
-            return !(b.len() >= 3
-                && b[0].is_ascii_alphabetic()
-                && b[1] == b':'
-                && (b[2] == b'\\' || b[2] == b'/'));
-        }
-        return true;
+    if norm.starts_with(r"\\") {
+        return !valid_extended_local_prefix(&norm);
     }
     false
+}
+
+/// Returns true when `s` points at (or embeds anywhere in a command string) a remote
+/// UNC/SMB/device/URI location while allowing valid extended-length local drive paths
+/// (`\\?\C:\...`, A14).
+pub fn contains_remote_path(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.contains('\0') || t.chars().any(|c| c.is_control()) {
+        return true;
+    }
+    if token_is_remote_path(t) {
+        return true;
+    }
+    // Full-substring scan on slash-normalized string catches embedded forms without spaces,
+    // such as `-d"\\evil\share\p.exe"`, `cmd /c\\evil\share\p.bat`, `--a=b=\\evil\share`, `(//evil/share/p.exe)`.
+    let norm = t.replace('/', "\\");
+    let lower = norm.to_ascii_lowercase();
+    if lower.contains(r"\??\")
+        || lower.contains(r"\\?\unc\")
+        || lower.contains(r"\\?\volume")
+        || lower.contains(r"\\?\globalroot")
+        || lower.contains(r"\\.\")
+        || lower.contains("@ssl")
+        || lower.contains("davwwwroot")
+    {
+        return true;
+    }
+    let mut cursor = 0usize;
+    while let Some(rel) = norm[cursor..].find(r"\\") {
+        let pos = cursor + rel;
+        if !valid_extended_local_prefix(&norm[pos..]) {
+            return true;
+        }
+        cursor = pos + 4;
+        if cursor >= norm.len() {
+            break;
+        }
+    }
+    // Check delimiter/quote/equals-separated tokens for URI schemes anywhere in command strings.
+    for part in t.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '=' | ',' | ';' | '|')
+    }) {
+        if token_is_remote_path(part) {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_embedded_drive_tokens_with(
+    s: &str,
+    validate: impl Fn(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let b = s.as_bytes();
+    let is_delim = |c: u8| {
+        c.is_ascii_whitespace()
+            || matches!(
+                c,
+                b'"' | b'\''
+                    | b'('
+                    | b')'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'='
+                    | b','
+                    | b';'
+                    | b'|'
+                    | b'&'
+                    | b'<'
+                    | b'>'
+            )
+    };
+    let slice_end = |from: usize, open_quote: Option<u8>| -> usize {
+        if let Some(q) = open_quote {
+            for (off, &ch) in b[from..].iter().enumerate() {
+                if ch == q {
+                    return from + off;
+                }
+            }
+            return b.len();
+        }
+        for (off, &ch) in b[from..].iter().enumerate() {
+            if is_delim(ch) {
+                return from + off;
+            }
+        }
+        b.len()
+    };
+
+    let mut i = 0usize;
+    while i + 1 < b.len() {
+        if b[i].is_ascii_alphabetic() && b[i + 1] == b':' {
+            let has_sep_after = b.get(i + 2).is_some_and(|&c| c == b'\\' || c == b'/');
+            let is_extended = i >= 4
+                && matches!(b[i - 4], b'\\' | b'/')
+                && matches!(b[i - 3], b'\\' | b'/')
+                && b[i - 2] == b'?'
+                && matches!(b[i - 1], b'\\' | b'/');
+            let at_token_start = i == 0 || is_delim(b[i - 1]);
+
+            if is_extended && has_sep_after {
+                let start = i - 4;
+                let quote = (start > 0 && matches!(b[start - 1], b'"' | b'\''))
+                    .then(|| b[start - 1]);
+                let end = slice_end(start, quote);
+                validate(&s[start..end])?;
+                i = end;
+                continue;
+            } else if has_sep_after {
+                let quote = (i > 0 && matches!(b[i - 1], b'"' | b'\''))
+                    .then(|| b[i - 1]);
+                let end = slice_end(i, quote);
+                validate(&s[i..end])?;
+                i = end;
+                continue;
+            } else if at_token_start {
+                let quote = (i > 0 && matches!(b[i - 1], b'"' | b'\''))
+                    .then(|| b[i - 1]);
+                let end = slice_end(i, quote);
+                validate(&s[i..end])?;
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn validate_embedded_drive_tokens(s: &str) -> Result<(), String> {
+    validate_embedded_drive_tokens_with(s, |tok| {
+        rf_win::drives::validate_local_disk_path(tok).map(|_| ())
+    })
 }
 
 /// An exported file read back: the settings text with this PC's profile put in, and the Open / Save dialog choice when the file has
@@ -195,6 +372,11 @@ pub fn import_text(text: &str, profile: &str) -> Result<(String, Option<bool>), 
                             let t = s.trim();
                             if contains_remote_path(t) {
                                 *found = Some(t.to_string());
+                            } else if key == "theme_folder"
+                                && !t.is_empty()
+                                && !crate::themes::is_safe_theme_name(t)
+                            {
+                                *found = Some(format!("{t} (unsafe theme name)"));
                             } else if post_expansion
                                 && !t.is_empty()
                                 && matches!(
@@ -205,18 +387,17 @@ pub fn import_text(text: &str, profile: &str) -> Result<(String, Option<bool>), 
                                         | "text_editor_path"
                                         | "quicklook_path"
                                         | "app_icon"
-                                        | "theme_folder"
                                         | "background_image"
                                         | "dock_start_icon"
                                 )
-                                && let Err(e) = rf_win::drives::validate_local_disk_path(t)
+                                && let Err(e) = rf_win::drives::validate_local_disk_path(
+                                    t.trim_matches(|c| c == '"' || c == '\''),
+                                )
                             {
                                 *found = Some(format!("{t} ({e})"));
                             } else if post_expansion
-                                && (t.len() >= 2
-                                    && t.as_bytes()[0].is_ascii_alphabetic()
-                                    && t.as_bytes()[1] == b':')
-                                && let Err(e) = rf_win::drives::validate_local_disk_path(t)
+                                && key != "theme_folder"
+                                && let Err(e) = validate_embedded_drive_tokens(t)
                             {
                                 *found = Some(format!("{t} ({e})"));
                             }
@@ -583,5 +764,87 @@ show_hidden = true",
                 import_text(sample, r"C:\Users\x").expect_err(&format!("must reject {sample}"));
             assert!(err.contains("Blocked remote/UNC path"), "{err}");
         }
+    }
+
+    #[test]
+    fn redteam_mixed_slash_quoted_embedded_unc_and_theme_traversal_blocked() {
+        for sample in [
+            r#"git_path = "/\\evil.example\\share\\git.exe""#,
+            r#"git_path = "\\/evil.example/share/git.exe""#,
+            r#"git_path = "//?/UNC/evil.example/share/git.exe""#,
+            r#"git_path = "\\??/evil.example/share/git.exe""#,
+            r#"git_path = "\"\\\\evil.example\\share\\git.exe\"""#,
+            r#"git_path = "\\\\?\\C:\\Windows\\..\\..\\UNC\\evil\\share""#,
+            r#"terminal_arguments = '-d "\\\\evil.example\\share\\p.exe"'"#,
+            r#"terminal_arguments = '-d"\\\\evil.example\\share\\p.exe"'"#,
+            r#"terminal_arguments = 'cmd /c\\\\evil.example\\share\\p.bat'"#,
+            r#"terminal_arguments = '--a=b=\\\\evil.example\\share'"#,
+            r#"terminal_arguments = '(//evil.example/share/p.exe)'"#,
+            r#"terminal_arguments = "--config=//evil.example/share/cfg""#,
+            r#"terminal_profile = "smb://evil.example/share""#,
+            r#"theme_folder = "../outside""#,
+            r#"theme_folder = "CON""#,
+        ] {
+            let err =
+                import_text(sample, r"C:\Users\x").expect_err(&format!("must reject {sample}"));
+            assert!(err.contains("Blocked remote/UNC path"), "{sample}: {err}");
+        }
+        // Valid plain theme_folder name MUST import cleanly on both Windows and Linux.
+        let (ok_theme, _) = import_text("theme_folder = \"nord\"\n", r"C:\Users\x").unwrap();
+        assert!(ok_theme.contains("nord"));
+        // terminal_profile changes MUST trigger program-import confirmation.
+        let imported_prof: toml::Table =
+            toml::from_str("terminal_profile = \"PowerShell\"\n").unwrap();
+        assert_eq!(
+            changed_programs(&imported_prof, &toml::Table::new()),
+            ["terminal_profile"]
+        );
+        // Valid extended-length local drive path without traversal remains allowed.
+        assert!(!contains_remote_path(r"\\?\C:\Tools\git.exe"));
+        // Empty profile must not turn %USERPROFILE%\x into root-relative \x.
+        assert_eq!(from_portable(r"%USERPROFILE%\Docs", ""), r"%USERPROFILE%\Docs");
+    }
+
+    #[test]
+    fn redteam_wave5_embedded_drive_scanner_catches_verbatim_glued_and_preserves_quoted_args() {
+        let mock_validate = |tok: &str| -> Result<(), String> {
+            let upper = tok.to_ascii_uppercase();
+            if upper.starts_with(r"\\?\Z:\") || upper.starts_with("Z:") {
+                return Err(format!("DRIVE_REMOTE rejected: {tok}"));
+            }
+            if tok.contains('"') || tok.contains("--flag") {
+                return Err(format!("malformed extracted token: {tok}"));
+            }
+            Ok(())
+        };
+
+        // Verbatim extended-length mapped drive & flag/operator-glued mapped drives MUST all be caught.
+        for hostile in [
+            r"\\?\Z:\evil.exe",
+            r"cmd /cZ:\evil.bat",
+            r"-dZ:\evil.exe",
+            r"cmd &Z:\evil.bat",
+            r"[Z:\evil.exe]",
+            r"{Z:\evil.exe}",
+            r"cmd <Z:\in.txt >C:\out.txt",
+            r#"--run="\\?\Z:\evil.exe""#,
+            r"Z:relative.exe",
+        ] {
+            assert!(
+                validate_embedded_drive_tokens_with(hostile, mock_validate).is_err(),
+                "must reject mapped drive in {hostile:?}"
+            );
+        }
+
+        // Valid quoted command with arguments MUST NOT be broken into a single malformed path.
+        assert!(
+            validate_embedded_drive_tokens_with(r#""C:\Tools\wt.exe" --flag"#, mock_validate)
+                .is_ok(),
+            "quoted local command with args must validate cleanly"
+        );
+        assert!(
+            validate_embedded_drive_tokens_with(r#""C:\My Tools\app.exe" -d "D:\Work""#, mock_validate)
+                .is_ok()
+        );
     }
 }

@@ -3941,6 +3941,8 @@ mod tests {
     #[test]
     fn the_dock_stays_on_the_graphics_card_unless_the_user_chose_the_software_renderer() {
         use super::{RendererPref as P, renderer_mode};
+        #[cfg(target_os = "linux")]
+        use crate::gpui_platform_windows;
         use gpui_platform_windows::hybrid::RendererMode as M;
         assert_eq!(
             renderer_mode(P::Auto, false),
@@ -5938,6 +5940,7 @@ dock_own_notifications = 3
                 .reuse_window_on_launch
         );
     }
+    #[test]
     fn tc_confirm_ops_default_off_and_round_trips() {
         assert!(!Settings::default().tc_confirm_ops);
         let older = Settings::parse_lenient("theme = \"dark\"\n").unwrap();

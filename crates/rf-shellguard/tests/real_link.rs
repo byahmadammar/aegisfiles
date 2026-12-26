@@ -1,6 +1,8 @@
 //! The guard's real side of the host's two events, against events THIS TEST creates (names under `Local\` with the test's process id
 //! in them). Nothing of Windows' or of Explorer's is touched: two event objects live for the length of the test.
 
+#![cfg(windows)]
+
 use rf_shellguard::sys::HostLink;
 use rf_shellguard::win::link::RealLink;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};

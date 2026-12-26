@@ -2,7 +2,9 @@
 //! began). Makes N empty files in a temp folder, times `dnd::data_object` over them, removes them.
 //! `cargo run --release -p rf-win --example drag_object_cost -- 20000`
 
-fn main() {
+#[cfg(windows)]
+mod win_example {
+pub(super) fn main() {
     let n: usize = std::env::args()
         .nth(1)
         .and_then(|a| a.parse().ok())
@@ -51,3 +53,12 @@ fn main() {
     drop(r);
     let _ = std::fs::remove_dir_all(&dir);
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

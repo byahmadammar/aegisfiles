@@ -4,13 +4,20 @@
 //! with `crc32fast::Hasher` and fixed 64 KiB streaming buffers (`O(1)` memory on multi-GB files).
 
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::ffi::OsStr;
+#[cfg(not(unix))]
+use std::fs::{self, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const STREAM_BUF_LEN: usize = 64 * 1024;
 const MAX_SIDECAR_BYTES: u64 = 16 * 1024 * 1024;
+/// FIPS 180-4 maximum SHA-256 input length: 2^64 - 1 bits = 2^61 - 1 bytes.
+const MAX_SHA256_BYTES: u64 = (1u64 << 61) - 1;
+#[cfg(windows)]
 const REPARSE_POINT_ATTR: u32 = 0x0400;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,7 +132,11 @@ impl Sha256State {
     }
 
     fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(data.len() as u64)
+            .filter(|&n| n <= MAX_SHA256_BYTES)
+            .expect("sha256 message length exceeds FIPS 180-4 2^64-1 bit limit");
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
             self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
@@ -148,7 +159,10 @@ impl Sha256State {
     }
 
     fn finalize_hex(mut self) -> String {
-        let bit_len = self.total_bytes.wrapping_mul(8);
+        let bit_len = self
+            .total_bytes
+            .checked_mul(8)
+            .expect("sha256 bit length overflow");
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
         if self.buf_len > 56 {
@@ -186,16 +200,21 @@ pub fn stream_reader_digests(
                 "checksum cancelled",
             ));
         }
-        let n = reader.read(&mut buf)?;
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if n == 0 {
             break;
         }
+        bytes_read = bytes_read
+            .checked_add(n as u64)
+            .filter(|&total| total <= MAX_SHA256_BYTES)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "byte count overflow"))?;
         let chunk = &buf[..n];
         sha.update(chunk);
         crc.update(chunk);
-        bytes_read = bytes_read
-            .checked_add(n as u64)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "byte count overflow"))?;
     }
 
     Ok(FileDigest {
@@ -205,6 +224,7 @@ pub fn stream_reader_digests(
     })
 }
 
+#[cfg(not(unix))]
 fn is_reparse_metadata(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -285,10 +305,13 @@ fn open_regular_non_reparse_read(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn open_regular_non_reparse_read(path: &Path) -> io::Result<File> {
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
+    crate::posix_fs::open_regular_nofollow_read(path)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn open_regular_non_reparse_read(path: &Path) -> io::Result<File> {
     let lmeta = fs::symlink_metadata(path)?;
     if is_reparse_metadata(&lmeta) || !lmeta.is_file() {
         return Err(io::Error::new(
@@ -302,16 +325,6 @@ fn open_regular_non_reparse_read(path: &Path) -> io::Result<File> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("opened path '{}' is not a regular file", path.display()),
-        ));
-    }
-    #[cfg(unix)]
-    if (lmeta.dev(), lmeta.ino()) != (fmeta.dev(), fmeta.ino()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "path '{}' changed identity between symlink check and open",
-                path.display()
-            ),
         ));
     }
     Ok(file)
@@ -432,15 +445,13 @@ fn stream_file_digests_within_base(
     Ok(digest)
 }
 
-/// Opens `path` without following reparse points, pins its identity before reading, streams with
-/// a fixed 64 KiB buffer, and re-verifies identity/size/mtime on the same open handle after EOF.
-pub fn stream_file_digests_handle_bound(
+fn stream_open_file_digests_bound(
+    mut file: File,
     path: &Path,
     cancel: &dyn Fn() -> bool,
 ) -> io::Result<FileDigest> {
     #[cfg(windows)]
     {
-        let mut file = open_regular_non_reparse_read(path)?;
         let before = query_handle_identity(&file, path)?;
         let digest = stream_reader_digests(&mut file, cancel)?;
         let after = query_handle_identity(&file, path)?;
@@ -456,9 +467,25 @@ pub fn stream_file_digests_handle_bound(
         }
         Ok(digest)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let mut file = open_regular_non_reparse_read(path)?;
+        let before = crate::posix_fs::query_handle_identity(&file, path)?;
+        let digest = stream_reader_digests(&mut file, cancel)?;
+        let after = crate::posix_fs::query_handle_identity(&file, path)?;
+        if before != after || digest.bytes_read != before.size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "file '{}' mutated while hashing (before={before:?}, after={after:?}, bytes_read={})",
+                    path.display(),
+                    digest.bytes_read
+                ),
+            ));
+        }
+        Ok(digest)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
         let before = file.metadata()?;
         let digest = stream_reader_digests(&mut file, cancel)?;
         let after = file.metadata()?;
@@ -475,6 +502,16 @@ pub fn stream_file_digests_handle_bound(
     }
 }
 
+/// Opens `path` without following reparse points, pins its identity before reading, streams with
+/// a fixed 64 KiB buffer, and re-verifies identity/size/mtime on the same open handle after EOF.
+pub fn stream_file_digests_handle_bound(
+    path: &Path,
+    cancel: &dyn Fn() -> bool,
+) -> io::Result<FileDigest> {
+    let file = open_regular_non_reparse_read(path)?;
+    stream_open_file_digests_bound(file, path, cancel)
+}
+
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -483,10 +520,11 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn is_windows_reserved_name(component: &str) -> bool {
+    // Win32 strips trailing spaces before the first dot (e.g. `CON .txt` -> `CON`).
     let stem = component
         .split('.')
         .next()
@@ -499,10 +537,16 @@ fn is_windows_reserved_name(component: &str) -> bool {
     ) {
         return true;
     }
-    let chars: Vec<char> = upper.chars().collect();
-    chars.len() == 4
-        && (upper.starts_with("COM") || upper.starts_with("LPT"))
-        && matches!(chars[3], '1'..='9' | '¹' | '²' | '³')
+    if let Some(suffix) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    {
+        return matches!(
+            suffix,
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        );
+    }
+    false
 }
 
 /// Validates a relative path from a `.sha256` sidecar manifest, rejecting traversal, absolute
@@ -521,7 +565,7 @@ pub fn validate_sidecar_relative_path(raw: &str) -> io::Result<PathBuf> {
             format!("sidecar path must be relative: '{raw}'"),
         ));
     }
-    if raw.bytes().any(|b| b < 0x20) {
+    if raw.chars().any(|c| c.is_control()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("sidecar path contains control character: '{raw}'"),
@@ -583,8 +627,26 @@ pub fn validate_sidecar_relative_path(raw: &str) -> io::Result<PathBuf> {
     Ok(out)
 }
 
+#[cfg(not(unix))]
+fn strip_trailing_separators(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    let trimmed = s.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return path.to_path_buf();
+    }
+    if trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        return PathBuf::from(format!("{trimmed}\\"));
+    }
+    PathBuf::from(trimmed)
+}
+
+#[cfg(not(unix))]
 fn ensure_non_reparse_dir(dir: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(dir)?;
+    let clean = strip_trailing_separators(dir);
+    let meta = fs::symlink_metadata(&clean)?;
     if is_reparse_metadata(&meta) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -600,6 +662,7 @@ fn ensure_non_reparse_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(unix))]
 fn resolve_checked_target(base_dir: &Path, rel_path: &Path) -> io::Result<PathBuf> {
     let mut cur = base_dir.to_path_buf();
     let components: Vec<_> = rel_path.components().collect();
@@ -646,79 +709,208 @@ pub fn generate_sha256_sidecar(
 ) -> io::Result<(PathBuf, FileDigest)> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    let meta = fs::symlink_metadata(target_file)?;
-    if is_reparse_metadata(&meta) || !meta.is_file() {
+    if cancel() {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "target '{}' is not a regular non-reparse file",
-                target_file.display()
-            ),
+            io::ErrorKind::Interrupted,
+            "checksum cancelled",
         ));
     }
 
-    if let Some(parent) = target_file.parent().filter(|p| !p.as_os_str().is_empty()) {
-        ensure_non_reparse_dir(parent)?;
-    }
-
-    let leaf = target_file
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "target '{}' does not have a valid UTF-8 filename",
-                    target_file.display()
-                ),
-            )
-        })?;
-    let _ = validate_sidecar_relative_path(leaf)?;
-
-    let digest = stream_file_digests_handle_bound(target_file, cancel)?;
-
-    let mut sidecar_os = target_file.as_os_str().to_os_string();
-    sidecar_os.push(".sha256");
-    let sidecar_path = PathBuf::from(sidecar_os);
-
-    if let Ok(existing) = fs::symlink_metadata(&sidecar_path) {
-        if is_reparse_metadata(&existing) || !existing.is_file() {
+    #[cfg(unix)]
+    {
+        if crate::posix_fs::has_trailing_slash_or_dot(target_file) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "refusing to overwrite non-regular or reparse sidecar '{}'",
-                    sidecar_path.display()
+                    "target '{}' is not a regular non-reparse file",
+                    target_file.display()
                 ),
             ));
         }
+
+        let leaf = target_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "target '{}' does not have a valid UTF-8 filename",
+                        target_file.display()
+                    ),
+                )
+            })?;
+        let _ = validate_sidecar_relative_path(leaf)?;
+
+        let explicit_parent = target_file.parent().filter(|p| !p.as_os_str().is_empty());
+        let parent = explicit_parent.unwrap_or_else(|| Path::new("."));
+        // Pin parent directory once via `O_DIRECTORY | O_NOFOLLOW` so every subsequent open,
+        // temp create, sidecar check, rename, unlink, and fsync stays bound to the same directory.
+        let parent_fd = crate::posix_fs::open_dir_nofollow(parent)?;
+        let (target_fd, full_target) =
+            crate::posix_fs::open_regular_under_dir_fd(&parent_fd, parent, Path::new(leaf))?;
+        let digest = stream_open_file_digests_bound(target_fd, &full_target, cancel)?;
+
+        let sidecar_leaf = format!("{leaf}.sha256");
+        let sidecar_path = match explicit_parent {
+            Some(p) => p.join(&sidecar_leaf),
+            None => PathBuf::from(&sidecar_leaf),
+        };
+
+        crate::posix_fs::verify_absent_or_regular_in_dir(
+            &parent_fd,
+            &sidecar_path,
+            OsStr::new(&sidecar_leaf),
+        )?;
+
+        let content = format!("{}  {}\n", digest.sha256, leaf);
+        let mut tries = 0u32;
+        let (mut tmp, tmp_leaf) = loop {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u64, |d| d.as_nanos() as u64);
+            let nonce = ts ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let cand_leaf = format!("{sidecar_leaf}.{}.{nonce:x}.tmp", std::process::id());
+            match crate::posix_fs::create_new_nofollow_in_dir(&parent_fd, OsStr::new(&cand_leaf)) {
+                Ok(f) => break (f, cand_leaf),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 64 => {
+                    tries += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+
+        let write_res = tmp
+            .write_all(content.as_bytes())
+            .and_then(|_| tmp.flush())
+            .and_then(|_| tmp.sync_all());
+        drop(tmp);
+        if let Err(e) = write_res {
+            let _ = crate::posix_fs::unlinkat_in_dir(&parent_fd, OsStr::new(&tmp_leaf));
+            return Err(e);
+        }
+
+        if let Err(e) = crate::posix_fs::verify_absent_or_regular_in_dir(
+            &parent_fd,
+            &sidecar_path,
+            OsStr::new(&sidecar_leaf),
+        ) {
+            let _ = crate::posix_fs::unlinkat_in_dir(&parent_fd, OsStr::new(&tmp_leaf));
+            return Err(e);
+        }
+
+        if let Err(e) = crate::posix_fs::renameat_in_dir(
+            &parent_fd,
+            OsStr::new(&tmp_leaf),
+            OsStr::new(&sidecar_leaf),
+        ) {
+            let _ = crate::posix_fs::unlinkat_in_dir(&parent_fd, OsStr::new(&tmp_leaf));
+            return Err(e);
+        }
+        let _ = parent_fd.sync_all();
+
+        Ok((sidecar_path, digest))
     }
 
-    let content = format!("{}  {}\n", digest.sha256, leaf);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_os = sidecar_path.as_os_str().to_os_string();
-    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
-    let tmp_path = PathBuf::from(tmp_os);
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(target_file)?;
+        if is_reparse_metadata(&meta) || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "target '{}' is not a regular non-reparse file",
+                    target_file.display()
+                ),
+            ));
+        }
 
-    let mut tmp = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)?;
-    let write_res = tmp
-        .write_all(content.as_bytes())
-        .and_then(|_| tmp.flush())
-        .and_then(|_| tmp.sync_all());
-    drop(tmp);
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
+        if let Some(parent) = target_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ensure_non_reparse_dir(parent)?;
+        }
+
+        let leaf = target_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "target '{}' does not have a valid UTF-8 filename",
+                        target_file.display()
+                    ),
+                )
+            })?;
+        let _ = validate_sidecar_relative_path(leaf)?;
+
+        let digest = stream_file_digests_handle_bound(target_file, cancel)?;
+
+        let mut sidecar_os = target_file.as_os_str().to_os_string();
+        sidecar_os.push(".sha256");
+        let sidecar_path = PathBuf::from(sidecar_os);
+
+        if let Ok(existing) = fs::symlink_metadata(&sidecar_path) {
+            if is_reparse_metadata(&existing) || !existing.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to overwrite non-regular or reparse sidecar '{}'",
+                        sidecar_path.display()
+                    ),
+                ));
+            }
+        }
+
+        let content = format!("{}  {}\n", digest.sha256, leaf);
+        let mut tries = 0u32;
+        let (mut tmp, tmp_path) = loop {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u64, |d| d.as_nanos() as u64);
+            let nonce = ts ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut tmp_os = sidecar_path.as_os_str().to_os_string();
+            tmp_os.push(format!(".{}.{nonce:x}.tmp", std::process::id()));
+            let cand = PathBuf::from(tmp_os);
+            match OpenOptions::new().write(true).create_new(true).open(&cand) {
+                Ok(f) => break (f, cand),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 64 => {
+                    tries += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let write_res = tmp
+            .write_all(content.as_bytes())
+            .and_then(|_| tmp.flush())
+            .and_then(|_| tmp.sync_all());
+        drop(tmp);
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        if let Ok(existing) = fs::symlink_metadata(&sidecar_path) {
+            if is_reparse_metadata(&existing) || !existing.is_file() {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to overwrite non-regular or reparse sidecar '{}'",
+                        sidecar_path.display()
+                    ),
+                ));
+            }
+        }
+
+        if let Err(e) = fs::rename(&tmp_path, &sidecar_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        Ok((sidecar_path, digest))
     }
-
-    if let Err(e) = fs::rename(&tmp_path, &sidecar_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    Ok((sidecar_path, digest))
 }
 
 /// Parses a GNU-style `.sha256` manifest (`<64-hex>  <relpath>` or `<64-hex> *<relpath>`).
@@ -794,17 +986,13 @@ pub fn parse_sha256_manifest(text: &str) -> io::Result<Vec<(String, PathBuf)>> {
     Ok(entries)
 }
 
-/// Verifies every entry in `manifest_text` relative to `base_dir`, enforcing non-reparse checks on
-/// `base_dir` and every intermediate component plus handle-bound streaming digests.
-pub fn verify_sha256_manifest_in_dir(
+#[cfg(unix)]
+fn verify_sha256_manifest_in_dir_fd(
+    base_dir_fd: &File,
     base_dir: &Path,
     manifest_text: &str,
     cancel: &dyn Fn() -> bool,
 ) -> io::Result<SidecarVerifyReport> {
-    #[cfg(windows)]
-    let (_pinned_base, base_final_lower) = open_pinned_non_reparse_dir(base_dir)?;
-    #[cfg(not(windows))]
-    ensure_non_reparse_dir(base_dir)?;
     let parsed = parse_sha256_manifest(manifest_text)?;
 
     let mut entries = Vec::with_capacity(parsed.len());
@@ -824,13 +1012,8 @@ pub fn verify_sha256_manifest_in_dir(
             .collect::<Vec<_>>()
             .join("/");
 
-        #[cfg(windows)]
-        let verified = resolve_checked_target(base_dir, &rel_path).and_then(|full| {
-            stream_file_digests_within_base(&full, &base_final_lower, &rel_path, cancel)
-        });
-        #[cfg(not(windows))]
-        let verified = resolve_checked_target(base_dir, &rel_path)
-            .and_then(|full| stream_file_digests_handle_bound(&full, cancel));
+        let verified = crate::posix_fs::open_regular_under_dir_fd(base_dir_fd, base_dir, &rel_path)
+            .and_then(|(file, full)| stream_open_file_digests_bound(file, &full, cancel));
 
         match verified {
             Ok(digest) if ct_eq_bytes(digest.sha256.as_bytes(), expected_sha256.as_bytes()) => {
@@ -884,45 +1067,144 @@ pub fn verify_sha256_manifest_in_dir(
     })
 }
 
+/// Verifies every entry in `manifest_text` relative to `base_dir`, enforcing non-reparse checks on
+/// `base_dir` and every intermediate component plus handle-bound streaming digests.
+pub fn verify_sha256_manifest_in_dir(
+    base_dir: &Path,
+    manifest_text: &str,
+    cancel: &dyn Fn() -> bool,
+) -> io::Result<SidecarVerifyReport> {
+    #[cfg(unix)]
+    {
+        let base_dir_fd = crate::posix_fs::open_dir_nofollow(base_dir)?;
+        verify_sha256_manifest_in_dir_fd(&base_dir_fd, base_dir, manifest_text, cancel)
+    }
+    #[cfg(not(unix))]
+    {
+        #[cfg(windows)]
+        let (_pinned_base, base_final_lower) = open_pinned_non_reparse_dir(base_dir)?;
+        #[cfg(not(windows))]
+        ensure_non_reparse_dir(base_dir)?;
+        let parsed = parse_sha256_manifest(manifest_text)?;
+
+        let mut entries = Vec::with_capacity(parsed.len());
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+
+        for (expected_sha256, rel_path) in parsed {
+            if cancel() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "verification cancelled",
+                ));
+            }
+            let rel_display = rel_path
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+
+            #[cfg(windows)]
+            let verified = resolve_checked_target(base_dir, &rel_path).and_then(|full| {
+                stream_file_digests_within_base(&full, &base_final_lower, &rel_path, cancel)
+            });
+            #[cfg(not(windows))]
+            let verified = resolve_checked_target(base_dir, &rel_path)
+                .and_then(|full| stream_file_digests_handle_bound(&full, cancel));
+
+            match verified {
+                Ok(digest) if ct_eq_bytes(digest.sha256.as_bytes(), expected_sha256.as_bytes()) => {
+                    passed += 1;
+                    entries.push(SidecarVerifyEntry {
+                        relative_path: rel_display,
+                        expected_sha256,
+                        actual_sha256: Some(digest.sha256),
+                        crc32: Some(digest.crc32),
+                        bytes_read: Some(digest.bytes_read),
+                        ok: true,
+                        error: None,
+                    });
+                }
+                Ok(digest) => {
+                    failed += 1;
+                    entries.push(SidecarVerifyEntry {
+                        relative_path: rel_display,
+                        expected_sha256,
+                        actual_sha256: Some(digest.sha256),
+                        crc32: Some(digest.crc32),
+                        bytes_read: Some(digest.bytes_read),
+                        ok: false,
+                        error: Some("sha256 mismatch".to_string()),
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                Err(e) => {
+                    failed += 1;
+                    entries.push(SidecarVerifyEntry {
+                        relative_path: rel_display,
+                        expected_sha256,
+                        actual_sha256: None,
+                        crc32: None,
+                        bytes_read: None,
+                        ok: false,
+                        error: Some(e.to_string()),
+                    });
+                }
+            }
+        }
+
+        let total = entries.len();
+        Ok(SidecarVerifyReport {
+            base_dir: base_dir.display().to_string(),
+            total,
+            passed,
+            failed,
+            all_ok: failed == 0 && total > 0,
+            entries,
+        })
+    }
+}
+
 /// Reads a non-reparse `.sha256` sidecar file and verifies every listed entry against its parent directory.
 pub fn verify_sha256_sidecar_file(
     sidecar_path: &Path,
     cancel: &dyn Fn() -> bool,
 ) -> io::Result<SidecarVerifyReport> {
-    let mut file = open_regular_non_reparse_read(sidecar_path)?;
-    #[cfg(windows)]
-    let before = query_handle_identity(&file, sidecar_path)?;
-    #[cfg(windows)]
-    let sidecar_size = before.size;
-    #[cfg(not(windows))]
-    let sidecar_size = file.metadata()?.len();
-
-    if sidecar_size > MAX_SIDECAR_BYTES {
+    if cancel() {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "sidecar file '{}' exceeds maximum allowed size",
-                sidecar_path.display()
-            ),
+            io::ErrorKind::Interrupted,
+            "verification cancelled",
         ));
     }
-
-    let mut raw = Vec::new();
-    std::io::Read::by_ref(&mut file)
-        .take(MAX_SIDECAR_BYTES + 1)
-        .read_to_end(&mut raw)?;
-    if raw.len() as u64 > MAX_SIDECAR_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "sidecar file '{}' grew past maximum allowed size",
-                sidecar_path.display()
-            ),
-        ));
-    }
-    #[cfg(windows)]
+    #[cfg(unix)]
     {
-        let after = query_handle_identity(&file, sidecar_path)?;
+        let (base_dir_fd, mut file, base_dir) =
+            crate::posix_fs::open_sidecar_and_base_dir_nofollow(sidecar_path)?;
+        let before = crate::posix_fs::query_handle_identity(&file, sidecar_path)?;
+        if before.size > MAX_SIDECAR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "sidecar file '{}' exceeds maximum allowed size",
+                    sidecar_path.display()
+                ),
+            ));
+        }
+
+        let mut raw = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(MAX_SIDECAR_BYTES + 1)
+            .read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_SIDECAR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "sidecar file '{}' grew past maximum allowed size",
+                    sidecar_path.display()
+                ),
+            ));
+        }
+        let after = crate::posix_fs::query_handle_identity(&file, sidecar_path)?;
         if before != after || raw.len() as u64 != before.size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -932,24 +1214,83 @@ pub fn verify_sha256_sidecar_file(
                 ),
             ));
         }
-    }
 
-    let text = String::from_utf8(raw).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("sidecar is not valid UTF-8: {e}"),
-        )
-    })?;
-    let base_dir = sidecar_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    verify_sha256_manifest_in_dir(base_dir, &text, cancel)
+        let text = String::from_utf8(raw).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("sidecar is not valid UTF-8: {e}"),
+            )
+        })?;
+        verify_sha256_manifest_in_dir_fd(&base_dir_fd, &base_dir, &text, cancel)
+    }
+    #[cfg(not(unix))]
+    {
+        let base_dir = sidecar_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        ensure_non_reparse_dir(base_dir)?;
+
+        let mut file = open_regular_non_reparse_read(sidecar_path)?;
+        #[cfg(windows)]
+        let before = query_handle_identity(&file, sidecar_path)?;
+        #[cfg(windows)]
+        let sidecar_size = before.size;
+        #[cfg(not(windows))]
+        let sidecar_size = file.metadata()?.len();
+
+        if sidecar_size > MAX_SIDECAR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "sidecar file '{}' exceeds maximum allowed size",
+                    sidecar_path.display()
+                ),
+            ));
+        }
+
+        let mut raw = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(MAX_SIDECAR_BYTES + 1)
+            .read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_SIDECAR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "sidecar file '{}' grew past maximum allowed size",
+                    sidecar_path.display()
+                ),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            let after = query_handle_identity(&file, sidecar_path)?;
+            if before != after || raw.len() as u64 != before.size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "sidecar file '{}' mutated while reading",
+                        sidecar_path.display()
+                    ),
+                ));
+            }
+        }
+
+        let text = String::from_utf8(raw).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("sidecar is not valid UTF-8: {e}"),
+            )
+        })?;
+        verify_sha256_manifest_in_dir(base_dir, &text, cancel)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::fs;
     use std::io::Cursor;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1206,5 +1547,364 @@ mod tests {
             .args(["/c", "rmdir", &base_junc.to_string_lossy()])
             .status();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redteam_sha256_nist_kats_and_boundary_streaming() {
+        let kats: &[(&[u8], &str)] = &[
+            (
+                b"",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            (
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+                "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+            ),
+        ];
+        for (input, expected) in kats {
+            let mut cur = Cursor::new(*input);
+            let d = stream_reader_digests(&mut cur, &|| false).unwrap();
+            assert_eq!(d.sha256, *expected);
+            assert_eq!(d.bytes_read, input.len() as u64);
+        }
+
+        // NIST 1,000,000 repetitions of 'a'.
+        let million_a = vec![b'a'; 1_000_000];
+        let mut cur = Cursor::new(&million_a);
+        let d_1m = stream_reader_digests(&mut cur, &|| false).unwrap();
+        assert_eq!(
+            d_1m.sha256,
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        assert_eq!(d_1m.bytes_read, 1_000_000);
+
+        // External ground-truth KATs across exact 55/56/63/64/65-byte padding boundaries and odd chunking.
+        let boundary_kats: &[(usize, &str)] = &[
+            (
+                55,
+                "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
+            ),
+            (
+                56,
+                "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a",
+            ),
+            (
+                63,
+                "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34",
+            ),
+            (
+                64,
+                "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+            ),
+            (
+                65,
+                "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0",
+            ),
+        ];
+        for &(len, expected) in boundary_kats {
+            let payload = vec![b'a'; len];
+            for chunk_sz in [1usize, 2, 7, 55, 56, 63, 64, 65, 128] {
+                let mut st = Sha256State::new();
+                for c in payload.chunks(chunk_sz) {
+                    st.update(c);
+                }
+                assert_eq!(
+                    st.finalize_hex(),
+                    expected,
+                    "KAT mismatch at len={len}, chunk={chunk_sz}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn redteam_manifest_parser_adversarial_cases() {
+        let zero = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let upper_zero = zero.to_ascii_uppercase();
+        let bad_digest = "0000000000000000000000000000000000000000000000000000000000000000";
+
+        // Malformed / wrong-length hex, wrong separators, BSD format, GNU escaped lines.
+        for bad_manifest in [
+            format!("{}  file.txt\n", &zero[..63]),
+            format!("{zero}a  file.txt\n"),
+            format!("{}g  file.txt\n", &zero[..63]),
+            format!("{zero} file.txt\n"),
+            format!("{zero}\tfile.txt\n"),
+            format!("{zero}  \n"),
+            format!("SHA256 (file.txt) = {zero}\n"),
+            format!("\\{zero}  foo\\\\bar.txt\n"),
+            format!("\\{zero}  foo\\nbar.txt\n"),
+            format!("{zero}  good.txt\r{zero}  injected.txt\n"),
+            // Duplicate path with one valid and one tampered hash MUST be rejected.
+            format!("{zero}  same.txt\n{bad_digest}  same.txt\n"),
+            format!("{zero}  Dir/File.txt\n{bad_digest} *dir\\file.txt\n"),
+        ] {
+            assert!(
+                parse_sha256_manifest(&bad_manifest).is_err(),
+                "expected manifest rejection for {bad_manifest:?}"
+            );
+        }
+
+        // Windows reserved device bypass attempts (space before dot, COM0/LPT0, superscripts) + DEL/C1 control.
+        for bad_path in [
+            "CON .txt",
+            "NUL   .sha256",
+            "AUX .log",
+            "COM1 .txt",
+            "COM0",
+            "COM0.txt",
+            "LPT0",
+            "COM¹",
+            "COM².txt",
+            "COM³ .log",
+            "LPT¹",
+            "LPT².bin",
+            "LPT³",
+            "del\x7fname.txt",
+            "c1\u{0085}name.txt",
+        ] {
+            assert!(
+                validate_sidecar_relative_path(bad_path).is_err(),
+                "expected rejection for hostile sidecar path {bad_path:?}"
+            );
+        }
+
+        // Uppercase hex is normalized and accepted; missing target file fails report.
+        let dir = temp_dir("redteam-manifest");
+        fs::write(dir.join("present.txt"), b"").unwrap();
+        let manifest = format!("{upper_zero}  present.txt\n{zero}  missing.txt\n");
+        let report = verify_sha256_manifest_in_dir(&dir, &manifest, &|| false).unwrap();
+        assert!(!report.all_ok);
+        assert_eq!((report.total, report.passed, report.failed), (2, 1, 1));
+        assert!(report.entries[0].ok);
+        assert!(!report.entries[1].ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redteam_unix_symlink_trailing_slash_and_fifo_rejection() {
+        let root = temp_dir("unix-redteam");
+        let base = root.join("base");
+        let outside = root.join("outside");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let secret = outside.join("secret.txt");
+        fs::write(&secret, b"outside secret").unwrap();
+        let secret_digest = stream_file_digests_handle_bound(&secret, &|| false).unwrap();
+
+        // 1. Direct symlink, directory, and FIFO rejected by open_regular_non_reparse_read (FIFO must NOT hang!).
+        let direct_link = base.join("link.txt");
+        std::os::unix::fs::symlink(&secret, &direct_link).unwrap();
+        assert!(stream_file_digests_handle_bound(&direct_link, &|| false).is_err());
+        assert!(stream_file_digests_handle_bound(&base, &|| false).is_err());
+
+        let fifo = base.join("pipe.fifo");
+        let mkfifo_ok = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(mkfifo_ok, "mkfifo must succeed in temp dir");
+        assert!(
+            stream_file_digests_handle_bound(&fifo, &|| false).is_err(),
+            "FIFO must fail immediately via O_NONBLOCK + fstat without hanging"
+        );
+
+        // 2. Intermediate directory symlink rejected by verify_sha256_manifest_in_dir (openat O_NOFOLLOW).
+        let sub_link = base.join("escape");
+        std::os::unix::fs::symlink(&outside, &sub_link).unwrap();
+        let manifest_escape = format!("{}  escape/secret.txt\n", secret_digest.sha256);
+        let rep = verify_sha256_manifest_in_dir(&base, &manifest_escape, &|| false).unwrap();
+        assert!(!rep.all_ok);
+        assert_eq!(rep.failed, 1);
+        assert!(
+            rep.entries[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("symlink") || e.contains("reparse")),
+            "unexpected error: {:?}",
+            rep.entries[0].error
+        );
+
+        // 3. Leaf symlink, leaf FIFO, and leaf directory fail entry verification without hanging.
+        let sub_dir = base.join("realdir");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let manifest_specials = format!(
+            "{h}  link.txt\n{h}  pipe.fifo\n{h}  realdir\n",
+            h = secret_digest.sha256
+        );
+        let rep2 = verify_sha256_manifest_in_dir(&base, &manifest_specials, &|| false).unwrap();
+        assert!(!rep2.all_ok);
+        assert_eq!((rep2.total, rep2.passed, rep2.failed), (3, 0, 3));
+
+        // 4. Symlink base_dir rejected BOTH without and WITH trailing slash (closing lstat("link/") bypass!).
+        let base_link = root.join("base_link");
+        std::os::unix::fs::symlink(&outside, &base_link).unwrap();
+        let manifest_direct = format!("{}  secret.txt\n", secret_digest.sha256);
+        assert!(verify_sha256_manifest_in_dir(&base_link, &manifest_direct, &|| false).is_err());
+        let base_link_slash = PathBuf::from(format!("{}/", base_link.display()));
+        assert!(
+            verify_sha256_manifest_in_dir(&base_link_slash, &manifest_direct, &|| false).is_err(),
+            "trailing slash on symlink base_dir MUST NOT bypass O_NOFOLLOW"
+        );
+
+        // 5. verify_sha256_sidecar_file rejects symlink sidecar, FIFO sidecar, and symlink parent dir.
+        let real_sidecar = outside.join("secret.txt.sha256");
+        fs::write(&real_sidecar, &manifest_direct).unwrap();
+        let link_sidecar = base.join("linked.sha256");
+        std::os::unix::fs::symlink(&real_sidecar, &link_sidecar).unwrap();
+        assert!(verify_sha256_sidecar_file(&link_sidecar, &|| false).is_err());
+        assert!(verify_sha256_sidecar_file(&fifo, &|| false).is_err());
+        assert!(verify_sha256_sidecar_file(&base_link.join("secret.txt.sha256"), &|| false).is_err());
+
+        // 6. generate_sha256_sidecar refuses symlink target, FIFO target, symlink parent, and existing symlink sidecar.
+        assert!(generate_sha256_sidecar(&direct_link, &|| false).is_err());
+        assert!(generate_sha256_sidecar(&fifo, &|| false).is_err());
+        assert!(generate_sha256_sidecar(&base_link.join("secret.txt"), &|| false).is_err());
+
+        let victim = outside.join("victim.txt");
+        fs::write(&victim, b"DO-NOT-CLOBBER").unwrap();
+        let regular = base.join("regular.txt");
+        fs::write(&regular, b"hello").unwrap();
+        let poison_sidecar = base.join("regular.txt.sha256");
+        std::os::unix::fs::symlink(&victim, &poison_sidecar).unwrap();
+        assert!(generate_sha256_sidecar(&regular, &|| false).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"DO-NOT-CLOBBER");
+
+        // Dangling symlink, directory, and FIFO at `<target>.sha256` must also be refused.
+        fs::remove_file(&poison_sidecar).unwrap();
+        std::os::unix::fs::symlink(outside.join("dangling.txt"), &poison_sidecar).unwrap();
+        assert!(generate_sha256_sidecar(&regular, &|| false).is_err());
+        assert!(!outside.join("dangling.txt").exists());
+
+        fs::remove_file(&poison_sidecar).unwrap();
+        fs::create_dir(&poison_sidecar).unwrap();
+        assert!(generate_sha256_sidecar(&regular, &|| false).is_err());
+        fs::remove_dir(&poison_sidecar).unwrap();
+
+        let mk_sidecar_fifo = std::process::Command::new("mkfifo")
+            .arg(&poison_sidecar)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(mk_sidecar_fifo);
+        assert!(generate_sha256_sidecar(&regular, &|| false).is_err());
+        fs::remove_file(&poison_sidecar).unwrap();
+
+        // Generating and regenerating over an existing regular sidecar succeeds cleanly,
+        // and cancellation aborts immediately with Interrupted.
+        let (sc1, d1) = generate_sha256_sidecar(&regular, &|| false).unwrap();
+        assert_eq!(sc1, poison_sidecar);
+        fs::write(&regular, b"hello-v2").unwrap();
+        let (sc2, d2) = generate_sha256_sidecar(&regular, &|| false).unwrap();
+        assert_eq!(sc2, poison_sidecar);
+        assert_ne!(d1.sha256, d2.sha256);
+        let rep_ok = verify_sha256_sidecar_file(&sc2, &|| false).unwrap();
+        assert!(rep_ok.all_ok);
+
+        assert_eq!(
+            generate_sha256_sidecar(&regular, &|| true).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(
+            verify_sha256_sidecar_file(&sc2, &|| true).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redteam_sha256_bit_length_overflow_and_extra_dir_files() {
+        // Reaching exact FIPS 180-4 2^61-1 byte boundary does not overflow `total_bytes * 8`;
+        // exceeding it panics deterministically rather than silently wrapping to a colliding length.
+        let mut at_limit = Sha256State::new();
+        at_limit.total_bytes = MAX_SHA256_BYTES;
+        let hex = at_limit.finalize_hex();
+        assert_eq!(hex.len(), 64);
+
+        let panicked = std::panic::catch_unwind(|| {
+            let mut over = Sha256State::new();
+            over.total_bytes = MAX_SHA256_BYTES;
+            over.update(b"x");
+        })
+        .is_err();
+        assert!(panicked, "exceeding 2^61-1 bytes must not silently wrap");
+
+        // Extra untracked files in base_dir do not break verification of listed files, and
+        // `CONIN$ .txt` / `CONOUT$ .txt` / `C:foo` are rejected by `validate_sidecar_relative_path`.
+        for bad in ["CONIN$ .txt", "CONOUT$   .log", "C:foo", "sub/C:bar"] {
+            assert!(
+                validate_sidecar_relative_path(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        let dir = temp_dir("extra-files");
+        fs::write(dir.join("tracked.txt"), b"ok").unwrap();
+        fs::write(dir.join("untracked_extra.txt"), b"extra").unwrap();
+        let (sc, _) = generate_sha256_sidecar(&dir.join("tracked.txt"), &|| false).unwrap();
+        let rep = verify_sha256_sidecar_file(&sc, &|| false).unwrap();
+        assert!(rep.all_ok);
+        assert_eq!((rep.total, rep.passed, rep.failed), (1, 1, 0));
+
+        // Trailing `/.` or `/..` MUST be rejected rather than returning a bogus `..sha256` path.
+        #[cfg(unix)]
+        {
+            let tracked = dir.join("tracked.txt");
+            let with_dot = PathBuf::from(format!("{}/.", tracked.display()));
+            assert!(
+                generate_sha256_sidecar(&with_dot, &|| false).is_err(),
+                "trailing `/.` must be rejected by generate_sha256_sidecar"
+            );
+            assert!(
+                verify_sha256_sidecar_file(&PathBuf::from(format!("{}/.", sc.display())), &|| false)
+                    .is_err(),
+                "trailing `/.` must be rejected by verify_sha256_sidecar_file"
+            );
+        }
+
+        // `EINTR` (`ErrorKind::Interrupted`) from underlying `Read` MUST be retried, not misclassified as cancel.
+        struct EintrReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            calls: usize,
+        }
+        impl Read for EintrReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.calls % 2 == 1 {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = (self.data.len() - self.pos).min(buf.len()).min(2);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+        let mut r = EintrReader {
+            data: b"abc",
+            pos: 0,
+            calls: 0,
+        };
+        let d = stream_reader_digests(&mut r, &|| false).unwrap();
+        assert_eq!(
+            d.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(d.bytes_read, 3);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

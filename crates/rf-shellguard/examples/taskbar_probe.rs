@@ -7,6 +7,8 @@
 //!
 //! cargo run --offline -p rf-shellguard --example taskbar_probe
 
+#[cfg(windows)]
+mod win_example {
 use rf_shellguard::statefile::{self, ShellStateFile};
 use rf_shellguard::tbmodel::{self, MonitorGeom};
 use rf_shellguard::tbwork;
@@ -45,7 +47,7 @@ unsafe extern "system" fn mon_cb(hmon: HMONITOR, _dc: HDC, _r: *mut RECT, lparam
     BOOL(1)
 }
 
-fn main() {
+pub(super) fn main() {
     // SAFETY: plain calls; the awareness is for this process only, so that rectangles come back in physical pixels.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -130,3 +132,12 @@ fn main() {
         st.pending_restore()
     );
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

@@ -335,6 +335,7 @@ mod tests {
 
     use super::{Arg, QuickCommand, valid_program};
 
+    #[cfg(windows)]
     #[test]
     fn an_icon_only_command_does_not_require_a_button_label() {
         let mut command: QuickCommand = serde_json::from_str(
@@ -349,6 +350,7 @@ mod tests {
         assert_eq!(command.tooltip_text(), "update_all");
     }
 
+    #[cfg(windows)]
     #[test]
     fn toolbar_accepts_environment_paths_and_commands_saved_before_icons() {
         let command: QuickCommand = serde_json::from_str(

@@ -19,6 +19,8 @@
 //!
 //!   cargo run -p rf-win --example menufix_probe
 
+#[cfg(windows)]
+mod win_example {
 use std::time::Instant;
 
 use rf_win::dock::model::{self, DockItem, IconSource};
@@ -35,7 +37,7 @@ fn package_icon(i: &JumpItem) -> bool {
     }
 }
 
-fn main() {
+pub(super) fn main() {
     let t = Instant::now();
     let groups = identity::running_groups();
     let items = model::merge(&[], groups, rf_win::dock::foreground_root());
@@ -110,3 +112,12 @@ fn main() {
         t.elapsed()
     );
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

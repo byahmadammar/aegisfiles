@@ -159,6 +159,101 @@ impl std::fmt::Display for UpdateRejectReason {
     }
 }
 
+fn is_safe_github_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 100
+        && seg != "."
+        && seg != ".."
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn is_reserved_windows_filename(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "COM¹"
+            | "COM²"
+            | "COM³"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
+    )
+}
+
+/// Validates a ZIP entry path inside a Velopack update bundle, rejecting control/NUL chars,
+/// absolute/drive paths, traversal, reserved Windows device names, wildcards, and Win32
+/// trailing-dot/space segment tricks (e.g. `lib/net/evil.dll.` / `lib/net/evil.exe `).
+fn validate_bundle_entry_name(raw_name: &str) -> Result<(String, bool), String> {
+    if raw_name.is_empty() || raw_name.contains('\0') || raw_name.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "unsafe empty or control/NUL character in bundle entry '{raw_name}'"
+        ));
+    }
+    let norm = raw_name.replace('\\', "/");
+    if norm.starts_with('/') || norm.contains(':') {
+        return Err(format!(
+            "unsafe path traversal or absolute entry '{raw_name}' in bundle"
+        ));
+    }
+    let is_dir = norm.ends_with('/');
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!("unsafe empty entry '{raw_name}' in bundle"));
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || seg.trim_end_matches([' ', '.']).is_empty()
+            || seg.contains(['<', '>', '"', '|', '?', '*'])
+            || is_reserved_windows_filename(seg)
+        {
+            return Err(format!(
+                "unsafe path segment '{seg}' in bundle entry '{raw_name}'"
+            ));
+        }
+    }
+    Ok((norm, is_dir))
+}
+
+fn is_pe_bundle_entry(norm: &str) -> bool {
+    let lower = norm.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    [".exe", ".dll", ".sys", ".ocx", ".cpl", ".scr", ".drv"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
 pub fn valid_community_update_repo(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() || !trimmed.starts_with("https://github.com/") {
@@ -169,16 +264,13 @@ pub fn valid_community_update_repo(raw: &str) -> Option<String> {
     let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
         return None;
     };
-    if owner.is_empty() || repo.is_empty() {
+    if !is_safe_github_segment(owner) || !is_safe_github_segment(repo) {
         return None;
     }
-    if trimmed
-        .to_ascii_lowercase()
-        .contains("gelenmedya/rustyfiles")
-    {
+    if owner.eq_ignore_ascii_case("gelenmedya") && repo.eq_ignore_ascii_case("rustyfiles") {
         return None;
     }
-    Some(trimmed.to_string())
+    Some(format!("https://github.com/{owner}/{repo}"))
 }
 
 pub fn community_update_repo() -> Option<String> {
@@ -212,6 +304,9 @@ pub fn configured_update_feed() -> Option<String> {
     configured_update_feed_for_policy(&policy, env_val.as_deref())
 }
 
+/// Maximum update package size buffered into memory for TOCTOU-free verification (512 MiB).
+const MAX_UPDATE_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
+
 pub fn verify_package_sha256_detailed(
     path: &Path,
     expected_hex: &str,
@@ -219,11 +314,10 @@ pub fn verify_package_sha256_detailed(
     use sha2::{Digest, Sha256};
     use std::io::Read;
 
-    let expected = expected_hex.trim().to_ascii_lowercase();
-    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let Some(expected_bytes) = rf_core::sec::decode_sha256_hex(expected_hex) else {
         return Err(UpdateRejectReason::InvalidDigestFormat);
-    }
-    let mut file = std::fs::File::open(path).map_err(|e| {
+    };
+    let mut file = rf_core::sec::open_regular_read_nofollow(path).map_err(|e| {
         UpdateRejectReason::InvalidBundle(format!("failed to open package for SHA-256 check: {e}"))
     })?;
     let mut hasher = Sha256::new();
@@ -239,13 +333,12 @@ pub fn verify_package_sha256_detailed(
         }
         hasher.update(&buf[..n]);
     }
-    let actual: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if actual != expected {
-        return Err(UpdateRejectReason::DigestMismatch { expected, actual });
+    let actual_bytes: [u8; 32] = hasher.finalize().into();
+    if !rf_core::sec::ct_eq_bytes(&actual_bytes, &expected_bytes) {
+        return Err(UpdateRejectReason::DigestMismatch {
+            expected: expected_hex.to_ascii_lowercase(),
+            actual: rf_core::sec::encode_hex_lower(&actual_bytes),
+        });
     }
     Ok(())
 }
@@ -261,6 +354,8 @@ pub fn verify_update_package_before_use(
     current_version: &str,
     policy: &UpdateTrustPolicy,
 ) -> Result<String, UpdateRejectReason> {
+    use sha2::{Digest, Sha256};
+
     let pinned_signer = policy
         .pinned_signer
         .as_deref()
@@ -278,9 +373,28 @@ pub fn verify_update_package_before_use(
         return Err(UpdateRejectReason::UntrustedFeed(feed_url.to_string()));
     }
 
-    verify_package_sha256_detailed(package_path, expected_sha256)?;
+    let Some(expected_bytes) = rf_core::sec::decode_sha256_hex(expected_sha256) else {
+        return Err(UpdateRejectReason::InvalidDigestFormat);
+    };
 
-    let mut bundle = velopack::bundle::load_bundle_from_file(package_path)
+    // Single handle-bound read (O_NOFOLLOW / FILE_FLAG_OPEN_REPARSE_POINT, regular file only)
+    // so SHA-256 verification and Velopack bundle parsing operate on the EXACT SAME bytes (no TOCTOU).
+    let pkg_bytes =
+        rf_core::sec::read_regular_to_vec_nofollow(package_path, Some(MAX_UPDATE_PACKAGE_BYTES))
+            .map_err(|e| {
+                UpdateRejectReason::InvalidBundle(format!(
+                    "failed reading package for SHA-256 check: {e}"
+                ))
+            })?;
+    let actual_bytes: [u8; 32] = Sha256::digest(&pkg_bytes).into();
+    if !rf_core::sec::ct_eq_bytes(&actual_bytes, &expected_bytes) {
+        return Err(UpdateRejectReason::DigestMismatch {
+            expected: expected_sha256.to_ascii_lowercase(),
+            actual: rf_core::sec::encode_hex_lower(&actual_bytes),
+        });
+    }
+
+    let mut bundle = velopack::bundle::load_bundle_from_memory(&pkg_bytes)
         .map_err(|e| UpdateRejectReason::InvalidBundle(e.to_string()))?;
     let manifest = bundle
         .read_manifest()
@@ -309,9 +423,18 @@ pub fn verify_update_package_before_use(
 
     let main_exe = manifest.main_exe.trim();
     if main_exe.is_empty()
+        || main_exe != manifest.main_exe
         || main_exe.contains('/')
         || main_exe.contains('\\')
+        || main_exe.contains(':')
+        || main_exe.contains('\0')
+        || main_exe.chars().any(|c| c.is_control())
+        || main_exe == "."
+        || main_exe == ".."
         || main_exe.contains("..")
+        || main_exe.ends_with('.')
+        || main_exe.ends_with(' ')
+        || is_reserved_windows_filename(main_exe)
     {
         return Err(UpdateRejectReason::InvalidBundle(format!(
             "invalid mainExe '{main_exe}' in manifest"
@@ -324,8 +447,9 @@ pub fn verify_update_package_before_use(
     let mut pe_entries: Vec<(usize, String)> = Vec::new();
     let mut saw_main_exe = false;
     for (idx, raw_name) in entry_names.iter().enumerate() {
-        let norm = raw_name.replace('\\', "/");
-        if norm.ends_with('/') {
+        let (norm, is_dir) =
+            validate_bundle_entry_name(raw_name).map_err(UpdateRejectReason::InvalidBundle)?;
+        if is_dir {
             continue;
         }
         let lower = norm.to_ascii_lowercase();
@@ -337,10 +461,7 @@ pub fn verify_update_package_before_use(
         {
             saw_main_exe = true;
         }
-        if [".exe", ".dll", ".sys"]
-            .iter()
-            .any(|ext| lower.ends_with(ext))
-        {
+        if is_pe_bundle_entry(&norm) {
             pe_entries.push((idx, norm));
         }
     }
@@ -355,26 +476,43 @@ pub fn verify_update_package_before_use(
         }
     }
     let verify_root = {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
         let base = std::env::temp_dir();
-        let unique = format!(
-            "rf-upd-sigverify-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
+        let pid = std::process::id();
+        let mut created = None;
+        for attempt in 0..32u32 {
+            let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
-        let dir = base.join(unique);
-        std::fs::create_dir(&dir).map_err(|e| {
-            UpdateRejectReason::InvalidBundle(format!("failed creating private verify dir: {e}"))
-        })?;
-        TempVerifyDir(dir)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let rand = RandomState::new().hash_one((pid, nanos, attempt));
+            let dir = base.join(format!("rf-upd-sigverify-{pid}-{rand:016x}"));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    created = Some(TempVerifyDir(dir));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(UpdateRejectReason::InvalidBundle(format!(
+                        "failed creating private verify dir: {e}"
+                    )));
+                }
+            }
+        }
+        created.ok_or_else(|| {
+            UpdateRejectReason::InvalidBundle(
+                "failed allocating unique private verify dir".to_string(),
+            )
+        })?
     };
 
     for (slot, (zip_idx, entry_name)) in pe_entries.iter().enumerate() {
         let ext = Path::new(entry_name)
             .extension()
             .and_then(|e| e.to_str())
+            .filter(|e| e.bytes().all(|b| b.is_ascii_alphanumeric()))
             .unwrap_or("exe");
         let staged_file = verify_root.0.join(format!("bin_{slot}.{ext}"));
         bundle
@@ -689,7 +827,14 @@ pub fn evaluate_ce_releases_feed_json(
         let url = rel
             .get("html_url")
             .and_then(|v| v.as_str())
-            .filter(|u| u.starts_with(CE_RELEASES_PAGE_URL))
+            .filter(|u| {
+                (*u == CE_RELEASES_PAGE_URL
+                    || u.strip_prefix(CE_RELEASES_PAGE_URL)
+                        .is_some_and(|rest| rest.starts_with('/')))
+                    && !u.contains("..")
+                    && !u.contains(['\\', '?', '#', '\0'])
+                    && !u.chars().any(|c| c.is_whitespace() || c.is_control())
+            })
             .unwrap_or(CE_RELEASES_PAGE_URL)
             .to_string();
         if best.as_ref().is_none_or(|(b, _, _)| ver > *b) {
@@ -3342,5 +3487,101 @@ mod waiting_tests {
         assert_eq!(rel.latest_tag, "ce-1.3.0");
         assert!(rel.is_newer);
         assert_eq!(rel.release_url, super::CE_RELEASES_PAGE_URL);
+
+        // Prefix confusion and traversal in html_url must fall back to CE_RELEASES_PAGE_URL.
+        for evil_url in [
+            "https://github.com/byahmadammar/aegisfiles/releases-evil/tag/v1.3.0",
+            "https://github.com/byahmadammar/aegisfiles/releases/../../attacker/evil",
+            "https://github.com/byahmadammar/aegisfiles/releases/tag/v1.3.0?redirect=evil",
+            "https://github.com/byahmadammar/aegisfiles/releases/tag/v1.3.0#frag",
+        ] {
+            let body = format!(
+                r#"{{"tag_name":"ce-1.3.0","draft":false,"prerelease":false,"html_url":"{evil_url}"}}"#
+            );
+            let checked = evaluate_ce_releases_feed_json(&body, "1.3.0-ce.2", false).unwrap();
+            assert_eq!(
+                checked.release_url,
+                super::CE_RELEASES_PAGE_URL,
+                "must reject unsafe html_url {evil_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn redteam_feed_url_injection_and_sha256_strict_validation() {
+        for bad_repo in [
+            "https://github.com/evil@attacker.com/repo",
+            "https://github.com/owner/repo?foo=bar",
+            "https://github.com/owner/repo#frag",
+            "https://github.com/../repo",
+            "https://github.com/owner/..",
+            "https://github.com/owner/repo\r\nX-Test: 1",
+            "https://github.com/owner/repo/extra",
+        ] {
+            assert_eq!(
+                super::valid_community_update_repo(bad_repo),
+                None,
+                "must reject injected repo URL {bad_repo:?}"
+            );
+        }
+
+        let p = std::env::temp_dir().join(format!("rf-upd-redteam-sha-{}", std::process::id()));
+        std::fs::write(&p, b"strict-sha256-payload").unwrap();
+        use sha2::{Digest, Sha256};
+        let lower: String = Sha256::digest(b"strict-sha256-payload")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let upper = lower.to_ascii_uppercase();
+        assert!(super::verify_package_sha256_detailed(&p, &lower).is_ok());
+        assert!(super::verify_package_sha256_detailed(&p, &upper).is_ok());
+
+        for bad in [
+            String::new(),
+            " ".repeat(64),
+            format!(" {lower}"),
+            format!("{lower}\n"),
+            lower[..63].to_string(),
+            format!("{lower}0"),
+            format!("{}z", &lower[..63]),
+        ] {
+            assert_eq!(
+                super::verify_package_sha256_detailed(&p, &bad),
+                Err(super::UpdateRejectReason::InvalidDigestFormat),
+                "must reject malformed digest {bad:?}"
+            );
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn redteam_bundle_entry_rejects_trailing_dot_space_pe_bypass() {
+        assert!(super::validate_bundle_entry_name("lib/net45/rustyfiles.exe").is_ok());
+        assert!(super::validate_bundle_entry_name("lib/net45/").is_ok());
+        for bad in [
+            "lib/net/evil.dll.",
+            "lib/net/evil.exe ",
+            "lib/net/evil.dll. ",
+            "lib/net./evil.dll",
+            "lib/net /evil.dll",
+            "lib/.. /evil.exe",
+            "lib/../evil.exe",
+            "lib/net/CON.exe",
+            "lib/net/CONIN$.dll",
+            "lib/net/COM¹.exe",
+            "lib/net/a<b.dll",
+            "/lib/net/evil.exe",
+            "C:evil.exe",
+        ] {
+            assert!(
+                super::validate_bundle_entry_name(bad).is_err(),
+                "must reject unsafe bundle entry {bad:?}"
+            );
+        }
+        // Defense-in-depth: is_pe_bundle_entry still classifies trailing-dot/space PE names as PE.
+        assert!(super::is_pe_bundle_entry("lib/net/evil.dll."));
+        assert!(super::is_pe_bundle_entry("lib/net/evil.exe "));
+        assert!(super::is_pe_bundle_entry("lib/net/evil.ocx. "));
+        assert!(!super::is_pe_bundle_entry("lib/net/readme.txt"));
     }
 }

@@ -2,6 +2,8 @@
 //! Tries a handle on the volume's root folder and one on the volume itself, each with attribute access only. Reads, changes nothing.
 //! `cargo run --release -p rf-win --example mft_enum_probe -- C:`
 
+#[cfg(windows)]
+mod win_example {
 use std::time::Instant;
 
 use windows::Win32::Storage::FileSystem::{
@@ -88,7 +90,7 @@ fn try_enum(label: &str, path: &str, access: u32) {
     }
 }
 
-fn main() {
+pub(super) fn main() {
     let vol = std::env::args().nth(1).unwrap_or_else(|| "C:".into());
     try_enum(
         "root folder handle",
@@ -107,3 +109,12 @@ fn main() {
         0x8000_0000,
     );
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

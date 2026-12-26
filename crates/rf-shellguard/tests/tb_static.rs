@@ -4,6 +4,8 @@
 //! * Nothing in `tests/` or `examples/` names the functions that act on a foreign window, or the Win32 calls that could.
 //! * The guard never writes an app-bar state (`ABM_SETSTATE`), a registry value of the taskbar, or sends a window message.
 
+#![cfg(windows)]
+
 use std::path::{Path, PathBuf};
 
 fn root() -> PathBuf {

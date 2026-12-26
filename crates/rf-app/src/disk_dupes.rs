@@ -928,6 +928,7 @@ mod tests {
         assert_eq!(keep_oldest(&g), vec![true, true, false]);
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_copies_in_a_folder_stay() {
         let g = [

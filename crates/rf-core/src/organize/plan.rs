@@ -249,38 +249,133 @@ fn absolute(folder: &Path, base: &Path) -> PathBuf {
     }
 }
 
+/// Validates a source file's own base name before joining it onto a destination folder.
+/// Rejects path separators, traversal/dot-space-only segments (`"."`, `".."`, `".. "`, `". "`,
+/// `"..."`), drive/ADS colons, and control chars while keeping existing names with trailing dots
+/// (e.g. `garip.`) movable.
+fn validate_source_name(name: &str) -> Result<(), SkipReason> {
+    if name.trim_end_matches([' ', '.']).is_empty()
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(|c| (c as u32) < 32 || c == '\x7f')
+    {
+        return Err(SkipReason::InvalidName);
+    }
+    Ok(())
+}
+
+/// Rejects source paths containing `..` traversal (including Windows verbatim `\\?\...\..`,
+/// cross-platform backslash `..`, and Win32 trailing-space `.. ` / `. ` / `...` segments)
+/// or control/NUL characters.
+fn source_path_is_clean(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.chars().any(|c| (c as u32) < 32 || c == '\x7f') {
+        return false;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    !raw.split(['/', '\\'])
+        .any(|seg| !seg.is_empty() && seg != "." && seg.trim_end_matches([' ', '.']).is_empty())
+}
+
 /// The folder a template makes for a file: every part is expanded and checked on its own, so
-/// nothing a file name holds can add a folder level.
+/// nothing a file name holds can add a folder level or escape the rule folder.
 fn expand_dir(
     template: &str,
     rule: &Rule,
     f: &FileFact,
     ctx: &PlanContext,
 ) -> Result<PathBuf, SkipReason> {
+    if template.trim().is_empty()
+        || template.chars().any(|c| (c as u32) < 32 || c == '\x7f')
+        || template.starts_with(r"\\?\")
+        || template.starts_with(r"\\.\")
+        || template.starts_with("//?/")
+        || template.starts_with("//./")
+        || template.starts_with(r"\\\")
+        || template.starts_with("///")
+        || (template.starts_with('\\') && !template.starts_with(r"\\"))
+    {
+        return Err(SkipReason::InvalidName);
+    }
+    let tb = template.as_bytes();
+    if tb.len() >= 2
+        && tb[0].is_ascii_alphabetic()
+        && tb[1] == b':'
+        && (tb.len() < 3 || !matches!(tb[2], b'\\' | b'/'))
+    {
+        // Drive-relative template like `C:Windows` must never pass.
+        return Err(SkipReason::InvalidName);
+    }
+    // Reject cross-platform backslash traversal in relative templates on Unix.
+    #[cfg(not(windows))]
+    if !template.starts_with('/') && template.contains('\\') {
+        // Split and validate `..` / `.` / trailing-space segments across backslashes even on Unix.
+        if template
+            .split(['\\', '/'])
+            .any(|seg| !seg.is_empty() && seg.trim_end_matches([' ', '.']).is_empty())
+        {
+            return Err(SkipReason::InvalidName);
+        }
+    }
+
     let vars = vars_for(f, ctx, template)?;
     let mut out = PathBuf::new();
+    let mut has_root = false;
     for c in Path::new(template).components() {
         match c {
             Component::Normal(n) => {
-                let seg = rename::expand_template(&n.to_string_lossy(), |t| vars.get(t));
+                let raw_seg = n.to_string_lossy();
+                // On non-Windows hosts a Windows-style template may contain `\`; reject embedded
+                // separators or traversal after expansion.
+                let seg = rename::expand_template(&raw_seg, |t| vars.get(t));
                 let seg = trim_name(&seg);
-                if rename::validate(seg).is_err() {
+                if matches!(seg, "" | "." | "..")
+                    || seg.contains(['/', '\\'])
+                    || seg.chars().any(|ch| (ch as u32) < 32 || ch == '\x7f')
+                    || rename::validate(seg).is_err()
+                {
                     return Err(SkipReason::InvalidName);
                 }
                 out.push(seg);
             }
-            Component::ParentDir => return Err(SkipReason::InvalidName),
-            other => out.push(other.as_os_str()),
+            Component::ParentDir | Component::CurDir => return Err(SkipReason::InvalidName),
+            Component::Prefix(pc) => {
+                if pc.kind().is_verbatim() || matches!(pc.kind(), std::path::Prefix::DeviceNS(_)) {
+                    return Err(SkipReason::InvalidName);
+                }
+                has_root = true;
+                out.push(c.as_os_str());
+            }
+            Component::RootDir => {
+                has_root = true;
+                out.push(c.as_os_str());
+            }
         }
     }
-    Ok(absolute(&out, &rule.folder))
+    let resolved = absolute(&out, &rule.folder);
+    if !has_root && !is_inside(&norm(&resolved), &norm(&rule.folder)) {
+        return Err(SkipReason::InvalidName);
+    }
+    Ok(resolved)
 }
 
 fn expand_name(template: &str, f: &FileFact, ctx: &PlanContext) -> Result<String, SkipReason> {
+    if template.chars().any(|c| (c as u32) < 32 || c == '\x7f') {
+        return Err(SkipReason::InvalidName);
+    }
     let vars = vars_for(f, ctx, template)?;
     let name = rename::expand_template(template, |t| vars.get(t));
     let name = trim_name(&name);
-    if rename::validate(name).is_err() || units(name) > MAX_NAME_UNITS {
+    if matches!(name, "" | "." | "..")
+        || name.contains(['/', '\\'])
+        || name.chars().any(|c| (c as u32) < 32 || c == '\x7f')
+        || rename::validate(name).is_err()
+        || units(name) > MAX_NAME_UNITS
+    {
         return Err(SkipReason::InvalidName);
     }
     Ok(name.to_string())
@@ -290,13 +385,30 @@ fn expand_name(template: &str, f: &FileFact, ctx: &PlanContext) -> Result<String
 fn wanted(rule: &Rule, f: &FileFact, ctx: &PlanContext) -> Result<Dest, SkipReason> {
     match &rule.action {
         Action::Recycle => Ok(Dest::Recycle),
-        Action::MoveTo { folder } => Ok(Dest::Move(absolute(folder, &rule.folder).join(&f.name))),
-        Action::MoveToTemplate { template } => Ok(Dest::Move(
-            expand_dir(template, rule, f, ctx)?.join(&f.name),
-        )),
-        Action::Rename { template } => Ok(Dest::Move(
-            f.path.with_file_name(expand_name(template, f, ctx)?),
-        )),
+        Action::MoveTo { folder } => {
+            super::rule::validate_dest_path_text(&folder.to_string_lossy())
+                .map_err(|_| SkipReason::InvalidName)?;
+            validate_source_name(&f.name)?;
+            let dir = absolute(folder, &rule.folder);
+            if !folder.is_absolute() && !is_inside(&norm(&dir), &norm(&rule.folder)) {
+                return Err(SkipReason::InvalidName);
+            }
+            Ok(Dest::Move(dir.join(&f.name)))
+        }
+        Action::MoveToTemplate { template } => {
+            validate_source_name(&f.name)?;
+            Ok(Dest::Move(
+                expand_dir(template, rule, f, ctx)?.join(&f.name),
+            ))
+        }
+        Action::Rename { template } => {
+            if f.path.file_name().is_none() || !source_path_is_clean(&f.path) {
+                return Err(SkipReason::InvalidName);
+            }
+            Ok(Dest::Move(
+                f.path.with_file_name(expand_name(template, f, ctx)?),
+            ))
+        }
     }
 }
 
@@ -304,10 +416,15 @@ fn wanted(rule: &Rule, f: &FileFact, ctx: &PlanContext) -> Result<Dest, SkipReas
 /// conditions, at names that exist or at loops: the live example of the rule editor.
 pub fn preview_dest(rule: &Rule, f: &FileFact, ctx: &PlanContext) -> Result<Dest, SkipReason> {
     let d = wanted(rule, f, ctx)?;
-    if let Dest::Move(p) = &d
-        && units(&p.to_string_lossy()) > MAX_PATH_UNITS
-    {
-        return Err(SkipReason::PathTooLong);
+    if let Dest::Move(p) = &d {
+        if let Some(dir) = p.parent()
+            && ctx.protected.refuse_dest(dir).is_some()
+        {
+            return Err(SkipReason::ProtectedDest);
+        }
+        if units(&p.to_string_lossy()) > MAX_PATH_UNITS {
+            return Err(SkipReason::PathTooLong);
+        }
     }
     Ok(d)
 }
@@ -372,7 +489,11 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
     // 1. which rule takes which file, and where it wants it
     let mut cands: Vec<Cand> = Vec::new();
     for (fi, f) in facts.iter().enumerate() {
-        if f.hidden || is_partial_download(&f.name) || ctx.protected.is_app_file(&f.path) {
+        if f.hidden
+            || !source_path_is_clean(&f.path)
+            || is_partial_download(&f.name)
+            || ctx.protected.is_app_file(&f.path)
+        {
             out.ignored += 1;
             continue;
         }
@@ -1622,5 +1743,182 @@ mod tests {
             "{:?}",
             t.elapsed()
         );
+    }
+
+    #[test]
+    fn adversarial_plan_rejects_hostile_names_templates_and_source_traversal() {
+        let root = if cfg!(windows) {
+            r"C:\Users\Ali\Downloads"
+        } else {
+            "/home/ali/Downloads"
+        };
+        let protected = ProtectedPaths {
+            windows: Some(PathBuf::from(if cfg!(windows) {
+                r"C:\Windows"
+            } else {
+                "/etc"
+            })),
+            app_dirs: vec![PathBuf::from(if cfg!(windows) {
+                r"C:\Users\Ali\AppData\Roaming\rustyfiles"
+            } else {
+                "/home/ali/.config/rustyfiles"
+            })],
+            ..ProtectedPaths::default()
+        };
+        let exists = |_: &Path| false;
+        let mut ctx = PlanContext::new(T0 + 40 * DAY_MS, classify, &exists, &protected);
+        ctx.offset_secs = Some(0);
+
+        let r_move = Rule {
+            id: 1,
+            name: "m".into(),
+            folder: PathBuf::from(root),
+            action: Action::MoveTo {
+                folder: PathBuf::from("Sub"),
+            },
+            ..Rule::default()
+        };
+
+        // Hostile f.name values must NEVER be joined onto destination dir.
+        for evil_name in [
+            "../../etc/passwd",
+            r"..\..\Windows\evil.dll",
+            "/etc/passwd",
+            "..",
+            ".",
+            "a\0b.txt",
+            "C:evil.txt",
+        ] {
+            let mut f = file(root, "ok.txt");
+            f.name = evil_name.to_string();
+            let p = plan(std::slice::from_ref(&r_move), &[f.clone()], &ctx);
+            assert!(p.steps.is_empty(), "must skip hostile f.name {evil_name:?}");
+            assert_eq!(p.skipped.len(), 1, "must report skip for {evil_name:?}");
+            assert_eq!(p.skipped[0].reason, SkipReason::InvalidName);
+            assert_eq!(preview_dest(&r_move, &f, &ctx), Err(SkipReason::InvalidName));
+        }
+
+        // Source path containing `..` must be ignored rather than matching watched folder.
+        let mut traversal_fact = file(root, "secret.txt");
+        traversal_fact.path = PathBuf::from(root).join("../Other/secret.txt");
+        let p = plan(&[r_move], &[traversal_fact], &ctx);
+        assert!(p.steps.is_empty());
+        assert_eq!(p.ignored, 1);
+
+        // Template expanding to `..` via empty {ext} or hostile {name} must be skipped as InvalidName.
+        let r_tpl = Rule {
+            id: 2,
+            name: "t".into(),
+            folder: PathBuf::from(root),
+            action: Action::MoveToTemplate {
+                template: "Sorted/.{ext}.".into(),
+            },
+            ..Rule::default()
+        };
+        let p = plan(&[r_tpl.clone()], &[file(root, "README")], &ctx);
+        assert!(p.steps.is_empty());
+        assert_eq!(p.skipped.len(), 1);
+        assert_eq!(p.skipped[0].reason, SkipReason::InvalidName);
+
+        // preview_dest must reject protected destinations and traversal templates directly.
+        let r_prot = Rule {
+            id: 3,
+            name: "p".into(),
+            folder: PathBuf::from(root),
+            action: Action::MoveTo {
+                folder: PathBuf::from(if cfg!(windows) {
+                    r"C:\Windows\Temp"
+                } else {
+                    "/etc/cron.d"
+                }),
+            },
+            ..Rule::default()
+        };
+        assert_eq!(
+            preview_dest(&r_prot, &file(root, "a.txt"), &ctx),
+            Err(SkipReason::ProtectedDest)
+        );
+        let r_bad_tpl = Rule {
+            id: 4,
+            name: "bad".into(),
+            folder: PathBuf::from(root),
+            action: Action::MoveToTemplate {
+                template: "../outside/{year}".into(),
+            },
+            ..Rule::default()
+        };
+        assert_eq!(
+            preview_dest(&r_bad_tpl, &file(root, "a.txt"), &ctx),
+            Err(SkipReason::InvalidName)
+        );
+    }
+
+    #[test]
+    fn adversarial_win32_dot_space_names_and_verbatim_source_traversal_rejected() {
+        let root = if cfg!(windows) {
+            r"C:\Users\Ali\Downloads"
+        } else {
+            "/home/ali/Downloads"
+        };
+        let protected = ProtectedPaths::default();
+        let exists = |_: &Path| false;
+        let mut ctx = PlanContext::new(T0 + 40 * DAY_MS, classify, &exists, &protected);
+        ctx.offset_secs = Some(0);
+
+        let r_move = Rule {
+            id: 1,
+            name: "m".into(),
+            folder: PathBuf::from(root),
+            action: Action::MoveTo {
+                folder: PathBuf::from("Sub"),
+            },
+            ..Rule::default()
+        };
+
+        // Trailing-space / dot-only source names must be rejected.
+        for evil_name in [".. ", "..   ", ". ", ".   ", "...", "....", "   ", " . "] {
+            assert_eq!(
+                validate_source_name(evil_name),
+                Err(SkipReason::InvalidName),
+                "validate_source_name must reject {evil_name:?}"
+            );
+            let mut f = file(root, "ok.txt");
+            f.name = evil_name.to_string();
+            assert_eq!(
+                preview_dest(&r_move, &f, &ctx),
+                Err(SkipReason::InvalidName),
+                "preview_dest must reject {evil_name:?}"
+            );
+        }
+        // Legitimate names with a trailing dot or leading dot remain allowed.
+        assert_eq!(validate_source_name("garip."), Ok(()));
+        assert_eq!(validate_source_name(".gitignore"), Ok(()));
+
+        // Raw-segment inspection in source_path_is_clean catches verbatim \\?\...\..,
+        // backslash traversal on Unix, and Win32 trailing-space traversal segments.
+        for bad_path in [
+            r"\\?\C:\Downloads\..\Windows\evil.txt",
+            r"\\?\C:\Downloads\.. \Windows\evil.txt",
+            r"C:\Downloads\..\Windows\evil.txt",
+            r"C:\Downloads\.. \evil.txt",
+            r"C:\Downloads\. \evil.txt",
+            r"C:\Downloads\...\evil.txt",
+            r"/home/ali/Downloads\..\etc\passwd",
+            "/home/ali/Downloads/.. /secret.txt",
+            "/home/ali/Downloads/. /secret.txt",
+            "/home/ali/Downloads/.../secret.txt",
+        ] {
+            assert!(
+                !source_path_is_clean(Path::new(bad_path)),
+                "source_path_is_clean must reject {bad_path:?}"
+            );
+            let mut f = file(root, "evil.txt");
+            f.path = PathBuf::from(bad_path);
+            let p = plan(std::slice::from_ref(&r_move), &[f], &ctx);
+            assert!(p.steps.is_empty(), "plan must ignore {bad_path:?}");
+            assert_eq!(p.ignored, 1, "plan must count {bad_path:?} as ignored");
+        }
+        assert!(source_path_is_clean(Path::new(r"\\?\C:\Downloads\ok.txt")));
+        assert!(source_path_is_clean(Path::new("/home/ali/Downloads/garip.")));
     }
 }

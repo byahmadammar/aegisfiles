@@ -9,6 +9,8 @@
 //!
 //! Prints the window's rectangle before and after. Nothing is done to any other window.
 
+#[cfg(windows)]
+mod win_example {
 use rf_win::dock::winmove;
 use rf_win::dock::winops::WinRef;
 
@@ -28,7 +30,7 @@ fn rect(hwnd: isize) -> String {
     }
 }
 
-fn main() {
+pub(super) fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     for s in winmove::screens() {
         println!(
@@ -90,3 +92,12 @@ fn main() {
     };
     println!("after:  {}  (done: {done})", rect(hwnd));
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

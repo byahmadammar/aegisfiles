@@ -1,6 +1,6 @@
 //! The rule: what it watches, which files it matches, what it does with them.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -336,7 +336,9 @@ impl RuleProblem {
 pub fn clean_value(s: &str) -> String {
     s.chars()
         .map(|c| {
-            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 32
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                || (c as u32) < 32
+                || c == '\x7f'
             {
                 '_'
             } else {
@@ -351,9 +353,88 @@ pub fn trim_name(s: &str) -> &str {
     s.trim_end_matches(['.', ' '])
 }
 
+/// Validates a folder path or expanded folder template cross-platform:
+/// rejects NUL/control chars, Win32 verbatim/device prefixes (`\\?\`, `\\.\`, `//?/`, `//./`),
+/// 3+ leading slashes, rooted-without-drive (`\foo`), drive-relative (`C:foo`), `.` / `..`
+/// traversal on either `/` or `\`, and invalid/reserved Windows segment names.
+pub(crate) fn validate_dest_path_text(raw: &str) -> Result<(), RuleProblem> {
+    if raw.trim().is_empty() {
+        return Err(RuleProblem::BadTemplate);
+    }
+    if raw.chars().any(|c| (c as u32) < 32 || c == '\x7f') {
+        return Err(RuleProblem::BadTemplate);
+    }
+    if raw.starts_with(r"\\?\")
+        || raw.starts_with(r"\\.\")
+        || raw.starts_with("//?/")
+        || raw.starts_with("//./")
+        || raw == r"\\?"
+        || raw == r"\\."
+        || raw == "//?"
+        || raw == "//."
+        || raw.starts_with(r"\\\")
+        || raw.starts_with("///")
+    {
+        return Err(RuleProblem::BadTemplate);
+    }
+
+    let b = raw.as_bytes();
+    let rest = if let Some(after) = raw.strip_prefix(r"\\").or_else(|| raw.strip_prefix("//")) {
+        // UNC: \\server\share\...
+        let mut parts = after.split(['\\', '/']);
+        let srv = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        if srv.is_empty()
+            || share.is_empty()
+            || matches!(srv, "." | "..")
+            || matches!(share, "." | "..")
+            || rename::validate(trim_name(srv)).is_err()
+            || rename::validate(trim_name(share)).is_err()
+        {
+            return Err(RuleProblem::BadTemplate);
+        }
+        // Validate remaining UNC segments directly.
+        for seg in parts {
+            if seg.is_empty() {
+                continue;
+            }
+            if matches!(seg, "." | "..") || rename::validate(trim_name(seg)).is_err() {
+                return Err(RuleProblem::BadTemplate);
+            }
+        }
+        return Ok(());
+    } else if raw.starts_with('\\') {
+        // Single leading backslash (`\Windows`) is drive-relative rooted, not portable or safe.
+        return Err(RuleProblem::BadTemplate);
+    } else if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        // Windows drive path must be absolute (`C:\` or `C:/`), never drive-relative (`C:foo`).
+        if b.len() < 3 || !matches!(b[2], b'\\' | b'/') {
+            return Err(RuleProblem::BadTemplate);
+        }
+        &raw[3..]
+    } else if let Some(after) = raw.strip_prefix('/') {
+        after
+    } else {
+        raw
+    };
+
+    for seg in rest.split(['\\', '/']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if matches!(seg, "." | "..") || rename::validate(trim_name(seg)).is_err() {
+            return Err(RuleProblem::BadTemplate);
+        }
+    }
+    Ok(())
+}
+
 /// Checks a template without a file: every variable known, no stray braces, and what comes
 /// out is a valid file name (`path == false`) or folder path (`path == true`).
 pub fn check_template(template: &str, path: bool) -> Result<(), RuleProblem> {
+    if template.chars().any(|c| (c as u32) < 32 || c == '\x7f') {
+        return Err(RuleProblem::BadTemplate);
+    }
     let mut unknown: Option<String> = None;
     let out = rename::expand_template(template, |tok| {
         if TEMPLATE_VARS.contains(&tok) {
@@ -373,21 +454,12 @@ pub fn check_template(template: &str, path: bool) -> Result<(), RuleProblem> {
         if out.contains(['\\', '/']) {
             return Err(RuleProblem::RenameNeedsName);
         }
+        if matches!(out.trim(), "." | "..") {
+            return Err(RuleProblem::BadTemplate);
+        }
         return rename::validate(trim_name(&out)).map_err(|_| RuleProblem::BadTemplate);
     }
-    for c in Path::new(&out).components() {
-        match c {
-            Component::ParentDir => return Err(RuleProblem::BadTemplate),
-            Component::Normal(n) => {
-                let n = n.to_string_lossy();
-                if rename::validate(trim_name(&n)).is_err() {
-                    return Err(RuleProblem::BadTemplate);
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+    validate_dest_path_text(&out)
 }
 
 impl Rule {
@@ -425,20 +497,16 @@ impl Rule {
         if !self.folder.is_absolute() {
             return Err(RuleProblem::FolderNotAbsolute);
         }
+        validate_dest_path_text(&self.folder.to_string_lossy())?;
         if let Some(i) = self.conditions.iter().position(Condition::is_empty) {
             return Err(RuleProblem::EmptyCondition(i));
         }
         match &self.action {
             Action::MoveTo { folder } => {
-                if folder.as_os_str().is_empty() {
+                if folder.as_os_str().is_empty() || folder.to_string_lossy().trim().is_empty() {
                     return Err(RuleProblem::NoDestination);
                 }
-                if folder
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir))
-                {
-                    return Err(RuleProblem::BadTemplate);
-                }
+                validate_dest_path_text(&folder.to_string_lossy())?;
             }
             Action::MoveToTemplate { template } => {
                 if template.trim().is_empty() {
@@ -787,5 +855,97 @@ mod tests {
             r.validate(),
             Err(RuleProblem::UnknownVariable("foo".into()))
         );
+    }
+
+    #[test]
+    fn adversarial_templates_and_rules_reject_traversal_devices_and_control_chars() {
+        for bad_tpl in [
+            r"..\escape",
+            "../escape",
+            r"a\..\b",
+            "a/./b",
+            r"C:Windows\System32",
+            r"\Windows\System32",
+            r"\\?\C:\Windows\..\foo",
+            r"\\.\C:\Windows",
+            "//?/C:/Windows",
+            "//./pipe/x",
+            "///etc/passwd",
+            r"\\\etc\passwd",
+            r"\\srv\..\share",
+            "ok/\0evil",
+            "ok/\x1fbad",
+            "ok/\x7fdel",
+            r"C:\x\CON",
+            r"C:\x\CONIN$",
+            r"C:\x\LPT1.txt",
+            "sub/NUL",
+        ] {
+            assert_eq!(
+                check_template(bad_tpl, true),
+                Err(RuleProblem::BadTemplate),
+                "path template must reject {bad_tpl:?}"
+            );
+        }
+
+        // Valid cross-platform templates still accepted
+        assert_eq!(check_template("/data/Pictures/{year}/{month}", true), Ok(()));
+        assert_eq!(check_template(r"C:\Users\ali\Pictures\{year}", true), Ok(()));
+        assert_eq!(check_template(r"\\nas\photos\{year}", true), Ok(()));
+
+        // Rule::validate must also reject hostile MoveTo folder and hostile watched folder
+        let base_folder = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\ali\Downloads")
+        } else {
+            PathBuf::from("/home/ali/Downloads")
+        };
+        let valid = Rule {
+            name: "r".into(),
+            folder: base_folder.clone(),
+            action: Action::MoveTo {
+                folder: PathBuf::from("Archive"),
+            },
+            ..Rule::default()
+        };
+        assert_eq!(valid.validate(), Ok(()));
+
+        for bad_dest in [
+            r"..\..\etc",
+            "../escape",
+            r"C:Windows",
+            r"\Windows",
+            r"\\?\C:\Windows",
+            r"\\.\C:\Windows",
+            "CON",
+            "sub/NUL.txt",
+            "a\0b",
+            "a\nb",
+        ] {
+            let mut r = valid.clone();
+            r.action = Action::MoveTo {
+                folder: PathBuf::from(bad_dest),
+            };
+            assert_eq!(
+                r.validate(),
+                Err(RuleProblem::BadTemplate),
+                "MoveTo must reject {bad_dest:?}"
+            );
+        }
+
+        // Whitespace-only MoveTo -> NoDestination
+        let mut r = valid.clone();
+        r.action = Action::MoveTo {
+            folder: PathBuf::from("   "),
+        };
+        assert_eq!(r.validate(), Err(RuleProblem::NoDestination));
+
+        // Watched folder containing `..` or NUL -> BadTemplate
+        let mut r = valid;
+        r.folder = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\ali\Downloads\..\..\Windows")
+        } else {
+            PathBuf::from("/home/ali/Downloads/../../../etc")
+        };
+        assert_eq!(r.validate(), Err(RuleProblem::BadTemplate));
     }
 }

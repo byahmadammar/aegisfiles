@@ -9,12 +9,14 @@
 //!
 //! Run: `cargo run --offline --example startdrag_probe -p rf-win`
 
+#[cfg(windows)]
+mod win_example {
 use std::time::Instant;
 
 use rf_win::dock::model::{Launch, looks_packaged};
 use rf_win::dock::startdrag;
 
-fn main() {
+pub(super) fn main() {
     let t = Instant::now();
     let apps = rf_win::apps::list().unwrap_or_default();
     println!(
@@ -96,3 +98,12 @@ fn main() {
         println!("no shortcut found to copy");
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

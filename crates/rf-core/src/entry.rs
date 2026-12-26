@@ -301,13 +301,15 @@ fn matches_folded_compiled(
 fn glob_ascii(p: &[u8], s: &[u8]) -> bool {
     let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
     while si < s.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si].to_ascii_lowercase()) {
+        if pi < p.len() && p[pi] == b'*' {
+            while pi < p.len() && p[pi] == b'*' {
+                pi += 1;
+            }
+            star = Some(pi - 1);
+            mark = si;
+        } else if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si].to_ascii_lowercase()) {
             pi += 1;
             si += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star = Some(pi);
-            mark = si;
-            pi += 1;
         } else if let Some(st) = star {
             pi = st + 1;
             mark += 1;
@@ -336,13 +338,15 @@ pub fn matches_patterns(spec: &str, name: &str) -> bool {
 fn glob(p: &[char], s: &[char]) -> bool {
     let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
     while si < s.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+        if pi < p.len() && p[pi] == '*' {
+            while pi < p.len() && p[pi] == '*' {
+                pi += 1;
+            }
+            star = Some(pi - 1);
+            mark = si;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
             pi += 1;
             si += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            mark = si;
-            pi += 1;
         } else if let Some(st) = star {
             pi = st + 1;
             mark += 1;
@@ -358,6 +362,9 @@ fn glob(p: &[char], s: &[char]) -> bool {
 }
 
 pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
     if needle.is_ascii() && haystack.is_ascii() {
         let n = needle.as_bytes();
         haystack
@@ -393,11 +400,56 @@ pub fn contains_folded(haystack: &str, folded_needle: &str) -> bool {
     })
 }
 
-/// Lenient case and normalization folding for matching typed text against names: compose NFD to
-/// NFC (macOS APFS/Finder hands out NFD for accented Latin and Arabic Hamza forms while keyboards
-/// send NFC), lowercase, drop the combining dot `"İ".to_lowercase()` produces (so "işlem" finds
-/// "İşlem"), strip Arabic Tashkeel/Tatweel (`\u{0640}`, `\u{064B}..=\u{065F}`, `\u{0670}`), map
-/// Alef Wasla (`ٱ`) to bare Alef (`ا`), and treat dotless `ı` as `i`.
+/// Invisible BiDi format controls and zero-width characters stripped during folding so they
+/// cannot hide filenames from search or break NFD composition.
+#[inline]
+fn is_bidi_or_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Arabic tatweel, harakat/Quranic combining marks (excluding `\u{0653}..=\u{0655}` maddah/hamza
+/// which must compose in NFC first), and pure-diacritic presentation forms (stripped before
+/// compatibility decomposition so NFKC cannot inject a leading U+0020 space).
+#[inline]
+fn is_arabic_mark_pre_nfc(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0610}'..='\u{061A}'
+            | '\u{0640}'
+            | '\u{064B}'..='\u{0652}'
+            | '\u{0656}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06ED}'
+            | '\u{08CA}'..='\u{08E1}'
+            | '\u{08E3}'..='\u{08FF}'
+            | '\u{FC5E}'..='\u{FC63}'
+            | '\u{FCF2}'..='\u{FCF4}'
+            | '\u{FE70}'..='\u{FE72}'
+            | '\u{FE74}'..='\u{FE7F}'
+    )
+}
+
+/// Contextual Arabic Presentation Forms-A/B (including Lam-Alef ligatures `ﻻ ﻷ ﻹ ﻵ` and
+/// isolated/initial/medial/final glyphs) decomposed to canonical Arabic letters.
+#[inline]
+fn is_arabic_presentation_form(c: char) -> bool {
+    matches!(c, '\u{FB50}'..='\u{FDFF}' | '\u{FE80}'..='\u{FEFC}')
+}
+
+/// Lenient case and normalization folding for matching typed text against names: strip invisible
+/// BiDi/zero-width controls, Tatweel, and Arabic combining marks, decompose Arabic Presentation
+/// Forms (such as Lam-Alef ligatures and contextual glyphs), compose NFD to NFC (macOS
+/// APFS/Finder hands out NFD for accented Latin and Arabic Hamza forms while keyboards send NFC),
+/// lowercase, drop the combining dot `"İ".to_lowercase()` produces (so "işlem" finds "İşlem"),
+/// map Alef Wasla (`ٱ`) to bare Alef (`ا`), and treat dotless `ı` as `i`.
 pub fn fold_case(s: &str) -> String {
     let mut out = String::new();
     fold_case_into(s, &mut out);
@@ -414,6 +466,35 @@ pub fn nfc_cow(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Strips invisible BiDi/zero-width controls and pre-NFC Arabic marks and decomposes Arabic
+/// Presentation Forms before NFC composition so intervening marks or contextual ligatures cannot
+/// block NFD->NFC composition (e.g. `ا` + fatha/tatweel/ZWSP + `\u{0654}` still composes to `أ`,
+/// and `ﻷ` composes to `لأ`). Borrows `s` with zero allocation when none are present.
+fn preclean_for_nfc(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.chars().any(|c| {
+        is_bidi_or_zero_width(c) || is_arabic_mark_pre_nfc(c) || is_arabic_presentation_form(c)
+    }) {
+        let mut buf = String::with_capacity(s.len());
+        for c in s.chars() {
+            if is_bidi_or_zero_width(c) || is_arabic_mark_pre_nfc(c) {
+                continue;
+            }
+            if is_arabic_presentation_form(c) {
+                unicode_normalization::char::decompose_compatible(c, |dc| {
+                    if !is_bidi_or_zero_width(dc) && !is_arabic_mark_pre_nfc(dc) {
+                        buf.push(dc);
+                    }
+                });
+            } else {
+                buf.push(c);
+            }
+        }
+        buf.into()
+    } else {
+        s.into()
+    }
+}
+
 /// [`fold_case`] into `out` (its old text goes), for a caller that folds many names with one buffer.
 pub fn fold_case_into(s: &str, out: &mut String) {
     out.clear();
@@ -424,18 +505,17 @@ pub fn fold_case_into(s: &str, out: &mut String) {
         out.make_ascii_lowercase();
         return;
     }
-    let composed = nfc_cow(s);
+    let precleaned = preclean_for_nfc(s);
+    let composed = nfc_cow(&precleaned);
     out.extend(
         composed
             .chars()
             .flat_map(char::to_lowercase)
             .filter(|&c| {
                 c != '\u{307}'
-                    && c != '\u{0640}'
-                    && !('\u{0610}'..='\u{061A}').contains(&c)
-                    && !('\u{064B}'..='\u{065F}').contains(&c)
-                    && c != '\u{0670}'
-                    && !('\u{06D6}'..='\u{06ED}').contains(&c)
+                    && !matches!(c, '\u{0653}'..='\u{0655}')
+                    && !is_bidi_or_zero_width(c)
+                    && !is_arabic_mark_pre_nfc(c)
             })
             .map(|c| match c {
                 'ı' => 'i',
@@ -453,18 +533,17 @@ pub fn fold_search_into(s: &str, out: &mut String) {
         out.make_ascii_lowercase();
         return;
     }
-    let composed = nfc_cow(s);
+    let precleaned = preclean_for_nfc(s);
+    let composed = nfc_cow(&precleaned);
     out.extend(
         composed
             .chars()
             .flat_map(char::to_lowercase)
             .filter(|&c| {
                 c != '\u{307}'
-                    && c != '\u{0640}'
-                    && !('\u{0610}'..='\u{061A}').contains(&c)
-                    && !('\u{064B}'..='\u{065F}').contains(&c)
-                    && c != '\u{0670}'
-                    && !('\u{06D6}'..='\u{06ED}').contains(&c)
+                    && !matches!(c, '\u{0653}'..='\u{0655}')
+                    && !is_bidi_or_zero_width(c)
+                    && !is_arabic_mark_pre_nfc(c)
             })
             .map(|c| {
                 plain_letter(match c {
@@ -498,8 +577,9 @@ pub fn fold_search_chars(s: &str) -> Vec<char> {
     fold_search(s).chars().collect()
 }
 
-/// Smart Arabic search normalization (hamza/alef variants, teh marbuta, alef maksura, Persian
-/// yeh/kaf, tatweel, and Arabic combining marks) for search surfaces. Delegates to [`fold_search`].
+/// Smart Arabic search normalization (hamza/alef variants, teh marbuta, alef maksura, waw/yeh with
+/// hamza, Persian yeh/kaf, Arabic-Indic/Persian digits, presentation forms, tatweel, and Arabic
+/// combining marks) for search surfaces. Delegates to [`fold_search`].
 pub fn normalize_arabic_search(s: &str) -> String {
     fold_search(s)
 }
@@ -515,10 +595,13 @@ fn plain_letter(c: char) -> char {
         'î' => 'i',
         'â' | 'á' | 'à' | 'ä' => 'a',
         'é' | 'è' | 'ê' | 'ë' => 'e',
-        'أ' | 'إ' | 'آ' | '\u{0671}' => 'ا',
-        'ة' => 'ه',
-        'ى' | '\u{06CC}' => 'ي',
-        '\u{06A9}' => 'ك',
+        'أ' | 'إ' | 'آ' | '\u{0671}' | '\u{0672}' | '\u{0673}' => 'ا',
+        'ة' | '\u{06C0}' | '\u{06C3}' => 'ه',
+        'ى' | '\u{06CC}' | 'ئ' => 'ي',
+        'ؤ' => 'و',
+        '\u{06A9}' | '\u{06AA}' => 'ك',
+        '\u{0660}'..='\u{0669}' => (b'0' + (c as u32 - '\u{0660}' as u32) as u8) as char,
+        '\u{06F0}'..='\u{06F9}' => (b'0' + (c as u32 - '\u{06F0}' as u32) as u8) as char,
         c => c,
     }
 }
@@ -720,6 +803,141 @@ mod fold_tests {
             !contains_ignore_case("احمد.txt", "أحمد"),
             "strict fold_case must not collapse أ->ا"
         );
+    }
+
+    #[test]
+    fn contains_ignore_case_empty_needle_never_panics() {
+        assert!(contains_ignore_case("report.pdf", ""));
+        assert!(contains_ignore_case("", ""));
+        assert!(contains_ignore_case("تقرير.pdf", ""));
+        assert_eq!(
+            contains_folded("report.pdf", &fold_case("")),
+            contains_ignore_case("report.pdf", "")
+        );
+    }
+
+    #[test]
+    fn nfd_arabic_hamza_and_intervening_marks_match_nfc() {
+        // NFD decomposed forms vs NFC precomposed forms (strict fold_case AND smart fold_search)
+        for (nfd, nfc, plain) in [
+            ("ت\u{0627}\u{0654}مين", "تأمين", "تامين"),
+            ("\u{0627}\u{0655}سلام", "إسلام", "اسلام"),
+            ("\u{0627}\u{0653}خر", "آخر", "اخر"),
+            ("س\u{0648}\u{0654}ال", "سؤال", "سوال"),
+            ("وثا\u{064A}\u{0654}ق", "وثائق", "وثايق"),
+            // Intervening harakat, tatweel, Quranic marks, or ZWSP must not break NFD->NFC
+            ("ت\u{0627}\u{064E}\u{0654}مين", "تأمين", "تامين"),
+            ("ت\u{0627}\u{0640}\u{0654}مين", "تأمين", "تامين"),
+            ("ت\u{0627}\u{06D6}\u{0654}مين", "تأمين", "تامين"),
+            ("ت\u{0627}\u{200B}\u{0654}مين", "تأمين", "تامين"),
+            ("\u{0627}\u{0650}\u{0655}سلام", "إسلام", "اسلام"),
+        ] {
+            assert_eq!(fold_case(nfd), fold_case(nfc), "fold_case: {nfd:?} vs {nfc:?}");
+            assert!(contains_ignore_case(nfd, nfc), "{nfd:?} vs {nfc:?}");
+            assert!(contains_folded(nfd, &fold_case(nfc)));
+            assert_eq!(
+                normalize_arabic_search(nfd),
+                normalize_arabic_search(plain),
+                "fold_search: {nfd:?} vs {plain:?}"
+            );
+            assert_eq!(
+                fold_search_chars(nfd).into_iter().collect::<String>(),
+                normalize_arabic_search(plain)
+            );
+        }
+        // Standalone hamza letter (ء) remains distinct from empty
+        assert_ne!(normalize_arabic_search("ماء"), normalize_arabic_search("ما"));
+        // Strict fold_case keeps ؤ != و and ئ != ي
+        assert!(!contains_ignore_case("سوال.pdf", "سؤال"));
+        assert!(!contains_ignore_case("وثايق.pdf", "وثائق"));
+    }
+
+    #[test]
+    fn arabic_presentation_forms_ligatures_and_digits_normalize() {
+        // Lam-Alef ligatures (isolated & final, with/without hamza/madda)
+        for (pf, expected_strict, expected_search) in [
+            ("\u{FEFB}", "لا", "لا"),       // ﻻ
+            ("\u{FEFC}", "لا", "لا"),       // ﻼ
+            ("\u{FEF7}", "لأ", "لا"),       // ﻷ
+            ("\u{FEF8}", "لأ", "لا"),       // ﻸ
+            ("\u{FEF9}", "لإ", "لا"),       // ﻹ
+            ("\u{FEFA}", "لإ", "لا"),       // ﻺ
+            ("\u{FEF5}", "لآ", "لا"),       // ﻵ
+            ("\u{FEF6}", "لآ", "لا"),       // ﻶ
+            ("إس\u{FEFB}م", "إسلام", "اسلام"),
+            ("ا\u{FEF7}مان", "الأمان", "الامان"),
+            // Contextual letter presentation forms (كتاب)
+            ("\u{FEDB}\u{FE98}\u{FE8E}\u{FE90}", "كتاب", "كتاب"),
+            // Presentation Forms-A: Alef Wasla, Keheh, Farsi Yeh, Allah ligature
+            ("\u{FB50}لكتاب", "الكتاب", "الكتاب"),
+            ("\u{FB8E}تاب", "کتاب", "كتاب"),
+            ("\u{FBFC}د", "ید", "يد"),
+            ("\u{FDF2}", "الله", "الله"),
+            // Pure-diacritic presentation forms must strip cleanly without injecting spaces
+            ("\u{FE70}مُشْرُوع\u{FC60}\u{FCF2}", "مشروع", "مشروع"),
+        ] {
+            assert_eq!(fold_case(pf), expected_strict, "strict PF: {pf:?}");
+            assert_eq!(normalize_arabic_search(pf), expected_search, "search PF: {pf:?}");
+        }
+
+        // Arabic-Indic (٠-٩) & Extended Arabic-Indic (۰-۹) digits fold to ASCII digits in search
+        assert_eq!(
+            normalize_arabic_search("تقرير_٢٠٢٦_٠١٢٣٤٥٦٧٨٩.pdf"),
+            normalize_arabic_search("تقرير_2026_0123456789.pdf")
+        );
+        assert_eq!(
+            normalize_arabic_search("گزارش_۱۴۰۵_۰۱۲۳۴۵۶۷۸۹.pdf"),
+            normalize_arabic_search("گزارش_1405_0123456789.pdf")
+        );
+        // Extended-A combining marks stripped
+        assert_eq!(
+            normalize_arabic_search("ق\u{08E4}ر\u{08F0}آن"),
+            normalize_arabic_search("قران")
+        );
+    }
+
+    #[test]
+    fn bidi_controls_and_zero_width_invisibles_cannot_hide_filenames_from_search() {
+        let spoofed = "invoice_\u{202E}fdp.exe";
+        assert!(contains_ignore_case(spoofed, "invoice_fdp.exe"));
+        assert!(contains_folded(spoofed, &fold_case("fdp.exe")));
+        assert!(normalize_arabic_search(spoofed).contains("invoice_fdp.exe"));
+
+        let hidden_arabic = "\u{FEFF}\u{200F}\u{061C}ت\u{200B}ق\u{200C}ر\u{200D}ي\u{2067}ر\u{2069}_\u{202A}الأمان\u{202C}.pdf";
+        assert!(contains_ignore_case(hidden_arabic, "تقرير_الأمان"));
+        assert!(contains_folded(hidden_arabic, &fold_case("تقرير_الأمان")));
+        assert!(normalize_arabic_search(hidden_arabic).contains(&normalize_arabic_search("تقرير_الامان")));
+        let mut reuse = String::from("stale");
+        fold_search_into(hidden_arabic, &mut reuse);
+        assert_eq!(reuse, normalize_arabic_search(hidden_arabic));
+        fold_search_into("ا\u{FEF7}مان", &mut reuse);
+        assert_eq!(reuse, normalize_arabic_search("الامان"));
+        assert_eq!(
+            typeahead_row(&[hidden_arabic, "other.txt"], "تقرير", 0),
+            Some(0)
+        );
+        assert_eq!(typeahead_row(&[spoofed], "\u{202E}", 0), None);
+    }
+
+    #[test]
+    fn glob_matches_filenames_containing_literal_asterisks_and_avoids_redos() {
+        assert!(matches_patterns("*.pdf", "*report.pdf"));
+        assert!(matches_patterns("*foo", "*bar_foo"));
+        assert!(matches_patterns("a*b", "a*xb"));
+        assert!(matches_patterns("*.pdf", "*تقرير.pdf"));
+        let f = Filter {
+            query: "*.pdf".into(),
+            ..Default::default()
+        };
+        assert!(f.accepts(&Entry::new("*report.pdf", EntryKind::File, 0, 0, 0, 0)));
+        assert!(f.accepts(&Entry::new("*تقرير.pdf", EntryKind::File, 0, 0, 0, 0)));
+
+        // Adversarial repeated-star ReDoS input must finish near-instantly
+        let pat = format!("{}b", "*a".repeat(150));
+        let name = "a".repeat(1500);
+        let t0 = std::time::Instant::now();
+        assert!(!matches_patterns(&pat, &name));
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
     }
 }
 

@@ -117,6 +117,7 @@ fn rules_are_grouped_by_folder_whatever_the_spelling() {
     assert!(rules_of_folder(&f, Path::new(r"C:\Users\Ali\Documents")).is_empty());
 }
 
+#[cfg(windows)]
 #[test]
 fn the_plan_of_a_real_folder_uses_the_apps_kinds_and_labels() {
     /// Removes the test's own folder even when an assertion fails.
@@ -185,6 +186,7 @@ fn the_plan_of_a_real_folder_uses_the_apps_kinds_and_labels() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(windows)]
 #[test]
 fn the_result_line_says_what_happened() {
     use rf_win::organize::{Report, Skip, Why};
@@ -307,6 +309,7 @@ fn a_run_comes_off_the_ctrl_z_stack_by_its_token_only_once() {
     assert!(forget_organized(0xfeed_0003));
 }
 
+#[cfg(windows)]
 #[test]
 fn a_junction_to_a_protected_place_is_refused_like_the_place_itself() {
     struct Cleanup(PathBuf, PathBuf);
@@ -363,6 +366,7 @@ fn a_junction_to_a_protected_place_is_refused_like_the_place_itself() {
     assert!(real.join("a.jpg").exists());
 }
 
+#[cfg(windows)]
 #[test]
 fn skipped_files_are_named_by_reason() {
     use rf_win::organize::{Skip, Why};

@@ -10,6 +10,8 @@
 //!   cargo run -p rf-win --example dock_icon_probe
 //!   cargo run -p rf-win --example dock_icon_probe -- --units 1,1.5,2        (monitor scale x dock size, default 1,1.25,1.5,2)
 
+#[cfg(windows)]
+mod win_example {
 use std::collections::BTreeMap;
 
 use rf_win::dock::iconload::{self, Used};
@@ -78,7 +80,7 @@ fn after(app: &DockApp, need: u32) -> (Option<Used>, Option<u32>) {
     (None, None)
 }
 
-fn main() {
+pub(super) fn main() {
     let args: Vec<String> = std::env::args().collect();
     let units: Vec<f32> = args
         .iter()
@@ -229,3 +231,12 @@ fn main() {
         );
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

@@ -7,6 +7,8 @@
 //! operations are run FOR REAL with the calling thread told there is no shell window, on files this probe creates in a temp folder of its
 //! own (and removes); the Recycle Bin is never touched. The activation manager is asked for an id that is no app (nothing starts).
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -15,7 +17,7 @@ use rf_win::engine_guard::{self, NoShellEngine, Op, Plan, with_no_shell};
 use rf_win::fileops::{self, Tracker, Transfer};
 use rf_win::shellhost::minimized::{MetricsApi, SystemMetrics};
 
-fn main() {
+pub(super) fn main() {
     println!("shell window exists: {}", engine_guard::shell_present());
     println!("shell now: {:?}", rf_win::shellhost::appcmd::shell_now());
 
@@ -115,3 +117,12 @@ fn main() {
     let r = rf_win::activate::packaged("rustyfiles.probe.NoSuchPackage_0000000000000!App", "");
     println!("   {:?} in {:?}", r.map_err(|e| e.to_string()), t.elapsed());
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

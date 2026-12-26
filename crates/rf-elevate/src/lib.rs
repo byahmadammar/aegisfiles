@@ -195,30 +195,171 @@ pub const DELETE_SHARED_MAX: usize = 256;
 pub const USB_ID_MAX: usize = 512;
 
 /// Whether `s` is a USB device instance id the helper may enable: printable ASCII without spaces or control characters, at most
-/// [`USB_ID_MAX`] bytes, and starting with `USB\` (compared without case, as Windows' ids are upper case in practice).
+/// [`USB_ID_MAX`] bytes, starting with `USB\` (compared without case, as Windows' ids are upper case in practice), and carrying
+/// non-empty path segments without traversal (`..`/`.`) or separators/colons.
 pub fn valid_usb_id(s: &str) -> bool {
-    (4..=USB_ID_MAX).contains(&s.len())
-        && s.bytes().all(|b| b.is_ascii_graphic())
-        && s[..4].eq_ignore_ascii_case("usb\\")
-}
-
-/// Whether `path` is an item directly inside `dir`: one name below it, not `dir` itself, no `..` or `.` anywhere. Pure (the helper
-/// passes the canonical Public Desktop and checks the item's folder on the disk too).
-pub fn is_direct_child_of(path: &std::path::Path, dir: &std::path::Path) -> bool {
-    if path.components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::ParentDir | std::path::Component::CurDir
-        )
-    }) {
+    if !(5..=USB_ID_MAX).contains(&s.len())
+        || !s.bytes().all(|b| b.is_ascii_graphic())
+        || !s[..4].eq_ignore_ascii_case("usb\\")
+    {
         return false;
     }
-    let (p, d) = (norm_win_path(path), norm_win_path(dir));
-    if d.is_empty()
-        || p.len() <= d.len() + 1
-        || !p.starts_with(&d)
-        || p.as_bytes()[d.len()] != b'\\'
-    {
+    let tail = &s[4..];
+    if tail.contains(['/', ':']) || tail.starts_with('\\') || tail.ends_with('\\') {
+        return false;
+    }
+    tail.split('\\')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// NTFS-accurate case folding for Windows path comparisons matching NTFS `$UpCase`:
+/// - Folds ASCII `A-Z` -> `a-z` (bijective with `$UpCase` ASCII `a-z` -> `A-Z`).
+/// - Folds non-ASCII BMP characters ONLY via 1-to-1 single-char BMP `.to_uppercase()`
+///   whose output stays non-ASCII BMP (`0x80..=0xFFFF`).
+/// This prevents ALL 31 `.to_lowercase()` false-aliasing groups (Kelvin `U+212A`, Sharp S `U+1E9E`
+/// vs `U+00DF`, Angstrom `U+212B` vs `U+00C5`, Ohm `U+2126` vs `U+03A9`, Theta `U+03F4` vs `U+0398`,
+/// Greek polytonic `U+1F88..=U+1FFC`, `U+0130`, `U+0131`, `U+017F`).
+fn ntfs_fold_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else if (c as u32) <= 0xFFFF {
+            let mut it = c.to_uppercase();
+            match (it.next(), it.next()) {
+                (Some(up), None) if !up.is_ascii() && (up as u32) <= 0xFFFF => out.push(up),
+                _ => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_reserved_dos_device_stem(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    if stem.is_empty() {
+        return false;
+    }
+    let up = stem.to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "CLOCK$"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
+    )
+}
+
+/// Strictly validates and normalizes a local Windows drive path (`X:\...` or `\\?\X:\...`) for
+/// privilege-boundary checks without consulting the filesystem.
+///
+/// Rejects UNC (`\\server\share`, `\\?\UNC\...`), device namespaces (`\\.\`, `\??\`,
+/// `\\?\Volume{...}`), drive-relative (`C:foo`) or relative paths, NTFS alternate data streams
+/// (`:`), ASCII control characters (`\0`..=`\x1f`), illegal filename characters, `.` / `..`
+/// segments (even under `\\?\` verbatim prefixes where `std::path::Components` yields them as
+/// `Component::Normal`), double backslashes, trailing dots/spaces on any segment, and reserved
+/// DOS device stems.
+fn strict_local_drive_path(path: &std::path::Path, allow_trailing_sep: bool) -> Option<String> {
+    let text = path.to_str()?;
+    if text.is_empty() || text.bytes().any(|b| b < 0x20) {
+        return None;
+    }
+    if !allow_trailing_sep && (text.ends_with('\\') || text.ends_with('/')) {
+        return None;
+    }
+    let norm = text.replace('/', "\\");
+    let stripped = if let Some(rest) = norm.strip_prefix(r"\\?\") {
+        // Accept `\\?\` ONLY for plain drive-letter roots (`\\?\X:\...`), never `\\?\UNC\` or `\\?\Volume...`.
+        rest
+    } else if norm.starts_with('\\') {
+        // Reject UNC (`\\server\share`), device (`\\.\...`), NT (`\??\...`), and root-relative (`\foo`).
+        return None;
+    } else {
+        norm.as_str()
+    };
+
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return None;
+    }
+    let drive = (bytes[0] as char).to_ascii_lowercase();
+    let tail_raw = &stripped[3..];
+    if tail_raw.contains([':', '<', '>', '"', '|', '?', '*']) {
+        return None;
+    }
+    let tail = if allow_trailing_sep {
+        tail_raw.strip_suffix('\\').unwrap_or(tail_raw)
+    } else {
+        tail_raw
+    };
+    let mut out = String::with_capacity(stripped.len());
+    out.push(drive);
+    out.push(':');
+    if !tail.is_empty() {
+        for seg in tail.split('\\') {
+            if seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || seg.ends_with('.')
+                || seg.ends_with(' ')
+                || is_reserved_dos_device_stem(seg)
+            {
+                return None;
+            }
+            out.push('\\');
+            out.push_str(&ntfs_fold_case(seg));
+        }
+    }
+    Some(out)
+}
+
+/// Whether `path` is an item directly inside `dir`: one name below it, not `dir` itself, no `..` or `.` anywhere
+/// (including under `\\?\` verbatim prefixes), no ADS, no UNC/device namespace, no trailing dots/spaces, and no
+/// reserved DOS device names. Pure (the helper passes the canonical Public Desktop and checks the item's folder
+/// on the disk too).
+pub fn is_direct_child_of(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    let (Some(p), Some(d)) = (
+        strict_local_drive_path(path, false),
+        strict_local_drive_path(dir, true),
+    ) else {
+        return false;
+    };
+    if p.len() <= d.len() + 1 || !p.starts_with(&d) || p.as_bytes()[d.len()] != b'\\' {
         return false;
     }
     !p[d.len() + 1..].contains('\\')
@@ -249,34 +390,46 @@ fn hex_decode(h: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn norm_win_path(p: &std::path::Path) -> String {
     let s = p.to_string_lossy().replace('/', "\\");
-    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    stripped.trim_end_matches('\\').to_ascii_lowercase()
+    let stripped = if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"unc\\"))
+        {
+            return ntfs_fold_case(format!(r"\\{}", &rest[4..]).trim_end_matches('\\'));
+        }
+        rest
+    } else {
+        s.as_str()
+    };
+    ntfs_fold_case(stripped.trim_end_matches('\\'))
 }
 
 /// Whether `path` is a `.lnk` strictly inside one of `allowed_roots` (pure path check; the helper
-/// passes canonicalized common Start Menu / Desktop directories).
+/// passes canonicalized common Start Menu / Desktop directories). Rejects traversal (including under
+/// `\\?\` verbatim prefixes), ADS (`:`), UNC/device namespaces, trailing separators/dots/spaces, and
+/// reserved DOS device names.
 pub fn is_allowed_shortcut_path(
     path: &std::path::Path,
     allowed_roots: &[std::path::PathBuf],
 ) -> bool {
-    if !path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-    {
+    let Some(p) = strict_local_drive_path(path, false) else {
+        return false;
+    };
+    let Some((_, leaf)) = p.rsplit_once('\\') else {
+        return false;
+    };
+    if leaf.len() <= 4 || !leaf.ends_with(".lnk") {
         return false;
     }
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return false;
-    }
-    let p = norm_win_path(path);
     allowed_roots.iter().any(|root| {
-        let r = norm_win_path(root);
-        !r.is_empty() && p.len() > r.len() && p.starts_with(&r) && p.as_bytes()[r.len()] == b'\\'
+        let Some(r) = strict_local_drive_path(root, true) else {
+            return false;
+        };
+        p.len() > r.len() + 1 && p.starts_with(&r) && p.as_bytes()[r.len()] == b'\\'
     })
 }
 
@@ -411,6 +564,7 @@ pub fn parse_version_answer(s: &str) -> Option<(u32, bool)> {
 /// keeps its name in its parent, and nothing below it is sent. A folder without a known descriptor counts as not listable.
 pub fn listable_folders(t: &mft::Table, listable: &mut dyn FnMut(u32) -> bool) -> Vec<bool> {
     const ROOT: u32 = 5;
+    const REPARSE: u32 = 0x400;
     let n = t.entries.len();
     let mut security = vec![0u32; n];
     for &(record, id) in &t.dir_security {
@@ -429,6 +583,9 @@ pub fn listable_folders(t: &mft::Table, listable: &mut dyn FnMut(u32) -> bool) -
     }
     let mut own: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
     let mut own_ok = |record: u32| -> bool {
+        if t.entries[record as usize].attrs & REPARSE != 0 {
+            return false;
+        }
         let id = security[record as usize];
         id != 0 && *own.entry(id).or_insert_with(|| listable(id))
     };
@@ -468,6 +625,7 @@ pub fn listable_folders(t: &mft::Table, listable: &mut dyn FnMut(u32) -> bool) -
     state.iter().map(|&s| s == 1).collect()
 }
 
+#[cfg(windows)]
 pub fn send_table<W: std::io::Write>(
     t: &mft::Table,
     letter: char,
@@ -837,6 +995,7 @@ mod tests {
         assert!(listable_folders(&t, &mut |_| true).iter().all(|s| !s));
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_table_goes_out_as_the_names_disk_usage_counts() {
         let t = small_table();
@@ -1014,6 +1173,168 @@ mod tests {
         assert!(!is_allowed_shortcut_path(
             std::path::Path::new(r"C:\Users\Public\Desktop"),
             &roots
+        ));
+    }
+
+    #[test]
+    fn redteam_privilege_boundary_rejects_verbatim_traversal_ads_unc_devices_and_trailing_dots() {
+        let desktop = std::path::Path::new(r"C:\Users\Public\Desktop");
+        let roots = vec![
+            std::path::PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu"),
+            std::path::PathBuf::from(r"C:\Users\Public\Desktop"),
+        ];
+
+        // 1. Verbatim `\\?\` prefix hides `.` and `..` from `Path::components()` on Windows
+        //    (yielding `Component::Normal("..")` instead of `Component::ParentDir`).
+        for bad_child in [
+            r"\\?\C:\Users\Public\Desktop\..",
+            r"\\?\C:\Users\Public\Desktop\.",
+            r"\\?\C:\Users\Public\Desktop\..\Documents",
+            r"\\?\C:\Users\Public\Desktop\.\Steam.lnk",
+            r"C:\Users\Public\Desktop\Steam.lnk:Zone.Identifier",
+            r"C:\Users\Public\Desktop\Steam.lnk:evil.lnk",
+            r"C:\Users\Public\Desktop\Steam.lnk.",
+            r"C:\Users\Public\Desktop\Steam.lnk ",
+            r"C:\Users\Public\Desktop\Tools\",
+            r"C:\Users\Public\Desktop\\Steam.lnk",
+            r"C:\Users\Public\Desktop\CON.lnk",
+            r"C:\Users\Public\Desktop\NUL",
+            r"C:\Users\Public\Desktop\COM1.txt",
+            r"C:\Users\Public\Desktop\COM0.txt",
+            r"C:\Users\Public\Desktop\COM¹.txt",
+            r"C:\Users\Public\Desktop\LPT9 .txt",
+            r"\\.\C:\Users\Public\Desktop\Steam.lnk",
+            r"\??\C:\Users\Public\Desktop\Steam.lnk",
+            r"\\?\UNC\server\share\Steam.lnk",
+            r"\\server\share\Steam.lnk",
+            "C:\\Users\\Public\\Desktop\\bad\nname.lnk",
+            "C:\\Users\\Public\\Desktop\\bad\0name.lnk",
+        ] {
+            assert!(
+                !is_direct_child_of(std::path::Path::new(bad_child), desktop),
+                "is_direct_child_of must reject: {bad_child:?}"
+            );
+        }
+
+        // UNC/device/malformed roots themselves must never authorize anything.
+        assert!(!is_direct_child_of(
+            std::path::Path::new(r"\\?\UNC\server\share\Steam.lnk"),
+            std::path::Path::new(r"\\?\UNC\server\share"),
+        ));
+        assert!(!is_direct_child_of(
+            std::path::Path::new(r"\\server\share\Steam.lnk"),
+            std::path::Path::new(r"\\server\share"),
+        ));
+
+        // Unicode case folding on non-ASCII folder names works consistently.
+        assert!(is_direct_child_of(
+            std::path::Path::new(r"C:\Users\özgür\Desktop\App.lnk"),
+            std::path::Path::new(r"C:\Users\Özgür\Desktop"),
+        ));
+
+        // 2. `is_allowed_shortcut_path` adversarial inputs.
+        for bad_lnk in [
+            r"\\?\C:\Users\Public\Desktop\..\Admin\evil.lnk",
+            r"\\?\C:\Users\Public\Desktop\..\..\Windows\System32\evil.lnk",
+            r"\\?\C:\Users\Public\Desktop\.\App.lnk",
+            r"C:\Users\Public\Desktop\App.lnk:hidden.lnk",
+            r"C:\Users\Public\Desktop\App.lnk\",
+            r"C:\Users\Public\Desktop\App.lnk.",
+            r"C:\Users\Public\Desktop\App.lnk ",
+            r"C:\Users\Public\Desktop\sub.\App.lnk",
+            r"C:\Users\Public\Desktop\sub \App.lnk",
+            r"C:\Users\Public\Desktop\.lnk",
+            r"C:\Users\Public\Desktop\CON.lnk",
+            r"C:\Users\Public\Desktop\CON .lnk",
+            r"C:\Users\Public\Desktop\LPT¹.lnk",
+            r"\\.\C:\Users\Public\Desktop\App.lnk",
+            r"\??\C:\Users\Public\Desktop\App.lnk",
+            r"\\?\UNC\server\share\App.lnk",
+            r"C:\Users\Public\Desktop\\App.lnk",
+            "C:\\Users\\Public\\Desktop\\evil\t.lnk",
+        ] {
+            assert!(
+                !is_allowed_shortcut_path(std::path::Path::new(bad_lnk), &roots),
+                "is_allowed_shortcut_path must reject: {bad_lnk:?}"
+            );
+        }
+
+        // 3. `valid_usb_id` rejects empty tail, traversal, double backslash, and colons.
+        for bad_usb in [
+            r"USB\",
+            r"usb\",
+            r"USB\..\PCI\VEN_1234",
+            r"USB\.\VID_1234",
+            r"USB\VID_1234\\1",
+            r"USB\VID_1234\",
+            r"USB\VID_1234/1",
+            r"USB\VID_1234:1",
+        ] {
+            assert!(!valid_usb_id(bad_usb), "valid_usb_id must reject: {bad_usb:?}");
+        }
+
+        // 4. `norm_win_path` handles mixed-case `\\?\unc\` without corrupting it to relative `unc\`.
+        assert_eq!(
+            norm_win_path(std::path::Path::new(r"\\?\unc\Server\Share\Sub\")),
+            r"\\server\share\sub"
+        );
+
+        // 5. NTFS-accurate case folding: Kelvin sign `U+212A` (`K`), dotted `İ` (`U+0130`), and
+        //    long s `ſ` (`U+017F`) must NEVER fold to ASCII `'k'`/`'i'`/`'s'`.
+        assert!(
+            !is_direct_child_of(
+                std::path::Path::new("C:\\Users\\Public\\Des\u{212A}top\\x.txt"),
+                desktop
+            ),
+            "Kelvin sign U+212A must not alias Public Desktop"
+        );
+        assert_ne!(
+            norm_win_path(std::path::Path::new("C:\\Users\\Public\\Des\u{212A}top")),
+            norm_win_path(desktop),
+            "norm_win_path must keep U+212A distinct from ASCII 'k'"
+        );
+        assert!(
+            !is_allowed_shortcut_path(
+                std::path::Path::new("C:\\Users\\Public\\Des\u{212A}top\\evil.lnk"),
+                &roots
+            ),
+            "Kelvin sign in parent dir must not authorize shortcut"
+        );
+        assert!(
+            !is_allowed_shortcut_path(
+                std::path::Path::new("C:\\Users\\Public\\Desktop\\file.ln\u{212A}"),
+                &roots
+            ),
+            "Kelvin sign in .lnK extension must not alias .lnk"
+        );
+        assert!(
+            !is_direct_child_of(
+                std::path::Path::new("C:\\Users\\Publ\u{0130}c\\Desktop\\x.txt"),
+                desktop
+            ),
+            "U+0130 must not alias ASCII 'i'"
+        );
+        // 6. All non-ASCII BMP pairs kept distinct by NTFS `$UpCase` (`ẞ`/`ß`, `Å`/`Å`, `Ω`/`Ω`, `ϴ`/`Θ`, Greek polytonic).
+        for (attack_path, allowed_dir) in [
+            ("C:\\Users\\Gro\u{1E9E}\\Desktop\\x.txt", "C:\\Users\\Gro\u{00DF}\\Desktop"),
+            ("C:\\Users\\\u{212B}ke\\Desktop\\x.txt", "C:\\Users\\\u{00C5}ke\\Desktop"),
+            ("C:\\Users\\\u{2126}\\Desktop\\x.txt", "C:\\Users\\\u{03A9}\\Desktop"),
+            ("C:\\Users\\\u{03F4}\\Desktop\\x.txt", "C:\\Users\\\u{0398}\\Desktop"),
+            ("C:\\Users\\\u{1F88}\\Desktop\\x.txt", "C:\\Users\\\u{1F80}\\Desktop"),
+        ] {
+            assert!(
+                !is_direct_child_of(std::path::Path::new(attack_path), std::path::Path::new(allowed_dir)),
+                "NTFS $UpCase must keep distinct: {attack_path:?} vs {allowed_dir:?}"
+            );
+            assert_ne!(
+                norm_win_path(std::path::Path::new(attack_path).parent().unwrap()),
+                norm_win_path(std::path::Path::new(allowed_dir)),
+                "norm_win_path must keep distinct: {attack_path:?} vs {allowed_dir:?}"
+            );
+        }
+        assert!(!is_allowed_shortcut_path(
+            std::path::Path::new("C:\\Users\\\u{2126}\\Desktop\\evil.lnk"),
+            &[std::path::PathBuf::from("C:\\Users\\\u{03A9}\\Desktop")],
         ));
     }
 }

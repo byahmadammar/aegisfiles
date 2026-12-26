@@ -35,6 +35,19 @@ fn ext_list(word: &str) -> Option<(bool, &str)> {
         .then_some((out, rest))
 }
 
+#[inline]
+fn is_bidi_or_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 pub fn parse(text: &str) -> NameFilter {
     let (mut exts, mut not_exts): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     let mut name: Vec<&str> = Vec::new();
@@ -48,6 +61,9 @@ pub fn parse(text: &str) -> NameFilter {
                     let e: String = e
                         .trim()
                         .trim_start_matches(['*', '.'])
+                        .chars()
+                        .filter(|&c| !is_bidi_or_zero_width(c))
+                        .collect::<String>()
                         .nfc()
                         .flat_map(char::to_lowercase)
                         .collect();
@@ -74,7 +90,19 @@ impl NameFilter {
         if self.exts.is_empty() && self.not_exts.is_empty() {
             return true;
         }
-        let ext = match name.rsplit_once('.') {
+        // Strip invisible BiDi/zero-width controls before extracting the extension so filenames
+        // such as `invoice_\u{202E}fdp.exe\u{202C}` cannot evade `ext:exe` or `-ext:exe`.
+        let clean_owned;
+        let clean_name: &str = if !name.is_ascii() && name.chars().any(is_bidi_or_zero_width) {
+            clean_owned = name
+                .chars()
+                .filter(|&c| !is_bidi_or_zero_width(c))
+                .collect::<String>();
+            &clean_owned
+        } else {
+            name
+        };
+        let ext = match clean_name.rsplit_once('.') {
             Some((stem, ext)) if !stem.is_empty() => ext,
             // no extension: not one asked for, and not one left out
             _ => return self.exts.is_empty(),
@@ -186,5 +214,37 @@ mod tests {
         let g = parse("rapor ext:pdf,docx -ext:docx");
         assert_eq!(g.name, "rapor");
         assert!(g.ext_ok("a.pdf") && !g.ext_ok("a.docx") && !g.ext_ok("a.txt"));
+    }
+
+    #[test]
+    fn bidi_and_zero_width_invisibles_cannot_evade_ext_filters() {
+        let include_exe = parse("ext:exe");
+        let exclude_exe = parse("-ext:exe");
+        let include_pdf = parse("ext:pdf");
+        for spoofed in [
+            "invoice_\u{202E}fdp.exe\u{202C}",
+            "invoice_\u{202E}fdp.exe",
+            "invoice.e\u{200B}x\u{2067}e\u{2069}\u{061C}",
+            "invoice.\u{200F}EXE\u{FEFF}",
+            "تقرير.\u{2066}exe\u{2069}",
+        ] {
+            assert!(
+                include_exe.ext_ok(spoofed),
+                "ext:exe must match BiDi/ZW spoofed name: {spoofed:?}"
+            );
+            assert!(
+                !exclude_exe.ext_ok(spoofed),
+                "-ext:exe must exclude BiDi/ZW spoofed name: {spoofed:?}"
+            );
+            assert!(
+                !include_pdf.ext_ok(spoofed),
+                "ext:pdf must not match spoofed .exe: {spoofed:?}"
+            );
+        }
+        // Leading invisible controls before a dotfile still count as extensionless
+        assert!(!parse("ext:lnk").ext_ok("\u{202E}.lnk"));
+        assert!(parse("-ext:lnk").ext_ok("\u{202E}.lnk"));
+        // Invisible controls in the filter query itself are stripped too
+        assert!(parse("ext:\u{200F}exe\u{200B}").ext_ok("app.exe"));
     }
 }

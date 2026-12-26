@@ -2,10 +2,12 @@
 //! `cargo run --release -p rf-win --example search_bench -- <folder> <query> [runs]`.
 //! Prints, per method, the time to the first hit and to the last, and the hit count.
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-fn main() -> anyhow::Result<()> {
+pub(super) fn main() -> anyhow::Result<()> {
     let mut a = std::env::args().skip(1);
     let root = PathBuf::from(a.next().expect("folder"));
     let query = a.next().expect("query");
@@ -75,3 +77,12 @@ fn main() -> anyhow::Result<()> {
     }
     Ok(())
 }
+}
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

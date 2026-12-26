@@ -1,6 +1,8 @@
 //! Per-thread CPU time of a process, with thread names:
 //! `cargo run --release -p rf-win --example thread_cpu -- <pid>`.
 
+#[cfg(windows)]
+mod win_example {
 use windows::Win32::Foundation::{CloseHandle, FILETIME};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -80,7 +82,7 @@ fn start_address(h: windows::Win32::Foundation::HANDLE) -> usize {
     }
 }
 
-fn main() {
+pub(super) fn main() {
     let pid: u32 = std::env::args().nth(1).expect("pid").parse().unwrap();
     let mods = modules(pid);
     let mut rows = Vec::new();
@@ -133,3 +135,12 @@ fn main() {
         println!("{ms:>8.0} ms  {id:>6}  {name}");
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

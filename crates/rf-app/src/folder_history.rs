@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 /// How many folders are kept (the least recently visited go first).
 const KEEP: usize = 500;
 const FILE: &str = "folder_history.json";
+/// Maximum size accepted when loading `folder_history.json` (16 MiB).
+const MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
 /// A burst of visits is written once, this long after the first of them.
 const SAVE_AFTER: Duration = Duration::from_secs(2);
 /// A folder left within this time for one inside it was only on the way there: the sidebar does not list it.
@@ -44,6 +46,8 @@ struct Store {
 }
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::default()));
+/// Serializes disk read-merge-write cycles across debounced saves, `flush_now()`, and `forget()`.
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 fn file() -> Option<PathBuf> {
     // tests load folders too: they must not read or write the user's own history
@@ -59,13 +63,61 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+fn check_existing_regular(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || rf_core::sec::is_symlink_or_reparse(path)?
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to access symlink or non-regular folder history file",
+                ));
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn read_regular_nofollow_retry(path: &Path) -> std::io::Result<String> {
+    let mut last = None;
+    for attempt in 0..3 {
+        match rf_core::sec::read_regular_to_string_nofollow(path, Some(MAX_HISTORY_BYTES)) {
+            Ok(t) => return Ok(t),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::InvalidInput
+                ) =>
+            {
+                return Err(e);
+            }
+            Err(e) => {
+                last = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("read failed")))
+}
+
 fn read_file() -> Vec<Visit> {
     let Some(p) = file() else { return Vec::new() };
     read_file_from(&p)
 }
 
 fn read_file_checked(path: &Path) -> Result<Vec<Visit>, std::io::Error> {
-    let text = match rf_core::read_config(path) {
+    if !check_existing_regular(path)? {
+        return Ok(Vec::new());
+    }
+    let text = match read_regular_nofollow_retry(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
@@ -126,7 +178,7 @@ fn key(p: &Path) -> String {
 pub fn record(loc: &Location) {
     let Location::Path(p) = loc else { return };
     let s = p.to_string_lossy();
-    if s.is_empty() || rf_core::history::redact_credentials(&s) != s {
+    if s.is_empty() || s.contains('\0') || rf_core::history::redact_credentials(&s) != s {
         return;
     }
     let mut st = STORE.lock();
@@ -192,43 +244,30 @@ fn merge(a: Vec<Visit>, b: Vec<Visit>) -> Vec<Visit> {
     out
 }
 
+fn write_visits_atomic(path: &Path, visits: &[Visit]) -> std::io::Result<()> {
+    let _ = check_existing_regular(path)?;
+    let json = serde_json::to_vec(visits).map_err(std::io::Error::other)?;
+    rf_core::sec::atomic_write_bytes_nofollow(path, &json)
+}
+
+#[cfg(test)]
 fn save_to_checked(path: &Path, incoming: &[Visit]) -> std::io::Result<()> {
-    let on_disk = match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e),
-        Ok(_) => read_file_checked(path)?,
-    };
+    let on_disk = read_file_checked(path)?;
     let merged = merge(incoming.to_vec(), on_disk);
-    let json = serde_json::to_vec(&merged).map_err(std::io::Error::other)?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    let res = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, path));
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
+    write_visits_atomic(path, &merged)
 }
 
 fn save() {
     let Some(path) = file() else { return };
-    // Fail-closed (A11): never overwrite an unreadable/locked/access-denied history file.
-    let on_disk = match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    let _io_guard = SAVE_LOCK.lock();
+    // Fail-closed (A11): never overwrite an unreadable/locked/access-denied/symlinked history file.
+    let on_disk = match read_file_checked(&path) {
+        Ok(v) => v,
         Err(e) => {
-            log::error!("folder history save ABORTED (stat failed): {e}");
+            log::error!("folder history save ABORTED (read/backup failed): {e}");
             STORE.lock().unreadable_on_load = true;
             return;
         }
-        Ok(_) => match read_file_checked(&path) {
-            Ok(v) => v,
-            Err(e) => {
-                log::error!("folder history save ABORTED (read/backup failed): {e}");
-                STORE.lock().unreadable_on_load = true;
-                return;
-            }
-        },
     };
     let mut st = STORE.lock();
     st.unreadable_on_load = false;
@@ -236,15 +275,7 @@ fn save() {
     take_in(&mut st, on_disk);
     let all = st.visits.clone();
     drop(st);
-    let Ok(json) = serde_json::to_vec(&all) else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &path)) {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = write_visits_atomic(&path, &all) {
         log::warn!("folder history save: {e}");
     }
 }
@@ -401,6 +432,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_sidebar_lists_the_last_folders_without_those_on_the_way() {
         let v = [
@@ -505,6 +537,69 @@ mod tests {
         record(&Location::Path(PathBuf::from(
             "ftp://user:secret@host/share",
         )));
+        record(&Location::Path(PathBuf::from("/tmp/evil\0path")));
         assert_eq!(snapshot().len(), before);
+    }
+
+    #[test]
+    fn save_to_checked_merges_atomic_and_backs_up_corrupt_regular_file() {
+        let dir = std::env::temp_dir().join(format!("rf-fh-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("folder_history.json");
+
+        std::fs::write(&path, "{broken json").unwrap();
+        save_to_checked(&path, &[visit("/work/a", 10, 1)]).unwrap();
+        let loaded = read_file_from(&path);
+        assert_eq!(loaded, vec![visit("/work/a", 10, 1)]);
+        let backups = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bozuk-"))
+            .count();
+        assert_eq!(backups, 1, "corrupt regular history file must be backed up");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        // Directory at target must fail closed without clobbering.
+        assert!(save_to_checked(&dir, &[visit("/work/b", 20, 1)]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_history_rejects_symlink_fifo_and_predictable_tmp_clobber() {
+        let dir = std::env::temp_dir().join(format!("rf-fh-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.json");
+        std::fs::write(&victim, b"DO-NOT-CLOBBER").unwrap();
+
+        // 1. Symlink at target path must be refused on read & save, never backed up as corrupt.
+        let link = dir.join("history_link.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(read_file_checked(&link).is_err());
+        assert!(save_to_checked(&link, &[visit("/x", 1, 1)]).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"DO-NOT-CLOBBER");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+
+        // 2. Pre-placed legacy predictable `.json.<pid>.tmp` symlink must not be clobbered.
+        let target = dir.join("folder_history.json");
+        let legacy_tmp = target.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &legacy_tmp).unwrap();
+        save_to_checked(&target, &[visit("/safe", 42, 2)]).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"DO-NOT-CLOBBER");
+        assert_eq!(read_file_from(&target), vec![visit("/safe", 42, 2)]);
+
+        // 3. FIFO at target path must be rejected without blocking on read and save.
+        let fifo = dir.join("trap.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success());
+        assert!(read_file_checked(&fifo).is_err());
+        assert!(save_to_checked(&fifo, &[visit("/y", 2, 1)]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

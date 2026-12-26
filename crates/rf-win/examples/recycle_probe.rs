@@ -10,10 +10,12 @@
 //!
 //! Nothing is deleted, restored, emptied or written.
 
+#[cfg(windows)]
+mod win_example {
 use rf_core::recycle_bin::BinSettingsStore;
 use windows_registry::CURRENT_USER;
 
-fn main() {
+pub(super) fn main() {
     rf_win::shell::ensure_com();
     match rf_win::recycle::attribute_survey() {
         Ok((items, folder, folder_stream, fs_dir, disagree)) => {
@@ -68,3 +70,12 @@ fn main() {
         None => println!("ShellState: not present"),
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

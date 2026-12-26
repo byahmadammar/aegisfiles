@@ -10,6 +10,8 @@
 //!
 //!   cargo run -p rf-win --example dockmenu_probe
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -27,7 +29,7 @@ fn own_pin_file() -> PathBuf {
     dir.join(ownpins::FILE)
 }
 
-fn main() {
+pub(super) fn main() {
     let t = Instant::now();
     let windows_pins = pins::read_pins();
     println!(
@@ -254,3 +256,12 @@ fn main() {
         );
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

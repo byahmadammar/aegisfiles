@@ -21,6 +21,8 @@
 //! contact sheet to `--out`: a crop of `--crop W,H` (default 260,240) around the lens for every frame, four per row. The time of each
 //! frame is printed. Nothing is shown on any screen.
 
+#[cfg(windows)]
+mod win_example {
 use std::error::Error;
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
@@ -366,9 +368,18 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn main() {
+pub(super) fn main() {
     if let Err(e) = run() {
         eprintln!("glass_shot: {e}");
         std::process::exit(1);
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

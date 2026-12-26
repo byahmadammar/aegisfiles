@@ -10,8 +10,13 @@ use serde::{Deserialize, Serialize};
 /// The most entries kept.
 const MAX: usize = 500;
 
+/// Maximum size accepted when loading `hyperdownload-history.json` (16 MiB).
+const MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Bumped at every change: a page that drew the list at another number reads it again.
 static GENERATION: AtomicU64 = AtomicU64::new(1);
+/// Serializes read-modify-write updates (`record` / `forget` / `clear`) across threads.
+static IO_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -39,27 +44,53 @@ pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
 }
 
+pub(crate) fn load_from(path: &Path) -> Vec<Entry> {
+    match rf_core::sec::read_regular_to_vec_nofollow(path, Some(MAX_HISTORY_BYTES)) {
+        Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            log::warn!("hd_history load {}: {e}", path.display());
+            Vec::new()
+        }
+    }
+}
+
+pub(crate) fn save_to(path: &Path, list: &[Entry]) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || rf_core::sec::is_symlink_or_reparse(path)?
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to overwrite symlink or non-regular file",
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let bytes = serde_json::to_vec_pretty(list)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    rf_core::sec::atomic_write_bytes_nofollow(path, &bytes)
+}
+
 /// The entries, newest first.
 pub fn load() -> Vec<Entry> {
-    file()
-        .and_then(|f| std::fs::read(f).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    file().map(|f| load_from(&f)).unwrap_or_default()
 }
 
 fn save(list: &[Entry]) {
     let Some(f) = file() else { return };
-    if let Some(d) = f.parent() {
-        let _ = std::fs::create_dir_all(d);
+    match save_to(&f, list) {
+        Ok(()) => {
+            GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(e) => {
+            log::warn!("hd_history save {}: {e}", f.display());
+        }
     }
-    let tmp = f.with_extension("json.tmp");
-    if serde_json::to_vec_pretty(list)
-        .ok()
-        .is_some_and(|b| std::fs::write(&tmp, b).is_ok())
-    {
-        let _ = std::fs::rename(&tmp, &f);
-    }
-    GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// `list` with `e` put first: an older entry for the same file goes, and the list keeps at most [`MAX`].
@@ -72,11 +103,13 @@ pub fn with_entry(mut list: Vec<Entry>, e: Entry) -> Vec<Entry> {
 
 /// Adds a finished download.
 pub fn record(e: Entry) {
+    let _guard = IO_LOCK.lock();
     save(&with_entry(load(), e));
 }
 
 /// Takes one file off the list (the file itself stays).
 pub fn forget(path: &Path) {
+    let _guard = IO_LOCK.lock();
     let mut list = load();
     list.retain(|e| e.path != path);
     save(&list);
@@ -84,6 +117,7 @@ pub fn forget(path: &Path) {
 
 /// Empties the list (the files stay).
 pub fn clear() {
+    let _guard = IO_LOCK.lock();
     save(&[]);
 }
 
@@ -127,5 +161,57 @@ mod tests {
         });
         assert_eq!(many.len(), MAX);
         assert_eq!(many[0].name, (MAX + 9).to_string());
+    }
+
+    #[test]
+    fn save_to_and_load_from_roundtrip_and_reject_dir() {
+        let dir = std::env::temp_dir().join(format!("rf-hd-hist-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hyperdownload-history.json");
+        let list = vec![e("alpha.bin", 100), e("beta.bin", 50)];
+        save_to(&file, &list).unwrap();
+        assert_eq!(load_from(&file), list);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(save_to(&dir, &list).is_err());
+        assert!(load_from(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hd_history_rejects_symlink_fifo_and_predictable_tmp_clobber() {
+        let dir = std::env::temp_dir().join(format!("rf-hd-hist-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.json");
+        std::fs::write(&victim, b"[{\"name\":\"secret\",\"path\":\"/s\",\"size\":1,\"finished_ms\":1}]").unwrap();
+
+        // 1. Symlink at target path must be refused on both load_from and save_to.
+        let link = dir.join("history_link.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(load_from(&link).is_empty(), "load_from must not follow symlinks");
+        assert!(save_to(&link, &[e("x", 1)]).is_err(), "save_to must refuse symlinks");
+        assert!(std::fs::read_to_string(&victim).unwrap().contains("secret"));
+
+        // 2. Pre-placed legacy predictable `.json.tmp` symlink must not be clobbered.
+        let target = dir.join("hyperdownload-history.json");
+        let legacy_tmp = target.with_extension("json.tmp");
+        std::os::unix::fs::symlink(&victim, &legacy_tmp).unwrap();
+        save_to(&target, &[e("ok", 2)]).unwrap();
+        assert!(std::fs::read_to_string(&victim).unwrap().contains("secret"));
+        assert_eq!(load_from(&target), vec![e("ok", 2)]);
+
+        // 3. FIFO must be rejected without blocking on load_from and save_to.
+        let fifo = dir.join("trap.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success());
+        assert!(load_from(&fifo).is_empty());
+        assert!(save_to(&fifo, &[e("x", 1)]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

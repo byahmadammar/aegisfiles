@@ -1,6 +1,9 @@
 //! The Settings speed test without the UI: `cargo run --release -p rf-app --example bench_cli
 //! -- [quick]`. Needs target/release/rustyfiles.exe built. Prints the results as JSON.
 
+#[cfg(target_os = "linux")]
+extern crate rf_linux as rf_win;
+
 use std::sync::atomic::AtomicBool;
 
 fn main() -> anyhow::Result<()> {

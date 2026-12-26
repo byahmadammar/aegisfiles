@@ -682,7 +682,7 @@ impl ImageView {
         }
         if let Some(png) = self.png_bytes() {
             cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
-                ImageFormat::Png,
+                ImageFormat::PNG,
                 png,
             )));
         }

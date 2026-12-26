@@ -185,29 +185,70 @@ pub fn read_state(path: &Path) -> FileState {
     }
 }
 
+/// Maximum symlink hops followed when resolving a dotfile-symlinked settings path.
+const MAX_SYMLINK_HOPS: usize = 40;
+
 /// The file a save should write: `path` itself, unless it is a symbolic link, in which case the file the link points at
 /// (followed link by link, so a link to a link lands on the real file, and a dangling link lands on the file it names).
 /// Writing the temporary file beside the target and renaming it there keeps the link in place; renaming over the link
 /// itself would replace it with a plain file and silently cut a settings file kept in a dotfiles folder loose from it.
-fn resolved_path(path: &Path) -> std::path::PathBuf {
+/// Rejects symlink loops (chains exceeding [`MAX_SYMLINK_HOPS`]) and unreadable link metadata.
+fn resolved_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
     let mut at = path.to_path_buf();
-    for _ in 0..40 {
-        let Ok(meta) = std::fs::symlink_metadata(&at) else {
-            break;
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let meta = match std::fs::symlink_metadata(&at) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(at),
+            Err(e) => return Err(e),
         };
-        if !meta.file_type().is_symlink() {
-            break;
+        let is_link = meta.file_type().is_symlink();
+        #[cfg(windows)]
+        let is_reparse = {
+            use std::os::windows::fs::MetadataExt;
+            (meta.file_attributes() & 0x0400) != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse = false;
+        if !is_link {
+            if is_reparse {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to write settings through a non-symlink reparse point",
+                ));
+            }
+            return Ok(at);
         }
-        let Ok(target) = std::fs::read_link(&at) else {
-            break;
-        };
+        let target = std::fs::read_link(&at)?;
         at = if target.is_absolute() {
             target
         } else {
             at.parent().map(|dir| dir.join(&target)).unwrap_or(target)
         };
     }
-    at
+    // After MAX_SYMLINK_HOPS hops, if `at` is STILL a symlink (or reparse point), reject the loop.
+    match std::fs::symlink_metadata(&at) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "too many levels of symbolic links (symlink loop)",
+                ));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if (meta.file_attributes() & 0x0400) != 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to write settings through a non-symlink reparse point",
+                    ));
+                }
+            }
+            Ok(at)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(at),
+        Err(e) => Err(e),
+    }
 }
 
 /// Saves `mine` into the file at `path` by the rule above. Under a lock that all processes of the session share.
@@ -216,7 +257,13 @@ pub fn save_with(path: &Path, baseline: &Table, mine: &Table) -> Saved {
     if changes(baseline, mine).is_empty() {
         return Saved::Nothing;
     }
-    let resolved = resolved_path(path);
+    let resolved = match resolved_path(path) {
+        Ok(p) => p,
+        Err(e) => {
+            log::warn!("settings save refused ({}): {e}", path.display());
+            return Saved::Failed;
+        }
+    };
     let path = &resolved;
     let _lock = FileLock::acquire(path);
     let state = read_state(path);
@@ -249,22 +296,39 @@ pub fn save_with(path: &Path, baseline: &Table, mine: &Table) -> Saved {
             return Saved::Failed;
         }
     }
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    // write-then-rename so a crash never leaves a half-written file; a name of its own per write
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("toml.{}.{}.tmp", std::process::id(), n));
-    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok() {
-        if replaced {
-            Saved::ReplacedBroken
-        } else {
-            Saved::Wrote
+    // `path` is already the resolved non-symlink target (keeping any dotfile symlink intact).
+    // Refuse if `path` became a symlink, directory, or non-regular file (e.g. FIFO) in the meantime.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || rf_core::sec::is_symlink_or_reparse(path).unwrap_or(true)
+            {
+                log::warn!(
+                    "settings save refused: resolved target '{}' is not a plain regular file",
+                    path.display()
+                );
+                return Saved::Failed;
+            }
         }
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-        Saved::Failed
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            log::warn!("settings save stat '{}': {e}", path.display());
+            return Saved::Failed;
+        }
+    }
+    match rf_core::sec::atomic_write_bytes_nofollow(path, text.as_bytes()) {
+        Ok(()) => {
+            if replaced {
+                Saved::ReplacedBroken
+            } else {
+                Saved::Wrote
+            }
+        }
+        Err(e) => {
+            log::warn!("settings save '{}': {e}", path.display());
+            Saved::Failed
+        }
     }
 }
 
@@ -297,6 +361,26 @@ pub fn save_tracked(
     saved
 }
 
+fn lock_key_hex(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = path
+        .parent()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .and_then(|p| path.file_name().map(|n| p.join(n)))
+        .unwrap_or_else(|| path.to_path_buf());
+    let mut hasher = Sha256::new();
+    #[cfg(windows)]
+    {
+        hasher.update(canonical.to_string_lossy().to_lowercase().as_bytes());
+    }
+    #[cfg(not(windows))]
+    {
+        hasher.update(canonical.as_os_str().as_encoded_bytes());
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    rf_core::sec::encode_hex_lower(&digest[..16])
+}
+
 /// A mutex shared by every process of the user's session that saves this file, so that two saves do not read-modify-write at the
 /// same moment. Waits at most three seconds; if it cannot be had the save goes on without it (the window for a lost change is the few
 /// milliseconds between a read and a rename, against a settings file that would never be saved at all).
@@ -309,12 +393,8 @@ impl FileLock {
         use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
         use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
         use windows::core::PCWSTR;
-        let key = path.to_string_lossy().to_lowercase();
-        let mut h: u32 = 0x811c_9dc5;
-        for b in key.bytes() {
-            h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
-        }
-        let name = rf_win::wide::wide(format!("Local\\rustyfiles-settings-{h:08x}"));
+        let key = lock_key_hex(path);
+        let name = rf_win::wide::wide(format!("Local\\rustyfiles-settings-{key}"));
         let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }.ok()?;
         let got = unsafe { WaitForSingleObject(handle, 3_000) };
         if got == WAIT_OBJECT_0 || got == WAIT_ABANDONED {
@@ -340,12 +420,205 @@ impl Drop for FileLock {
 }
 
 #[cfg(not(windows))]
-struct FileLock;
+struct InProcLockGuard {
+    key: String,
+}
+
+#[cfg(not(windows))]
+impl InProcLockGuard {
+    fn table() -> &'static (
+        std::sync::Mutex<std::collections::HashSet<String>>,
+        std::sync::Condvar,
+    ) {
+        static TABLE: std::sync::OnceLock<(
+            std::sync::Mutex<std::collections::HashSet<String>>,
+            std::sync::Condvar,
+        )> = std::sync::OnceLock::new();
+        TABLE.get_or_init(|| {
+            (
+                std::sync::Mutex::new(std::collections::HashSet::new()),
+                std::sync::Condvar::new(),
+            )
+        })
+    }
+
+    fn acquire(key: String, deadline: std::time::Instant) -> Option<Self> {
+        let (mu, cv) = Self::table();
+        let mut held = mu.lock().unwrap_or_else(|e| e.into_inner());
+        while held.contains(&key) {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, _) = cv
+                .wait_timeout(held, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            held = guard;
+        }
+        held.insert(key.clone());
+        Some(Self { key })
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for InProcLockGuard {
+    fn drop(&mut self) {
+        let (mu, cv) = Self::table();
+        let mut held = mu.lock().unwrap_or_else(|e| e.into_inner());
+        held.remove(&self.key);
+        cv.notify_all();
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))
+))]
+const UNIX_O_NONBLOCK: i32 = 0o4000;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "mips", target_arch = "mips64")
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0080;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+const UNIX_O_NONBLOCK: i32 = 0x4000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0004;
+
+#[cfg(not(windows))]
+struct FileLock {
+    _file: Option<std::fs::File>,
+    _in_proc: InProcLockGuard,
+}
 
 #[cfg(not(windows))]
 impl FileLock {
-    fn acquire(_path: &Path) -> Option<FileLock> {
-        Some(FileLock)
+    #[cfg(unix)]
+    fn acquire_cross_process(key: &str, deadline: std::time::Instant) -> Option<std::fs::File> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+        let base = dirs::runtime_dir().or_else(dirs::cache_dir)?;
+        let lock_dir = base.join("rustyfiles-locks");
+        if std::fs::symlink_metadata(&lock_dir).is_err() {
+            let mut b = std::fs::DirBuilder::new();
+            b.recursive(true).mode(0o700);
+            if b.create(&lock_dir).is_err() {
+                return None;
+            }
+        }
+        let dir_meta = std::fs::symlink_metadata(&lock_dir).ok()?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            log::warn!(
+                "settings: refusing unsafe lock directory '{}'",
+                lock_dir.display()
+            );
+            return None;
+        }
+        if (dir_meta.mode() & 0o077) != 0 {
+            log::warn!(
+                "settings: lock directory '{}' has group/other permissions; skipping file lock",
+                lock_dir.display()
+            );
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(self_meta) = std::fs::metadata("/proc/self")
+            && dir_meta.uid() != self_meta.uid()
+        {
+            log::warn!(
+                "settings: lock directory '{}' not owned by current user; skipping file lock",
+                lock_dir.display()
+            );
+            return None;
+        }
+
+        let lock_path = lock_dir.join(format!("settings-{key}.lock"));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK)
+            .open(&lock_path)
+            .ok()?;
+        let file_meta = file.metadata().ok()?;
+        if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+            return None;
+        }
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        log::warn!(
+                            "settings: the save lock could not be had in 3 s; saving without it"
+                        );
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn acquire(path: &Path) -> Option<FileLock> {
+        let key = lock_key_hex(path);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let in_proc = InProcLockGuard::acquire(key.clone(), deadline)?;
+        #[cfg(unix)]
+        let file = Self::acquire_cross_process(&key, deadline);
+        #[cfg(not(unix))]
+        let file = None;
+        Some(FileLock {
+            _file: file,
+            _in_proc: in_proc,
+        })
     }
 }
 
@@ -797,5 +1070,79 @@ size = 9
             );
         }
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loop_is_rejected_and_predictable_tmp_and_fifo_are_safe() {
+        let p = scratch("sec");
+        let dir = p.parent().unwrap().to_path_buf();
+        let base = table("a = 1\n");
+        let mine = table("a = 2\n");
+
+        // 1. Direct symlink loop (`loop_a -> loop_b -> loop_a`) must be rejected after 40 hops.
+        let loop_a = dir.join("loop_a.toml");
+        let loop_b = dir.join("loop_b.toml");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+        assert_eq!(
+            save_with(&loop_a, &base, &mine),
+            Saved::Failed,
+            "symlink loop must fail instead of overwriting the link"
+        );
+        assert!(
+            std::fs::symlink_metadata(&loop_a)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "loop symlink must remain untouched"
+        );
+
+        // 2. Chain exceeding MAX_SYMLINK_HOPS (41 symlinks -> real file) must be rejected.
+        let chain_dir = dir.join("chain");
+        std::fs::create_dir_all(&chain_dir).unwrap();
+        let real = chain_dir.join("real.toml");
+        std::fs::write(&real, "a = 1\n").unwrap();
+        let mut prev = real.clone();
+        for i in 0..41 {
+            let link = chain_dir.join(format!("l{i}.toml"));
+            std::os::unix::fs::symlink(&prev, &link).unwrap();
+            prev = link;
+        }
+        assert_eq!(save_with(&prev, &base, &mine), Saved::Failed);
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "a = 1\n");
+
+        // 3. Valid multi-hop symlink chain (3 hops) writes target and preserves links.
+        let hop2 = chain_dir.join("l2.toml");
+        assert_eq!(save_with(&hop2, &base, &mine), Saved::Wrote);
+        assert_eq!(table(&std::fs::read_to_string(&real).unwrap()), mine);
+        assert!(
+            std::fs::symlink_metadata(&hop2)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // 4. Pre-placed predictable `.toml.<pid>.<n>.tmp` symlinks must NOT be clobbered.
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"SAFE-VICTIM").unwrap();
+        std::fs::write(&p, "a = 1\n").unwrap();
+        for n in 0..=4 {
+            let legacy_tmp = p.with_extension(format!("toml.{}.{n}.tmp", std::process::id()));
+            std::os::unix::fs::symlink(&victim, &legacy_tmp).unwrap();
+        }
+        assert_eq!(save_with(&p, &base, &mine), Saved::Wrote);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"SAFE-VICTIM");
+
+        // 5. FIFO at target path must fail cleanly without hanging.
+        let fifo = dir.join("trap.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success());
+        assert_eq!(save_with(&fifo, &base, &mine), Saved::Unreadable);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

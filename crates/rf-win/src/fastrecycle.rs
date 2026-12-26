@@ -40,13 +40,39 @@ pub fn info_bytes(size: u64, deleted: u64, original: &str) -> Vec<u8> {
 }
 
 /// The name an item gets in the bin, from six characters: `$R` + them + the item's extension (as Windows names them; a folder
-/// with a dot in its name keeps that "extension" too).
+/// with a dot in its name keeps that "extension" too). Strips invalid path/ADS characters from extensions.
 pub fn bin_names(item: &Path, six: &str) -> (String, String) {
-    let ext = item
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
+    let leaf_has_bad = item.file_name().is_some_and(|n| {
+        let s = n.to_string_lossy();
+        s.contains([':', '\\', '/', '\0']) || s.bytes().any(|b| b < 0x20)
+    });
+    let ext = if leaf_has_bad {
+        String::new()
+    } else {
+        item.extension()
+            .and_then(|e| {
+                let s = e.to_string_lossy();
+                if s.is_empty()
+                    || s.contains([':', '\\', '/', '\0'])
+                    || s.bytes().any(|b| b < 0x20)
+                {
+                    None
+                } else {
+                    Some(format!(".{s}"))
+                }
+            })
+            .unwrap_or_default()
+    };
     (format!("$R{six}{ext}"), format!("$I{six}{ext}"))
+}
+
+fn random_seed(extra: u64) -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(extra);
+    h.write_u32(std::process::id());
+    h.finish()
 }
 
 /// Six characters of the bin's alphabet (A-Z, 0-9) from a number.
@@ -73,17 +99,23 @@ fn attrs_of(m: &std::fs::Metadata) -> u32 {
     m.file_attributes()
 }
 
-/// Bytes in a file or a folder and everything under it (links and junctions are not followed: their targets are not moved).
+fn is_reparse_attr(attrs: u32) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+/// Bytes in a file or a folder and everything under it (links, junctions, and reparse points are not followed: their targets are not moved).
 /// The second answer says whether the item or anything under it lives only in the cloud. Such a folder is not entered.
 fn size_of(p: &Path) -> (u64, bool) {
     let Ok(m) = std::fs::symlink_metadata(p) else {
         return (0, false);
     };
-    let cloud = online_only(attrs_of(&m));
-    if !m.is_dir() || cloud {
+    let attrs = attrs_of(&m);
+    let cloud = online_only(attrs);
+    if !m.is_dir() || is_reparse_attr(attrs) || cloud {
         return (m.len(), cloud);
     }
-    let mut total = 0;
+    let mut total = 0u64;
     let mut cloud = false;
     let mut stack = vec![p.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -93,12 +125,17 @@ fn size_of(p: &Path) -> (u64, bool) {
         for e in rd.flatten() {
             // (on Windows the entry's metadata comes from the directory listing itself: no extra call per file)
             let Ok(m) = e.metadata() else { continue };
-            let entry_cloud = online_only(attrs_of(&m));
+            let e_attrs = attrs_of(&m);
+            let entry_cloud = online_only(e_attrs);
             cloud |= entry_cloud;
-            if m.is_dir() && !m.file_type().is_symlink() && !entry_cloud {
+            if m.is_dir()
+                && !m.file_type().is_symlink()
+                && !is_reparse_attr(e_attrs)
+                && !entry_cloud
+            {
                 stack.push(e.path());
             } else {
-                total += m.len();
+                total = total.saturating_add(m.len());
             }
         }
     }
@@ -111,24 +148,30 @@ pub(crate) fn size_of_parallel(p: &Path) -> (u64, bool) {
     let Ok(m) = std::fs::symlink_metadata(p) else {
         return (0, false);
     };
-    let cloud = online_only(attrs_of(&m));
-    if !m.is_dir() || cloud {
+    let attrs = attrs_of(&m);
+    let cloud = online_only(attrs);
+    if !m.is_dir() || is_reparse_attr(attrs) || cloud {
         return (m.len(), cloud);
     }
     let Ok(rd) = std::fs::read_dir(p) else {
         return (0, false);
     };
-    let mut total = 0;
+    let mut total = 0u64;
     let mut cloud = false;
     let mut dirs = Vec::new();
     for e in rd.flatten() {
         let Ok(m) = e.metadata() else { continue };
-        let entry_cloud = online_only(attrs_of(&m));
+        let e_attrs = attrs_of(&m);
+        let entry_cloud = online_only(e_attrs);
         cloud |= entry_cloud;
-        if m.is_dir() && !m.file_type().is_symlink() && !entry_cloud {
+        if m.is_dir()
+            && !m.file_type().is_symlink()
+            && !is_reparse_attr(e_attrs)
+            && !entry_cloud
+        {
             dirs.push(e.path());
         } else {
-            total += m.len();
+            total = total.saturating_add(m.len());
         }
     }
     let threads = std::thread::available_parallelism()
@@ -139,8 +182,10 @@ pub(crate) fn size_of_parallel(p: &Path) -> (u64, bool) {
         let (bytes, inner_cloud) = dirs
             .iter()
             .map(|d| size_of(d))
-            .fold((0, false), |(b, c), (db, dc)| (b + db, c || dc));
-        return (total + bytes, cloud || inner_cloud);
+            .fold((0u64, false), |(b, c), (db, dc)| {
+                (b.saturating_add(db), c || dc)
+            });
+        return (total.saturating_add(bytes), cloud || inner_cloud);
     }
     let groups: Vec<&[PathBuf]> = dirs.chunks(dirs.len().div_ceil(threads)).collect();
     let (bytes, inner_cloud) = std::thread::scope(|s| {
@@ -150,25 +195,106 @@ pub(crate) fn size_of_parallel(p: &Path) -> (u64, bool) {
                 s.spawn(move || {
                     g.iter()
                         .map(|d| size_of(d))
-                        .fold((0, false), |(b, c), (db, dc)| (b + db, c || dc))
+                        .fold((0u64, false), |(b, c), (db, dc)| {
+                            (b.saturating_add(db), c || dc)
+                        })
                 })
             })
             .collect();
         handles
             .into_iter()
             .map(|h| h.join().unwrap_or((0, false)))
-            .fold((0, false), |(b, c), (db, dc)| (b + db, c || dc))
+            .fold((0u64, false), |(b, c), (db, dc)| {
+                (b.saturating_add(db), c || dc)
+            })
     });
-    (total + bytes, cloud || inner_cloud)
+    (total.saturating_add(bytes), cloud || inner_cloud)
 }
 
 /// `X:\` of a plain drive-letter path, `None` for anything else (a share, a device path).
 fn drive_root(p: &Path) -> Option<String> {
-    let s = p.to_string_lossy();
+    let s = p.to_string_lossy().replace('/', "\\");
     let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
     let b = s.as_bytes();
     (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\')
         .then(|| format!("{}:\\", (b[0] as char).to_ascii_uppercase()))
+}
+
+/// NTFS-accurate case folding matching NTFS `$UpCase`: folds ASCII `A-Z` -> `a-z`, and folds
+/// non-ASCII BMP characters ONLY via 1-to-1 single-char BMP `.to_uppercase()`.
+fn ntfs_fold_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else if (c as u32) <= 0xFFFF {
+            let mut it = c.to_uppercase();
+            match (it.next(), it.next()) {
+                (Some(up), None) if !up.is_ascii() && (up as u32) <= 0xFFFF => out.push(up),
+                _ => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Lexically normalizes a local drive path for Recycle Bin containment comparisons: strips
+/// `\\?\` / `\??\` / `\\.\`, collapses duplicate `\`, `.`, `..` (including `".. "`), and trailing
+/// Win32 dots/spaces, and applies NTFS-accurate case folding.
+fn norm_recycle_path(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let unprefixed = s
+        .strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix(r"\??\"))
+        .or_else(|| s.strip_prefix(r"\\.\"))
+        .unwrap_or(&s);
+    let b = unprefixed.as_bytes();
+    let (prefix, rest) =
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\') {
+            (&unprefixed[..2], unprefixed[2..].trim_start_matches('\\'))
+        } else {
+            ("", unprefixed)
+        };
+    let mut segs: Vec<&str> = Vec::new();
+    for raw_seg in rest.split('\\') {
+        let no_space = raw_seg.trim_end_matches(' ');
+        if no_space.is_empty() || no_space == "." {
+            continue;
+        }
+        if no_space == ".." {
+            if !segs.is_empty() {
+                segs.pop();
+            } else if prefix.is_empty() {
+                segs.push("..");
+            }
+            continue;
+        }
+        let clean = no_space.trim_end_matches(['.', ' ']);
+        if clean.is_empty() {
+            continue;
+        }
+        segs.push(clean);
+    }
+    let mut out = prefix.to_string();
+    for seg in segs {
+        if !out.is_empty() && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push_str(seg);
+    }
+    ntfs_fold_case(out.trim_end_matches('\\'))
+}
+
+fn is_inside_recycle_bin(p: &Path, root: &str) -> bool {
+    let stripped = norm_recycle_path(p);
+    let bin_lower = norm_recycle_path(Path::new(&format!("{root}$recycle.bin")));
+    !bin_lower.is_empty()
+        && (stripped == bin_lower
+            || stripped
+                .strip_prefix(&bin_lower)
+                .is_some_and(|rest| rest.starts_with('\\')))
 }
 
 fn is_ntfs(root: &str) -> bool {
@@ -184,16 +310,27 @@ fn is_ntfs(root: &str) -> bool {
 /// as Windows writes it and reads it back (40.5 GB here, 123 KB from Windows' own count). `None` when the folder can't be read.
 fn held_in(bin: &Path) -> Option<u64> {
     use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
     let mut total = 0u64;
     for e in std::fs::read_dir(bin).ok()?.flatten() {
         if !e.file_name().to_string_lossy().starts_with("$I") {
             continue;
         }
         let mut head = [0u8; 16];
-        if std::fs::File::open(e.path())
-            .and_then(|mut f| f.read_exact(&mut head))
-            .is_ok()
-        {
+        let Ok(mut f) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(e.path())
+        else {
+            continue;
+        };
+        let Ok(m) = f.metadata() else { continue };
+        if is_reparse_attr(attrs_of(&m)) || !m.is_file() {
+            continue;
+        }
+        if f.read_exact(&mut head).is_ok() {
             let ver = u64::from_le_bytes(head[0..8].try_into().unwrap());
             if ver != 1 && ver != 2 {
                 continue;
@@ -246,6 +383,120 @@ fn owned_by_user_or_system(owner: Option<&str>, user: &str) -> bool {
     matches!(owner, Some(o) if o.eq_ignore_ascii_case(user) || o == "S-1-5-18" || o == "S-1-5-32-544")
 }
 
+fn final_path_of_dir_handle(dir_handle: &std::fs::File) -> Option<PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW,
+    };
+
+    let h = HANDLE(dir_handle.as_raw_handle());
+    let mut buf = vec![0u16; 512];
+    let mut len = unsafe { GetFinalPathNameByHandleW(h, &mut buf, GETFINALPATHNAMEBYHANDLE_FLAGS(0)) };
+    if len == 0 {
+        return None;
+    }
+    if (len as usize) >= buf.len() {
+        buf.resize(len as usize + 2, 0);
+        len = unsafe { GetFinalPathNameByHandleW(h, &mut buf, GETFINALPATHNAMEBYHANDLE_FLAGS(0)) };
+        if len == 0 || (len as usize) >= buf.len() {
+            return None;
+        }
+    }
+    String::from_utf16(&buf[..len as usize]).ok().map(PathBuf::from)
+}
+
+fn owner_sid_of_handle(dir_handle: &std::fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+    use windows::core::PWSTR;
+
+    let mut owner = PSID::default();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let err = unsafe {
+        GetSecurityInfo(
+            HANDLE(dir_handle.as_raw_handle()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        )
+    };
+    if err.0 != 0 {
+        return None;
+    }
+    let out = if owner.0.is_null() {
+        None
+    } else {
+        let mut s = PWSTR::null();
+        let res = unsafe { ConvertSidToStringSidW(owner, &mut s) }.ok().and_then(|()| {
+            let text = unsafe { s.to_string() }.ok();
+            let _ = unsafe { LocalFree(Some(HLOCAL(s.0.cast()))) };
+            text
+        });
+        res
+    };
+    let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
+    out
+}
+
+/// Pins BOTH `$Recycle.Bin` (`top`) and `$Recycle.Bin\<SID>` (`bin`) open without
+/// `FILE_SHARE_DELETE`, verifies both are non-reparse directories whose kernel-resolved
+/// `GetFinalPathNameByHandleW` paths match `top`/`bin`, and verifies `bin`'s owner SID directly
+/// from the pinned `bin` handle via `GetSecurityInfo` (zero path TOCTOU).
+fn pin_verified_bin_dir(
+    top: &Path,
+    bin: &Path,
+    sid: &str,
+) -> Option<(std::fs::File, std::fs::File)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let top_guard = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(1 | 2) // FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(top)
+        .ok()?;
+    if crate::fastdelete::dir_identity_of_handle(&top_guard).is_err() {
+        return None;
+    }
+    let top_final = final_path_of_dir_handle(&top_guard)?;
+    if norm_recycle_path(&top_final) != norm_recycle_path(top) {
+        return None;
+    }
+
+    let bin_guard = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .share_mode(1 | 2) // FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(bin)
+        .ok()?;
+    if crate::fastdelete::dir_identity_of_handle(&bin_guard).is_err() {
+        return None;
+    }
+    let bin_final = final_path_of_dir_handle(&bin_guard)?;
+    if norm_recycle_path(&bin_final) != norm_recycle_path(bin) {
+        return None;
+    }
+    let owner = owner_sid_of_handle(&bin_guard)?;
+    if !owned_by_user_or_system(Some(owner.as_str()), sid) {
+        return None;
+    }
+    Some((top_guard, bin_guard))
+}
+
 /// Sends what it can of `paths` to the Recycle Bin by renaming (see the module notes) and returns the rest, for the shell's engine.
 /// Each item done is added to `tracker.results` as (original, its `$R` path), as the engine does. Nothing at all is done (all of
 /// `paths` come back) when the drive or the bin is not one this way is sure for.
@@ -270,25 +521,18 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
         // (Windows makes it, with its own permissions, the first time something is recycled: that time the engine does it)
         return all();
     }
-    // The bin must be the one Windows made for this user: neither it nor `$Recycle.Bin` a link to elsewhere, and owned by this user
-    // (or the system). A private security report: another local user who made or replaced that folder first
-    // would have had the recycled items renamed into a folder they control. Otherwise everything goes the shell's way.
+    // The bin must be the one Windows made for this user: neither it nor `$Recycle.Bin` a link to elsewhere, owned by this user
+    // (or the system), and pinned open without `FILE_SHARE_DELETE` across the whole recycle pass.
     let top = PathBuf::from(format!(r"{root}$Recycle.Bin"));
-    if is_reparse(&top)
-        || is_reparse(&bin)
-        || !owned_by_user_or_system(crate::security::owner_sid(&bin).as_deref(), &sid)
-    {
+    let Some(_bin_guard) = pin_verified_bin_dir(&top, &bin, &sid) else {
         log::warn!(
             "recycle: the Recycle Bin folder of {root} is not the one Windows makes; the shell's engine recycles"
         );
         return all();
-    }
-    let bin_lower = PathBuf::from(format!(r"{root}$recycle.bin"))
-        .to_string_lossy()
-        .to_lowercase();
+    };
     if paths
         .iter()
-        .any(|p| p.to_string_lossy().to_lowercase().starts_with(&bin_lower) || p.parent().is_none())
+        .any(|p| is_inside_recycle_bin(p, &root) || p.parent().is_none())
     {
         return all();
     }
@@ -300,12 +544,11 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
     let Some(already) = held_in(&bin).or_else(|| bin_size(&root)) else {
         return all();
     };
-    let added_bytes = sizes
+    let local_total = sizes
         .iter()
         .filter(|(_, cloud)| !cloud)
-        .map(|(size, _)| *size)
-        .fold(0u64, u64::saturating_add);
-    if !crate::organize::bin_accepts(settings, already.saturating_add(added_bytes)) {
+        .fold(0u64, |acc, (size, _)| acc.saturating_add(*size));
+    if !crate::organize::bin_accepts(settings, already.saturating_add(local_total)) {
         return all();
     }
     let mut local_paths = Vec::with_capacity(paths.len());
@@ -338,7 +581,7 @@ pub(crate) fn recycle_to_bin_dir(
 ) -> Vec<PathBuf> {
     let mut rest = Vec::new();
     let deleted = now_filetime();
-    let mut seed = deleted ^ (std::process::id() as u64).rotate_left(32);
+    let mut seed = random_seed(deleted);
     for (i, (p, &size)) in paths.iter().zip(sizes).enumerate() {
         if tracker.cancel.load(Ordering::Relaxed) {
             rest.extend_from_slice(&paths[i..]);
@@ -416,11 +659,14 @@ struct CachedVolumeBin {
     bin: PathBuf,
     settings: crate::organize::BinSettings,
     already: u64,
+    _guards: (std::fs::File, std::fs::File),
 }
 
 /// Reusable per-batch session for handle-bound Copy Undo recycling. Caches per-volume NTFS,
-/// ownership, reparse, and initial `$Recycle.Bin` quota checks once per volume and emits a single
-/// `notify_bin()` refresh on [`Self::finish`], avoiding O(N * (M + N)) directory scans.
+/// handle-pinned ownership/reparse/final-path verification, and initial `$Recycle.Bin` quota
+/// checks once per volume and emits a single `notify_bin()` refresh on [`Self::finish`],
+/// avoiding O(N * (M + N)) directory scans while holding `$Recycle.Bin` and `$Recycle.Bin\<SID>`
+/// pinned open without `FILE_SHARE_DELETE` across the whole batch.
 #[cfg(windows)]
 pub struct VerifiedRecycleSession {
     volumes: std::collections::HashMap<String, Result<CachedVolumeBin, String>>,
@@ -457,7 +703,7 @@ impl VerifiedRecycleSession {
             Err(outcome) => return outcome,
         };
 
-        // 2. Lazily validate and cache volume + Recycle Bin state once per drive root in this batch.
+        // 2. Lazily validate, pin, and cache volume + Recycle Bin state once per drive root in this batch.
         if !self.volumes.contains_key(&root) {
             let init = Self::init_volume_bin(&root, &spec.dst);
             self.volumes.insert(root.clone(), init);
@@ -520,16 +766,12 @@ impl VerifiedRecycleSession {
         if !bin.is_dir() {
             let _ = try_provision_recycle_bin_dir(sample_dst);
         }
-        if !bin.is_dir()
-            || is_reparse(&top)
-            || is_reparse(&bin)
-            || !owned_by_user_or_system(crate::security::owner_sid(&bin).as_deref(), &sid)
-        {
+        let Some(guards) = pin_verified_bin_dir(&top, &bin, &sid) else {
             return Err(
                 "user Recycle Bin directory unavailable or failed ownership/reparse check; file preserved"
                     .to_string(),
             );
-        }
+        };
         let Some(already) = held_in(&bin).or_else(|| bin_size(root)) else {
             return Err("cannot verify Recycle Bin free quota safely; file preserved".to_string());
         };
@@ -537,11 +779,14 @@ impl VerifiedRecycleSession {
             bin,
             settings,
             already,
+            _guards: guards,
         })
     }
 
     pub fn finish(self) {
-        if self.any_recycled {
+        let any_recycled = self.any_recycled;
+        drop(self.volumes);
+        if any_recycled {
             notify_bin();
         }
     }
@@ -562,15 +807,23 @@ pub fn recycle_verified_file_handle_bound(spec: &VerifiedCopyFileSpec) -> Verifi
 
 #[cfg(windows)]
 fn try_provision_recycle_bin_dir(dst: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     static INIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let Some(parent) = dst.parent() else {
         return false;
     };
     let nonce = INIT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let scratch = parent.join(format!(".rf-bin-init-{}-{nonce}.tmp", std::process::id()));
+    let rand = random_seed(nonce);
+    let scratch = parent.join(format!(
+        ".rf-bin-init-{}-{rand:016x}-{nonce}.tmp",
+        std::process::id()
+    ));
     let created = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .share_mode(1)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&scratch);
     if created.is_err() {
         return false;
@@ -585,15 +838,20 @@ fn try_provision_recycle_bin_dir(dst: &Path) -> bool {
         crate::fileops::delete_tracked(std::slice::from_ref(&scratch), false, tracker.clone());
     // Remove only the 0-byte scratch `$R`/`$I` pair reported on `tracker.results`.
     for (_, bin_r) in tracker.results.lock().unwrap().drain(..) {
-        let _ = std::fs::remove_file(&bin_r);
+        if !is_reparse(&bin_r) {
+            let _ = std::fs::remove_file(&bin_r);
+        }
         if let Some(name) = bin_r.file_name().and_then(|n| n.to_str())
             && let Some(rest) = name.strip_prefix("$R")
         {
-            let _ = std::fs::remove_file(bin_r.with_file_name(format!("$I{rest}")));
+            let i_path = bin_r.with_file_name(format!("$I{rest}"));
+            if !is_reparse(&i_path) {
+                let _ = std::fs::remove_file(i_path);
+            }
         }
     }
-    // If shell refused recycling, remove the 0-byte owned scratch file.
-    if scratch.exists() {
+    // If shell refused recycling, remove the 0-byte owned scratch file without following reparse points.
+    if !is_reparse(&scratch) {
         let _ = std::fs::remove_file(&scratch);
     }
     matches!(res, Ok(true))
@@ -733,9 +991,11 @@ fn move_verified_handle_to_bin_dir(
     bin: &Path,
     notify_shell: bool,
 ) -> VerifiedRecycleOutcome {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
     let deleted = now_filetime();
-    let mut seed =
-        deleted ^ (std::process::id() as u64).rotate_left(32) ^ (spec.file_index_low as u64);
+    let mut seed = random_seed(deleted ^ (spec.file_index_low as u64));
     let original_str = spec.dst.to_string_lossy();
     let original_clean = original_str
         .strip_prefix(r"\\?\")
@@ -748,15 +1008,19 @@ fn move_verified_handle_to_bin_dir(
             .wrapping_add(1442695040888963407);
         let (r_name, i_name) = bin_names(&spec.dst, &six_of(seed >> 16));
         let (r_path, i_path) = (bin.join(r_name), bin.join(i_name));
-        if r_path.exists() || i_path.exists() {
+        if std::fs::symlink_metadata(&r_path).is_ok() || std::fs::symlink_metadata(&i_path).is_ok()
+        {
             continue;
         }
         let mut info_f = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .share_mode(1)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&i_path)
         {
             Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => continue,
         };
         if std::io::Write::write_all(
@@ -790,6 +1054,11 @@ fn move_verified_handle_to_bin_dir(
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&i_path);
+                let win32 = (e.code().0 as u32) & 0xFFFF;
+                // Retry on concurrent slot-name collision (`ERROR_FILE_EXISTS` / `ERROR_ALREADY_EXISTS`).
+                if win32 == 80 || win32 == 183 {
+                    continue;
+                }
                 return VerifiedRecycleOutcome::FailedNoFallback {
                     path: spec.dst.clone(),
                     reason: format!("handle-bound Recycle Bin rename failed ({e}); file preserved"),
@@ -972,7 +1241,7 @@ struct Done {
     is_dir: bool,
 }
 
-/// One item: its `$I` written first, then the item renamed to its `$R` name; when the rename fails the `$I` goes again and
+/// One item: its `$I` written and synced first, then the item renamed to its `$R` name; when the rename fails the `$I` goes again and
 /// `None` says the engine is to try.
 fn recycle_one(
     p: &Path,
@@ -982,23 +1251,35 @@ fn recycle_one(
     bin: &Path,
     seed: &mut u64,
 ) -> Option<Done> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
     let is_dir = std::fs::symlink_metadata(long_path_buf(p)).ok()?.is_dir();
-    for _ in 0..20 {
+    for _ in 0..32 {
         *seed = seed
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         let (r, i) = bin_names(p, &six_of(*seed >> 16));
         let (r, i) = (bin.join(r), bin.join(i));
-        if r.exists() || i.exists() {
+        if std::fs::symlink_metadata(&r).is_ok() || std::fs::symlink_metadata(&i).is_ok() {
             continue;
         }
-        // (create_new: never over another item's record)
-        let mut f = std::fs::OpenOptions::new()
+        // (create_new + FILE_FLAG_OPEN_REPARSE_POINT: never over another item's record or symlink)
+        let mut f = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .share_mode(1)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&i)
-            .ok()?;
-        if std::io::Write::write_all(&mut f, &info_bytes(size, deleted, original)).is_err() {
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        if std::io::Write::write_all(&mut f, &info_bytes(size, deleted, original))
+            .and_then(|()| f.sync_data())
+            .is_err()
+        {
             drop(f);
             let _ = std::fs::remove_file(&i);
             return None;
@@ -1006,19 +1287,23 @@ fn recycle_one(
         drop(f);
         let (from, to) = (long_path(p), long_path(&r));
         // (no flags: a rename on the same drive, never over something, never a copy)
-        if unsafe {
+        match unsafe {
             MoveFileExW(
                 PCWSTR(from.as_ptr()),
                 PCWSTR(to.as_ptr()),
                 MOVE_FILE_FLAGS(0),
             )
+        } {
+            Ok(()) => return Some(Done { path: r, is_dir }),
+            Err(e) => {
+                let _ = std::fs::remove_file(&i);
+                let win32 = (e.code().0 as u32) & 0xFFFF;
+                if win32 == 80 || win32 == 183 {
+                    continue;
+                }
+                return None;
+            }
         }
-        .is_ok()
-        {
-            return Some(Done { path: r, is_dir });
-        }
-        let _ = std::fs::remove_file(&i);
-        return None;
     }
     None
 }
@@ -1397,5 +1682,60 @@ mod tests {
             "restored by Windows"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn redteam_recycle_bin_boundary_extension_sanitization_and_overflow_safety() {
+        // 1. `$Recycle.Bin` detection catches `\\?\`, `\??\`, `\\.\`, `/`, duplicate `\`,
+        //    `.`, `..`, `".. "`, and trailing dots/spaces without false-matching siblings.
+        for inside_bin in [
+            r"\\?\C:\$Recycle.Bin\S-1-5-21-1\item.txt",
+            r"C:/$Recycle.Bin/S-1-5-21-1/item.txt",
+            r"\??\c:\$RECYCLE.BIN",
+            r"\\.\C:\$Recycle.Bin\S-1-5-21-1\x",
+            r"C:\\$Recycle.Bin\S-1-5-21-1\x",
+            r"C:\.\$Recycle.Bin\S-1-5-21-1\x",
+            r"C:\Temp\..\$Recycle.Bin\S-1-5-21-1\x",
+            "C:\\Temp\\.. \\$Recycle.Bin\\S-1-5-21-1\\x",
+            r"C:\$Recycle.Bin.\S-1-5-21-1\x",
+            "C:\\$Recycle.Bin \\S-1-5-21-1\\x",
+        ] {
+            assert!(
+                is_inside_recycle_bin(Path::new(inside_bin), r"C:\"),
+                "must detect inside $Recycle.Bin: {inside_bin:?}"
+            );
+        }
+        assert!(!is_inside_recycle_bin(
+            Path::new(r"C:\$Recycle.Bin.bak\file.txt"),
+            r"C:\"
+        ));
+        assert!(!is_inside_recycle_bin(
+            Path::new(r"D:\$Recycle.Bin\S-1-5-21-1\item.txt"),
+            r"C:\"
+        ));
+
+        // 2. `bin_names` strips invalid ADS/colon extensions so `$R`/`$I` names stay clean.
+        assert_eq!(
+            bin_names(Path::new(r"C:\x\file.txt:Zone.Identifier"), "ABC123"),
+            ("$RABC123".into(), "$IABC123".into())
+        );
+
+        // 3. `drive_root` accepts forward-slash drive paths and rejects UNC/device/relative paths.
+        assert_eq!(drive_root(Path::new("C:/Work/a.txt")), Some(r"C:\".into()));
+        assert_eq!(drive_root(Path::new(r"\\.\C:\a.txt")), None);
+        assert_eq!(drive_root(Path::new(r"C:relative.txt")), None);
+
+        // 4. Crafted `$I` records with `u64::MAX` size saturate cleanly instead of overflowing.
+        let dir = std::env::temp_dir().join(format!("rf-held-ovf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("$IAAA111.bin"),
+            info_bytes(u64::MAX - 10, 0, r"C:\a.bin"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("$IBBB222.bin"), info_bytes(100, 0, r"C:\b.bin")).unwrap();
+        assert_eq!(held_in(&dir), Some(u64::MAX));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -599,6 +599,7 @@ mod tests {
         super::resolve_and_run(text, &typed, open_dir, commands, true)
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_typed_file_is_opened_a_typed_folder_is_entered_a_missing_path_is_left_alone() {
         use super::Outcome as O;
@@ -670,6 +671,7 @@ mod tests {
         assert!(ok(true, false, false, true, r"cmd /k cd C:\", false));
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_relative_name_is_read_against_the_open_folder_only_and_dots_are_folded() {
         use super::place_readings;
@@ -774,6 +776,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn picker_address_only_checks_disk_for_plausible_file_paths() {
         use super::{picker_file_check_possible, resolve_typed_path};

@@ -5,6 +5,8 @@
 //! The one real thing it reads is Windows' location privacy switches from the registry (read only; the answer is Allowed / Denied /
 //! Unknown, no place). `cargo run --offline -p rf-win --example weather_location_probe`
 
+#[cfg(windows)]
+mod win_example {
 use rf_win::weather::Outcome;
 use rf_win::weather_location::{
     Fix, LocatedWeather, Permission, Position, PositionSource, choose_route, forecast_url_for,
@@ -22,7 +24,7 @@ impl PositionSource for Fake {
     }
 }
 
-fn main() {
+pub(super) fn main() {
     println!(
         "-- the order: switch, city typed, Windows' permission, what Windows gave -> where the weather comes from"
     );
@@ -141,3 +143,12 @@ fn main() {
     );
     println!("{:?}", rf_win::weather_location::windows_permission());
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

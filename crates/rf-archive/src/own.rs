@@ -130,6 +130,7 @@ struct SmallFile {
 
 struct OpenFile {
     w: BufWriter<File>,
+    parent_dir: Option<crate::ConfinedDir>,
     part: PathBuf,
     wanted: PathBuf,
     /// Explicit overwrite (`crate::Taken::Replace`).
@@ -246,7 +247,7 @@ impl rarchive::Sink for DiskSink<'_> {
         };
         let (wanted, over) = self.sh.only.settle(&rel, self.sh.dest.join(&at));
         if e.is_dir {
-            std::fs::create_dir_all(&wanted).map_err(|x| {
+            crate::create_dir_all_confined(self.sh.dest, &wanted).map_err(|x| {
                 self.fail(
                     anyhow::Error::new(x).context(
                         crate::tr::tr("Klasör oluşturulamadı: {path}")
@@ -267,18 +268,23 @@ impl rarchive::Sink for DiskSink<'_> {
             });
             return Ok(true);
         }
-        if let Some(parent) = wanted.parent() {
-            std::fs::create_dir_all(parent).map_err(|x| {
+        let pinned_parent = match wanted.parent() {
+            Some(parent) => Some(crate::create_dir_all_confined(self.sh.dest, parent).map_err(|x| {
                 self.fail(
                     anyhow::Error::new(x).context(
                         crate::tr::tr("Klasör oluşturulamadı: {path}")
                             .replace("{path}", &parent.display().to_string()),
                     ),
                 )
-            })?;
-        }
+            })?),
+            None => None,
+        };
         let expected_id = if over {
-            match crate::lookup_approved_target_id_in(self.sh.approved_targets.as_ref(), &wanted) {
+            match crate::lookup_approved_target_id_with(
+                self.sh.approved_targets.as_ref(),
+                pinned_parent.as_ref(),
+                &wanted,
+            ) {
                 Ok((id, from_approval)) => {
                     if from_approval && id.is_none() {
                         return Err(self.fail(anyhow::anyhow!(
@@ -293,8 +299,9 @@ impl rarchive::Sink for DiskSink<'_> {
         } else {
             None
         };
-        // Always stage into an exclusive sibling `.rfpart` file first and atomically commit on `end`.
-        let (file, part) = match crate::create_staging_rfpart(&wanted) {
+        // Always stage into an exclusive sibling `.rfpart` file strictly inside `pinned_parent`
+        // (on Unix) and atomically commit on `end`.
+        let (file, part) = match crate::create_staging_rfpart_in(pinned_parent.as_ref(), &wanted) {
             Ok(fp) => fp,
             Err(x) => {
                 return Err(self.fail(
@@ -308,6 +315,7 @@ impl rarchive::Sink for DiskSink<'_> {
         *self.sh.current.lock().unwrap() = name;
         self.open = Some(OpenFile {
             w: BufWriter::with_capacity(1 << 20, file),
+            parent_dir: pinned_parent,
             part,
             wanted,
             over,
@@ -353,7 +361,7 @@ impl rarchive::Sink for DiskSink<'_> {
         let file = match o.w.into_inner() {
             Ok(f) => f,
             Err(x) => {
-                let _ = std::fs::remove_file(&part);
+                crate::remove_staged_rfpart_in(o.parent_dir.as_ref(), &part);
                 return Err(self.fail(
                     anyhow::Error::new(x.into_error()).context(
                         crate::tr::tr("Yazılamadı: {path}")
@@ -367,13 +375,14 @@ impl rarchive::Sink for DiskSink<'_> {
         }
         if let Err(x) = file.sync_data() {
             drop(file);
-            let _ = std::fs::remove_file(&part);
+            crate::remove_staged_rfpart_in(o.parent_dir.as_ref(), &part);
             return Err(self.fail(anyhow::Error::new(x).context(
                 crate::tr::tr("Yazılamadı: {path}").replace("{path}", &part.display().to_string()),
             )));
         }
         drop(file);
-        let renamed = match crate::commit_staged_rfpart_with_ctx(
+        let renamed = match crate::commit_staged_rfpart_in(
+            o.parent_dir.as_ref(),
             &part,
             &o.wanted,
             o.over,
@@ -400,7 +409,7 @@ impl Drop for DiskSink<'_> {
         // a member that didn't finish (error, cancel, bad checksum): no partial file
         if let Some(o) = self.open.take() {
             drop(o.w);
-            let _ = std::fs::remove_file(&o.part);
+            crate::remove_staged_rfpart_in(o.parent_dir.as_ref(), &o.part);
         }
     }
 }
@@ -473,7 +482,7 @@ pub(crate) fn extract(
     for e in a.entries() {
         let rel = sanitize(&display_name(e))?;
         if !e.is_dir && rel.as_deref().is_some_and(|r| only.wants(r)) {
-            total += e.size;
+            total = total.saturating_add(e.size);
             small += (e.size <= parwrite::SMALL) as usize;
         }
     }
@@ -492,7 +501,9 @@ pub(crate) fn extract(
             if let Ok(Some(rel)) = sanitize(&display_name(e))
                 && !e.is_dir
                 && only.wants(&rel)
-                && let Ok(m) = std::fs::metadata(dest.join(&rel))
+                && let Ok(m) = std::fs::symlink_metadata(dest.join(&rel))
+                && m.is_file()
+                && !m.file_type().is_symlink()
             {
                 taken = taken.saturating_add(m.len());
             }
@@ -530,7 +541,12 @@ pub(crate) fn extract(
     };
     // a solid archive decodes on one thread, which would also create every file, one by one
     let pool = (a.is_solid() && small > 1).then(|| {
-        parwrite::ParWriter::new_with_warnings(parwrite::threads().min(small), zone, warnings)
+        parwrite::ParWriter::new_with_warnings(
+            dest.to_path_buf(),
+            parwrite::threads().min(small),
+            zone,
+            warnings,
+        )
     });
     let result = std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::channel();

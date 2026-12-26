@@ -5,6 +5,8 @@
 
 #![windows_subsystem = "windows"]
 
+#[cfg(windows)]
+mod win_main {
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -68,7 +70,7 @@ unsafe extern "system" {
     fn SetDllDirectoryW(path_name: *const u16) -> i32;
 }
 
-fn main() -> ExitCode {
+pub(super) fn main() -> ExitCode {
     unsafe {
         const EMPTY: [u16; 1] = [0];
         if SetDllDirectoryW(EMPTY.as_ptr()) == 0 || SetDefaultDllDirectories(0x0000_0800) == 0 {
@@ -275,3 +277,12 @@ fn run_shell(args: &cli::Args, dir: &std::path::Path, log: &mut dyn FnMut(&str))
     };
     run_guard(&mut sys, &cfg, log).exit_code
 }
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    win_main::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

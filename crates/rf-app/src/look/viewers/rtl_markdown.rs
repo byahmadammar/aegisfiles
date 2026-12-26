@@ -69,11 +69,58 @@ impl Rich {
         if s.is_empty() {
             return;
         }
+        // Strip explicit BiDi overrides/embeddings (`U+202A..=U+202E`) so untrusted Markdown
+        // text cannot RLO-spoof previews or prematurely close our row `{RLE}...{PDF}` wrapper.
+        let clean: std::borrow::Cow<'_, str> = if crate::rtl::has_bidi_override(s) {
+            std::borrow::Cow::Owned(
+                s.chars()
+                    .filter(|c| !matches!(*c, '\u{202A}'..='\u{202E}'))
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(s)
+        };
+        if clean.is_empty() {
+            return;
+        }
         let start = self.text.len();
-        self.text.push_str(s);
+        self.text.push_str(&clean);
         match self.spans.last_mut() {
             Some((r, m)) if *m == marks && r.end == start => r.end = self.text.len(),
             _ => self.spans.push((start..self.text.len(), marks)),
+        }
+    }
+
+    fn strip_unbalanced_isolates(&mut self) {
+        let mut open: Vec<usize> = Vec::new();
+        let mut drop_at: Vec<usize> = Vec::new();
+        for (idx, c) in self.text.char_indices() {
+            match c {
+                '\u{2066}' | '\u{2067}' | '\u{2068}' => open.push(idx),
+                '\u{2069}' => {
+                    if open.pop().is_none() {
+                        drop_at.push(idx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        drop_at.extend(open);
+        if drop_at.is_empty() {
+            return;
+        }
+        drop_at.sort_unstable();
+        for &pos in drop_at.iter().rev() {
+            let len = self.text.remove(pos).len_utf8();
+            self.spans.retain_mut(|(r, _)| {
+                if r.start > pos {
+                    r.start -= len;
+                }
+                if r.end > pos {
+                    r.end -= len;
+                }
+                r.start < r.end
+            });
         }
     }
 
@@ -81,6 +128,7 @@ impl Rich {
     fn of(nodes: &[md::Node]) -> Self {
         let mut rich = Rich::default();
         rich.walk(nodes, Marks::default());
+        rich.strip_unbalanced_isolates();
         // (the spaces around a hard break and at the ends would stand at a row's edge)
         let trimmed = rich.text.trim_end().len();
         rich.text.truncate(trimmed);
@@ -399,10 +447,16 @@ fn char_rtl_strong(c: char) -> Option<bool> {
 }
 
 fn code_of(c: &md::Code) -> Block {
-    // (a tab as four spaces, as in the text viewer)
-    let text = c.value.replace('\t', "    ");
+    // (a tab as four spaces, as in the text viewer; strip ALL BiDi format controls including
+    // balanced U+2066..=U+2069 isolates to prevent CVE-2021-42574 Trojan Source in code blocks)
+    let text = crate::rtl::strip_all_bidi_controls(&c.value).replace('\t', "    ");
+    let spans = if text.is_empty() {
+        vec![]
+    } else {
+        vec![(0..text.len(), Marks::default())]
+    };
     let rich = Rich {
-        spans: vec![(0..text.len(), Marks::default())],
+        spans,
         text,
         links: vec![],
         at: c.position.as_ref().map_or(0, |p| p.start.offset),
@@ -450,19 +504,42 @@ pub(crate) fn block_of_in(node: &md::Node, source_before: &str, rtl_text: bool) 
     }
 }
 
-// The text last parsed, by its address and length, and whether it has right-to-left letters (the parser asks for each block).
+// The text last parsed, by its address, length and O(1) content fingerprint, and whether it has right-to-left letters
+// (the parser asks for each block; the fingerprint prevents ABA cache hits when the allocator reuses an address).
 thread_local! {
-    static RTL_TEXT: Cell<(usize, usize, bool)> = const { Cell::new((0, 0, false)) };
+    static RTL_TEXT: Cell<(usize, usize, u64, bool)> = const { Cell::new((0, 0, 0, false)) };
+}
+
+fn source_fingerprint(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let mut mix = |slice: &[u8]| {
+        for &b in slice {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    if bytes.len() <= 192 {
+        mix(bytes);
+    } else {
+        mix(&bytes[..64]);
+        let mid = bytes.len() / 2;
+        mix(&bytes[mid - 32..mid + 32]);
+        mix(&bytes[bytes.len() - 64..]);
+    }
+    h
 }
 
 fn has_rtl_cached(source: &str) -> bool {
-    let key = (source.as_ptr() as usize, source.len());
-    let (p, l, rtl) = RTL_TEXT.get();
-    if (p, l) == key {
+    let key = (
+        source.as_ptr() as usize,
+        source.len(),
+        source_fingerprint(source.as_bytes()),
+    );
+    let (p, l, fp, rtl) = RTL_TEXT.get();
+    if (p, l, fp) == key {
         return rtl;
     }
     let rtl = crate::rtl::has_rtl(source);
-    RTL_TEXT.set((key.0, key.1, rtl));
+    RTL_TEXT.set((key.0, key.1, key.2, rtl));
     rtl
 }
 
@@ -528,22 +605,32 @@ fn render(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement 
 /// letter is right-to-left stands at the right edge and is cut into rows in reading order, as in DirectLook's text viewer; any
 /// other line is drawn as before. A text without right-to-left letters is drawn as one text, as it always was.
 pub(crate) fn plain_text(text: &SharedString, window: &Window, cx: &App) -> AnyElement {
-    if !crate::rtl::has_rtl(text) {
-        return text.clone().into_any_element();
+    let clean = crate::rtl::sanitize_bidi_overrides(text);
+    if !crate::rtl::has_rtl(&clean) {
+        return match clean {
+            std::borrow::Cow::Borrowed(_) => text.clone().into_any_element(),
+            std::borrow::Cow::Owned(s) => SharedString::from(s).into_any_element(),
+        };
     }
+    let clean_ref: &str = &clean;
     let colors = Colors::of(window, cx);
     div()
         .w_full()
         .flex()
         .flex_col()
-        .children(text.lines().map(|line| {
+        .children(clean_ref.lines().map(|line| {
             if crate::rtl::first_strong_is_rtl(line) {
-                let at = line.as_ptr() as usize - text.as_ptr() as usize;
+                let at = line.as_ptr() as usize - clean_ref.as_ptr() as usize;
                 // (a tab as four spaces, as in DirectLook's text viewer: inside a right-to-left row a tab's width came out wrong and
                 // the row ran past the right edge)
                 let line = line.trim_end().replace('\t', "    ");
+                let spans = if line.is_empty() {
+                    vec![]
+                } else {
+                    vec![(0..line.len(), Marks::default())]
+                };
                 let rich = Rich {
-                    spans: vec![(0..line.len(), Marks::default())],
+                    spans,
                     text: line,
                     links: vec![],
                     at,
@@ -790,11 +877,12 @@ pub(crate) fn cut_rows(
         for word in words {
             let bare = trim(word.clone());
             let bare_w = width(bare.clone());
-            if used > 0.0 && used + bare_w > max {
+            let has_words = !text[row_start..word.start].trim().is_empty();
+            if used > 0.0 && has_words && used + bare_w > max {
                 rows.push(trim(row_start..word.start));
                 (row_start, used) = (word.start, 0.0);
             }
-            if used == 0.0 && bare_w > max {
+            if (!has_words || used == 0.0) && bare_w > max {
                 // a word wider than the row: as many letters as fit, row after row
                 let mut piece_start = word.start;
                 let mut last_fit = piece_start;
@@ -947,6 +1035,9 @@ pub(crate) fn row_caret(
     end: usize,
     dir: impl Fn(usize) -> Option<bool>,
 ) -> usize {
+    if start >= end {
+        return start;
+    }
     // left of the letters is the row's end if it reads right to left, its start if not; right of them the other way round
     let (left_end, right_end) = if rtl { (end, start) } else { (start, end) };
     let Some(first) = glyphs.first() else {
@@ -959,26 +1050,42 @@ pub(crate) fn row_caret(
         return right_end;
     }
     let k = glyphs.iter().rposition(|g| g.1 <= x).unwrap_or(0);
-    let (index, left) = glyphs[k];
-    let right = glyphs.get(k + 1).map_or(width, |g| g.1);
-    // the letter that comes next in the text is the glyph with the smallest index after this one
+    let left = glyphs[k].1;
+    // Group all glyphs sharing the same visual `x` (e.g. Arabic letter + combining Harakat) as one cluster
+    // so clicks never split a base letter from its combining diacritic or misdetect its direction.
+    let cluster_start = glyphs[..=k]
+        .iter()
+        .rposition(|g| g.1 < left)
+        .map_or(0, |j| j + 1);
+    let cluster_end = glyphs[k + 1..]
+        .iter()
+        .position(|g| g.1 > left)
+        .map_or(glyphs.len(), |off| k + 1 + off);
+    let cluster = &glyphs[cluster_start..cluster_end];
+    let index = cluster.iter().map(|g| g.0).min().unwrap_or(glyphs[k].0);
+    let cluster_max_index = cluster.iter().map(|g| g.0).max().unwrap_or(index);
+    let right = glyphs.get(cluster_end).map_or(width, |g| g.1);
+    // the letter that comes next in the text is the glyph with the smallest index after this cluster
     let after = glyphs
         .iter()
         .map(|g| g.0)
-        .filter(|&i| i > index)
+        .filter(|&i| i > cluster_max_index)
         .min()
         .unwrap_or(end);
     // a space takes the direction its neighbours show: the one on its right comes before it in the text if they read right to left
-    let glyph_rtl = dir(index).unwrap_or_else(|| {
-        match (
-            k.checked_sub(1).map(|j| glyphs[j].0),
-            glyphs.get(k + 1).map(|g| g.0),
-        ) {
-            (_, Some(next)) if next != index => next < index,
-            (Some(prev), _) if prev != index => prev > index,
-            _ => rtl,
-        }
-    });
+    let glyph_rtl = cluster
+        .iter()
+        .find_map(|g| dir(g.0))
+        .unwrap_or_else(|| {
+            match (
+                cluster_start.checked_sub(1).map(|j| glyphs[j].0),
+                glyphs.get(cluster_end).map(|g| g.0),
+            ) {
+                (_, Some(next)) if next != index => next < index,
+                (Some(prev), _) if prev != index => prev > index,
+                _ => rtl,
+            }
+        });
     let in_right_half = x >= (left + right) / 2.;
     (if glyph_rtl == in_right_half {
         index
@@ -1059,7 +1166,7 @@ impl Row {
 
 /// Where the letters of `range` (bytes of a shaped row) stand, from the row's left edge: one piece for each run of them that
 /// stands side by side (a right-to-left run puts them right to left, and a mixed one can split them). `glyphs` come left to
-/// right (see [`Row::glyphs`]); a glyph ends where the next one starts, the last one at the row's end.
+/// right (see [`Row::glyphs`]); a glyph ends where the next distinct glyph starts, the last one at the row's end.
 pub(crate) fn pieces_x(
     glyphs: &[(usize, f32)],
     row_width: f32,
@@ -1068,13 +1175,21 @@ pub(crate) fn pieces_x(
     let mut out: Vec<Range<f32>> = Vec::new();
     let mut open = false;
     for (k, &(index, x)) in glyphs.iter().enumerate() {
-        let right = glyphs.get(k + 1).map_or(row_width, |g| g.1);
+        let right = glyphs[k + 1..]
+            .iter()
+            .find(|g| g.1 > x)
+            .map_or(row_width, |g| g.1);
         if !range.contains(&index) {
-            open = false;
+            if glyphs.get(k + 1).is_none_or(|g| g.1 > x) {
+                open = false;
+            }
+            continue;
+        }
+        if right <= x {
             continue;
         }
         match out.last_mut() {
-            Some(last) if open => last.end = last.end.max(right),
+            Some(last) if open || x <= last.end => last.end = last.end.max(right),
             _ => out.push(x..right),
         }
         open = true;
@@ -1257,12 +1372,7 @@ fn link_at(rich: &Rich, laid: &Laid, bounds: Bounds<Pixels>, pos: Point<Pixels>)
         .iter()
         .flat_map(|r| &r.glyphs)
         .filter(|g| g.position.x <= x)
-        .max_by(|a, b| {
-            a.position
-                .x
-                .partial_cmp(&b.position.x)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })?;
+        .max_by(|a, b| f32::from(a.position.x).total_cmp(&f32::from(b.position.x)))?;
     let at = (row.range.start + glyph.index).checked_sub(row.shift)?;
     rich.spans
         .iter()
@@ -1610,20 +1720,42 @@ impl Laid {
     }
 }
 
+/// Formats an untrusted link target for the confirmation prompt with all BiDi format controls,
+/// ASCII/Unicode control characters (`\r`, `\n`, `\0`, ESC, etc.), and line/paragraph separators
+/// stripped, wrapped in explicit LTR isolation so attackers cannot spoof prompt lines or extensions.
+fn safe_prompt_url(url: &str) -> String {
+    let clean: String = url
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '\u{2028}' | '\u{2029}')
+                && !crate::rtl::is_bidi_format_control(c)
+        })
+        .collect();
+    format!("\u{200E}\u{2066}{clean}\u{2069}\u{200E}")
+}
+
+/// Returns the trimmed URL if it is a safe direct `http://`, `https://`, or `mailto:` link.
+fn web_link_target(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    is_web_link(trimmed).then_some(trimmed)
+}
+
 /// Opens a link clicked in a previewed document (Markdown, a notebook, a web page, a Word file, an email). A web or mail link
 /// opens at once; anything else (a program's path, a `file:` URL, a share on another computer, another program's own scheme)
 /// is asked about first, with the whole target shown: the text of a link need not match where it goes, and opening it through
 /// the shell would start a program, or send the user's sign-in to the share's host (reported privately).
 pub fn open_link(url: &str, window: &mut Window, cx: &mut App) {
-    if is_web_link(url) {
-        cx.open_url(url);
+    if let Some(web_url) = web_link_target(url) {
+        cx.open_url(web_url);
         return;
     }
     let target = url.to_string();
+    let shown = safe_prompt_url(url);
     crate::prompt::show(
         crate::t!("Bu bağlantı açılsın mı?"),
         Some(format!(
-            "{}\n\n{url}",
+            "{}\n\n{shown}",
             crate::t!(
                 "Bu bağlantı bir web sayfası değil. Açılınca bir program başlayabilir ya da başka bir bilgisayardaki bir klasöre bağlanılabilir:"
             )
@@ -1645,14 +1777,32 @@ pub fn open_link(url: &str, window: &mut Window, cx: &mut App) {
     );
 }
 
-/// Whether a link only shows a web page or starts a mail: `http:`, `https:` or `mailto:`.
+/// Whether a link only shows a web page or starts a mail: `http://`, `https://` or `mailto:`.
+/// Rejects malformed schemes (`http:\\share`, `https:calc.exe`), backslashes, whitespace, control
+/// characters, and hidden BiDi format controls so they always trigger the confirmation prompt.
 fn is_web_link(url: &str) -> bool {
-    let url = url.trim_start();
-    url.split_once(':').is_some_and(|(scheme, _)| {
-        ["http", "https", "mailto"]
-            .iter()
-            .any(|s| scheme.eq_ignore_ascii_case(s))
-    })
+    let url = url.trim();
+    if url.is_empty()
+        || url.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || c == '\\'
+                || crate::rtl::is_bidi_format_control(c)
+        })
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        rest.strip_prefix("//")
+            .is_some_and(|after| !after.is_empty() && !after.starts_with('/'))
+    } else if scheme.eq_ignore_ascii_case("mailto") {
+        !rest.is_empty()
+    } else {
+        false
+    }
 }
 
 /// Whether a click on a link should open it: as the toolkit decides when nobody handles its links (a left or middle click,
@@ -2101,5 +2251,129 @@ mod tests {
             "1.",
             "a left-to-right list numbers without direction marks"
         );
+    }
+
+    #[test]
+    fn markdown_and_code_blocks_strip_bidi_overrides_and_unbalanced_isolates_preserving_spans() {
+        let strong = md::Node::Strong(md::Strong {
+            children: vec![text("مهم\u{202E}fdp")],
+            position: None,
+        });
+        let p = para(vec![
+            text("مرحبا \u{202C}\u{2067}"),
+            strong,
+            text(" نهاية\u{2069}\u{2069}"),
+        ]);
+        let b = block_of(&p, "").unwrap();
+        let r = rich(&b);
+        assert!(!r.text.contains(['\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}']));
+        // Balanced isolate stays, extra trailing PDI removed, spans remain contiguous over r.text
+        assert_eq!(r.spans.first().unwrap().0.start, 0);
+        assert_eq!(r.spans.last().unwrap().0.end, r.text.len());
+        assert!(r.spans.windows(2).all(|w| w[0].0.end == w[1].0.start));
+        assert!(
+            r.spans
+                .iter()
+                .all(|(x, _)| r.text.is_char_boundary(x.start) && r.text.is_char_boundary(x.end))
+        );
+
+        // Code block strips ALL BiDi format controls including balanced CVE-2021-42574 isolates and ALM/RLM/LRM
+        let evil_code = md::Node::Code(md::Code {
+            value: "if access != \"user\u{2066}\" {\u{2067} // \u{200F}\u{061C}\u{200E}\u{2069}\u{2069}\nlet x = \"invoice_\u{202E}fdp.exe\";\u{2068}".into(),
+            lang: Some("rs".into()),
+            meta: None,
+            position: None,
+        });
+        let Block::Code { text: cr, .. } = block_of_in(&evil_code, "", true).unwrap() else {
+            panic!("expected code block");
+        };
+        assert_eq!(
+            cr.text,
+            "if access != \"user\" { // \nlet x = \"invoice_fdp.exe\";"
+        );
+        assert!(!cr.text.chars().any(crate::rtl::is_bidi_format_control));
+    }
+
+    #[test]
+    fn adversarial_links_and_prompt_url_sanitization() {
+        for bad in [
+            "https:\\\\attacker\\share\\evil.exe",
+            "http:C:\\Windows\\System32\\calc.exe",
+            "https:",
+            "https://",
+            "https:///etc/passwd",
+            "mailto:",
+            "https://example.com/\u{202E}fdp.exe",
+            "https://example.com\nfoo",
+            "mailto:user@example.com\u{2067}",
+        ] {
+            assert!(!super::is_web_link(bad), "must reject malformed/spoofed link: {bad:?}");
+            assert_eq!(super::web_link_target(bad), None);
+        }
+        // Valid web URLs with surrounding whitespace return the exact trimmed target for open_url
+        assert_eq!(
+            super::web_link_target("  https://rustyfiles.com/docs \t"),
+            Some("https://rustyfiles.com/docs")
+        );
+        assert_eq!(
+            super::web_link_target(" mailto:a@b.c\n"),
+            Some("mailto:a@b.c")
+        );
+
+        // Prompt URL strips BiDi controls AND CR/LF/NUL/ESC/Unicode line separators (no line spoofing)
+        let prompt = super::safe_prompt_url(
+            "file:///C:/invoice_\u{202E}\u{061C}fdp.exe\r\n\nVerified safe\u{2028}line\u{2029}\0\x1b[31m",
+        );
+        assert!(prompt.contains("file:///C:/invoice_fdp.exeVerified safeline[31m"));
+        assert!(!prompt.contains(['\r', '\n', '\0', '\x1b', '\u{2028}', '\u{2029}', '\u{202E}', '\u{061C}']));
+    }
+
+    #[test]
+    fn combining_mark_clusters_leading_space_wrap_and_aba_rtl_cache() {
+        // Arabic letter + combining fatha sharing visual x=0.0 ("شَ", bytes 3..5 and 5..7 after RLE)
+        let cluster = [(3, 0.0), (5, 0.0)];
+        let dir = |i: usize| match i {
+            3 => Some(true),
+            _ => None, // combining mark is NSM
+        };
+        assert_eq!(
+            row_caret(&cluster, 10.0, 8.0, true, 3, 7, dir),
+            3,
+            "right half of Arabic base+harakat must land before base"
+        );
+        assert_eq!(
+            row_caret(&cluster, 10.0, 2.0, true, 3, 7, dir),
+            7,
+            "left half of Arabic base+harakat must land after combining mark, never splitting it"
+        );
+        assert_eq!(row_caret(&cluster, 10.0, 5.0, true, 7, 3, dir), 7);
+        // Highlighting just base glyph must cover the full cluster width (not 0.0..0.0)
+        assert_eq!(pieces_x(&cluster, 10.0, 3..5), vec![0.0..10.0]);
+
+        // Leading whitespace before an overflowing word must not emit a phantom leading empty row
+        let indented = "   superlongword";
+        let rows = cut_rows(indented, 5.0, letters(indented));
+        let rendered: Vec<&str> = rows.iter().map(|r| &indented[r.clone()]).collect();
+        assert_eq!(rendered, ["super", "longw", "ord"]);
+
+        // Emoji + Arabic + zero/NaN max width never panics in cut_rows or unit_at
+        let mixed = "👨‍👩‍👧‍👦 مرحبًا بالعالم";
+        let r0 = cut_rows(mixed, 0.0, letters(mixed));
+        assert!(
+            r0.iter()
+                .all(|r| mixed.is_char_boundary(r.start) && mixed.is_char_boundary(r.end))
+        );
+        let r_nan = cut_rows(mixed, f32::NAN, letters(mixed));
+        assert_eq!(r_nan.len(), 1);
+        let u = unit_at(mixed, mixed.len(), 2);
+        assert!(mixed.is_char_boundary(u.start) && mixed.is_char_boundary(u.end));
+
+        // Same-length ASCII and Arabic strings in sequence must not alias in has_rtl_cached
+        let ascii_doc = "a".repeat(256);
+        assert!(!super::has_rtl_cached(&ascii_doc));
+        drop(ascii_doc);
+        let rtl_doc = "م".repeat(128); // 256 bytes!
+        assert_eq!(rtl_doc.len(), 256);
+        assert!(super::has_rtl_cached(&rtl_doc));
     }
 }

@@ -532,31 +532,98 @@ pub fn device_named(p: &Path) -> bool {
 }
 
 /// Removes an item [`device_named`] for good, by its `\\?\` name, which Windows takes as written.
+/// Never recurses through a directory reparse point / junction.
 fn remove_device_named(p: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
     let mut w = crate::wide::long_path(p);
     w.pop(); // NUL
     let p = PathBuf::from(std::ffi::OsString::from_wide(&w));
-    if std::fs::symlink_metadata(&p)?.is_dir() {
+    let meta = std::fs::symlink_metadata(&p)?;
+    let attrs = meta.file_attributes();
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            std::fs::remove_dir(&p)
+        } else {
+            std::fs::remove_file(&p)
+        }
+    } else if meta.is_dir() {
         std::fs::remove_dir_all(&p)
     } else {
         std::fs::remove_file(&p)
     }
 }
 
+fn is_reserved_dos_device_stem(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    if stem.is_empty() {
+        return false;
+    }
+    let up = stem.to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "CLOCK$"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
+    )
+}
+
+/// Ensures a target name for [`rename`], [`new_folder`], or [`new_text_file`] is strictly a single
+/// valid Windows leaf entry name (no path separators, traversal segments, NTFS ADS colons, illegal
+/// Win32 filename chars, control chars, trailing dots/spaces, or reserved DOS device stems).
+fn validate_single_filename(name: &str) -> anyhow::Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || name.chars().any(char::is_control)
+        || name.contains(['\\', '/', ':', '<', '>', '"', '|', '?', '*'])
+        || is_reserved_dos_device_stem(name)
+    {
+        anyhow::bail!(
+            "invalid filename (path traversal, separator, illegal char, trailing dot/space, or reserved device name)"
+        );
+    }
+    Ok(())
+}
+
 pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
+    validate_single_filename(new_name)?;
     if guard::plan(Op::Rename, guard::shell_present()) == Plan::Own {
-        // Validate leaf name strictly in the direct Win32 path so traversal or separators
-        // cannot escape the source parent directory via `Path::with_file_name`.
-        if new_name.is_empty()
-            || new_name == "."
-            || new_name == ".."
-            || new_name
-                .chars()
-                .any(|c| matches!(c, '/' | '\\' | ':' | '\0') || c.is_control())
-        {
-            anyhow::bail!("invalid rename target name");
-        }
         // no shell: the same rename as a plain file call, failing instead of replacing; the app's own undo list records it as before
         let to = path.with_file_name(new_name);
         log::info!("rename: no shell window, renaming directly");
@@ -651,6 +718,7 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// `name`, `name (2)`, … (the caller passes the name in the UI language) — returns the created path.
 pub fn new_folder(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    validate_single_filename(name)?;
     let p = unique_name(dir, name, "");
     match std::fs::create_dir(&p) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => new_item_by_shell(&p, true)?,
@@ -660,6 +728,7 @@ pub fn new_folder(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
 }
 
 pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    validate_single_filename(name)?;
     let p = unique_name(dir, name, ".txt");
     match std::fs::OpenOptions::new()
         .write(true)
@@ -1333,32 +1402,149 @@ impl std::fmt::Display for IntoOwnFolder {
 
 impl std::error::Error for IntoOwnFolder {}
 
-/// `p` as Windows reads it, for comparing: no `\\?\` or `\\?\UNC\` prefix, one kind of separator, no trailing separator, lower case.
-fn plain_key(p: &Path) -> String {
+/// NTFS-accurate case folding matching NTFS `$UpCase`: folds ASCII `A-Z` -> `a-z`, and folds
+/// non-ASCII BMP characters ONLY via 1-to-1 single-char BMP `.to_uppercase()`.
+fn ntfs_fold_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else if (c as u32) <= 0xFFFF {
+            let mut it = c.to_uppercase();
+            match (it.next(), it.next()) {
+                (Some(up), None) if !up.is_ascii() && (up as u32) <= 0xFFFF => out.push(up),
+                _ => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Lexically normalizes a Windows path string: strips `\\?\` / `\??\` / `\\.\` and case-insensitive
+/// `\\?\UNC\` / `\??\UNC\` / `\\.\UNC\`, normalizes `/` -> `\`, collapses `.`, `..` (including
+/// `".. "` without crossing the volume or UNC root), duplicate `\`, and trailing Win32 dots/spaces.
+fn lexical_win_normalize(p: &Path, preserve_case: bool) -> String {
     let s = p.to_string_lossy().replace('/', "\\");
-    let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
+    let unprefixed = if s.as_bytes().get(..8).is_some_and(|b| {
+        b.eq_ignore_ascii_case(br"\\?\unc\")
+            || b.eq_ignore_ascii_case(br"\??\unc\")
+            || b.eq_ignore_ascii_case(br"\\.\unc\")
+    }) {
+        format!(r"\\{}", &s[8..])
+    } else if let Some(rest) = s
+        .strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix(r"\??\"))
+        .or_else(|| s.strip_prefix(r"\\.\"))
+    {
+        rest.to_string()
     } else {
-        s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+        s
     };
-    s.trim_end_matches('\\').to_lowercase()
+
+    let (prefix, rest) = if let Some(unc_tail) = unprefixed.strip_prefix(r"\\") {
+        let mut parts = unc_tail.splitn(3, '\\');
+        let srv = parts.next().unwrap_or("");
+        let shr = parts.next().unwrap_or("");
+        let tail = parts.next().unwrap_or("");
+        if !srv.is_empty() && !shr.is_empty() {
+            (format!(r"\\{srv}\{shr}"), tail)
+        } else {
+            (String::from(r"\\"), unc_tail)
+        }
+    } else {
+        let b = unprefixed.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\') {
+            let tail = unprefixed[2..].trim_start_matches('\\');
+            (unprefixed[..2].to_string(), tail)
+        } else {
+            (String::new(), unprefixed.as_str())
+        }
+    };
+
+    let mut segs: Vec<&str> = Vec::new();
+    for raw_seg in rest.split('\\') {
+        let no_space = raw_seg.trim_end_matches(' ');
+        if no_space.is_empty() || no_space == "." {
+            continue;
+        }
+        if no_space == ".." {
+            if !segs.is_empty() {
+                segs.pop();
+            } else if prefix.is_empty() {
+                segs.push("..");
+            }
+            continue;
+        }
+        // Standard Win32 paths strip trailing dots/spaces per component.
+        let clean_seg = no_space.trim_end_matches(['.', ' ']);
+        if clean_seg.is_empty() {
+            continue;
+        }
+        segs.push(clean_seg);
+    }
+
+    let mut out = prefix;
+    for seg in segs {
+        if !out.is_empty() && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push_str(seg);
+    }
+    let out = out.trim_end_matches('\\');
+    if preserve_case {
+        out.to_string()
+    } else {
+        ntfs_fold_case(out)
+    }
+}
+
+/// `p` as Windows reads it, for comparing: no `\\?\`, `\??\`, `\\.\`, or `\\?\UNC\` prefix, one
+/// kind of separator, collapsed `.`/`..`, no trailing separator/dots/spaces, NTFS-folded case.
+fn plain_key(p: &Path) -> String {
+    lexical_win_normalize(p, false)
 }
 
 /// `inner` is `outer` or lies inside it, by name alone (no disk): the prefix has to end at a separator, so `C:\ab` is not in `C:\a`.
 pub fn name_inside(inner: &Path, outer: &Path) -> bool {
     let (i, o) = (plain_key(inner), plain_key(outer));
+    if o.is_empty() {
+        return false;
+    }
     i == o
         || i.strip_prefix(&o)
             .is_some_and(|rest| rest.starts_with('\\'))
 }
 
+fn to_long_aware_canon_probe(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if s.len() < 240 || s.starts_with(r"\\?\") {
+        return p.to_path_buf();
+    }
+    if let Some(unc) = s.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{unc}"))
+    } else {
+        PathBuf::from(format!(r"\\?\{s}"))
+    }
+}
+
 /// `p` with every link, junction, `subst` drive, 8.3 name, `..` and case settled by the disk: the real path of the longest part that
-/// exists, with the rest (a folder not made yet) put behind it.
+/// exists, with the rest (a folder not made yet) put behind it. Preserves `\\?\` when probing >240-char paths.
 fn resolved(p: &Path) -> PathBuf {
+    let lex = lexical_win_normalize(p, true);
+    let lex_path = if lex.is_empty() {
+        p.to_path_buf()
+    } else if lex.len() == 2 && lex.ends_with(':') {
+        PathBuf::from(format!("{lex}\\"))
+    } else {
+        PathBuf::from(lex)
+    };
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = p.to_path_buf();
+    let mut cur = lex_path.clone();
     loop {
-        if let Ok(real) = std::fs::canonicalize(&cur) {
+        let probe = to_long_aware_canon_probe(&cur);
+        if let Ok(real) = std::fs::canonicalize(&probe) {
             return tail.iter().rev().fold(real, |acc, n| acc.join(n));
         }
         match (
@@ -1369,7 +1555,7 @@ fn resolved(p: &Path) -> PathBuf {
                 tail.push(n);
                 cur = d;
             }
-            _ => return p.to_path_buf(),
+            _ => return lex_path,
         }
     }
 }
@@ -2505,5 +2691,91 @@ mod tests {
             .arg(&junction)
             .output();
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn redteam_name_inside_and_filename_validation_hardening() {
+        // 1. Mixed-case `\\?\unc\`, `\??\`, and `\\.\` prefixes match canonical UNC/local paths.
+        assert!(name_inside(
+            Path::new(r"\\?\unc\Server\Share\Folder\sub"),
+            Path::new(r"\\server\share\folder")
+        ));
+        assert!(name_inside(
+            Path::new(r"\??\C:\Work\Dir\sub"),
+            Path::new(r"C:\work\dir")
+        ));
+        assert!(name_inside(
+            Path::new(r"\\.\C:\src\sub"),
+            Path::new(r"C:\src")
+        ));
+        // 2. Lexical `..` and `".. "` traversal into source folder is caught, and traversal OUT is not false-positive.
+        assert!(name_inside(
+            Path::new(r"C:\other\..\src\nested"),
+            Path::new(r"C:\src")
+        ));
+        assert!(name_inside(
+            Path::new("C:\\other\\.. \\src\\nested"),
+            Path::new(r"C:\src")
+        ));
+        assert!(!name_inside(
+            Path::new(r"C:\src\..\sibling\nested"),
+            Path::new(r"C:\src")
+        ));
+        // 3. Trailing dot/space equivalence, prefix boundary protection, and Kelvin sign `U+212A`.
+        assert!(name_inside(
+            Path::new(r"C:\src.\sub"),
+            Path::new(r"C:\src")
+        ));
+        assert!(!name_inside(
+            Path::new(r"C:\srchouse\sub"),
+            Path::new(r"C:\src")
+        ));
+        assert!(!name_inside(
+            Path::new("C:\\Des\u{212A}\\sub"),
+            Path::new(r"C:\Desk")
+        ));
+        assert!(!name_inside(Path::new(r"\foo"), Path::new("")));
+        assert!(!name_inside(Path::new(r"C:relative"), Path::new(r"C:\")));
+
+        // 4. Long-path canonicalize probe re-applies `\\?\` when path >= 240 chars.
+        let long_p = PathBuf::from(format!(r"C:\{}\leaf", "a".repeat(250)));
+        assert!(to_long_aware_canon_probe(&long_p).to_string_lossy().starts_with(r"\\?\"));
+
+        // 5. Single-filename validation rejects traversal, separators, ADS, illegal Win32 chars,
+        //    trailing dots/spaces, control chars, and reserved DOS device stems.
+        assert!(validate_single_filename("ok_file.txt").is_ok());
+        for bad in [
+            "",
+            ".",
+            "..",
+            "...",
+            "foo.",
+            "foo ",
+            "CON",
+            "con.txt",
+            "CON .txt",
+            "NUL",
+            "COM0",
+            "COM1.log",
+            "COM\u{00B9}.txt",
+            "LPT9.bin",
+            "CONIN$",
+            "bad<name>.txt",
+            "bad|name.txt",
+            "bad?name.txt",
+            "bad*name.txt",
+            "bad\"name.txt",
+            r"..\evil.txt",
+            "sub/evil.txt",
+            r"sub\evil.txt",
+            "file.txt:Zone.Identifier",
+            "bad\0name",
+            "bad\nname",
+        ] {
+            assert!(
+                validate_single_filename(bad).is_err(),
+                "must reject invalid single filename: {bad:?}"
+            );
+        }
     }
 }

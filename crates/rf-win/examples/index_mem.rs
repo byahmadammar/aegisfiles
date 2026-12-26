@@ -2,6 +2,8 @@
 //! save in the current format and load that again.
 //! `cargo run --release -p rf-win --example index_mem -- <file.rfidx> <pattern>`
 
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -11,7 +13,7 @@ fn private_mb() -> f64 {
     rf_win::bench::process_memory(std::process::id()).map_or(0.0, |m| m.1 as f64 / 1048576.0)
 }
 
-fn main() -> anyhow::Result<()> {
+pub(super) fn main() -> anyhow::Result<()> {
     let mut a = std::env::args().skip(1);
     let file = PathBuf::from(a.next().expect("index file"));
     let pattern = a.next().unwrap_or_else(|| "rapor".into());
@@ -52,3 +54,12 @@ fn main() -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&out);
     Ok(())
 }
+}
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

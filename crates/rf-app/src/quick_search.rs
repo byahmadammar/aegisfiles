@@ -857,7 +857,7 @@ pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
     if q.is_empty() {
         return Some(0);
     }
-    let short = (40 - n.chars().count() as i32).max(0);
+    let short = 40i32.saturating_sub(n.chars().count().min(40) as i32);
     if n == q {
         return Some(1000);
     }
@@ -870,7 +870,8 @@ pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
         return Some(600 + short);
     }
     if let Some(i) = n.find(q) {
-        return Some(400 - (i as i32).min(100) + short / 2);
+        let char_pos = n[..i].chars().count().min(100) as i32;
+        return Some(400 - char_pos + short / 2);
     }
     if initials {
         // initials: each query letter starts a word, in order
@@ -2387,6 +2388,23 @@ fn hypersearch_logo() -> Option<AnyElement> {
     )
 }
 
+/// Formats an item's title and detail for display: filenames go through [`crate::rtl::display_filename`]
+/// (stripping RLO/isolate/ALM/RLM spoofing controls and locking extensions at the trailing end),
+/// web queries and detail paths strip all BiDi format controls (including balanced isolates, ALM,
+/// and RLM), and app/setting/URL titles strip overrides/unbalanced isolates via [`crate::rtl::display_text`].
+pub(crate) fn display_item_text(item: &Item) -> (String, String) {
+    let title = match &item.target {
+        Target::Path { .. } => crate::rtl::display_filename(&item.title),
+        Target::Web { query } => {
+            let safe_q = crate::rtl::strip_all_bidi_controls(query);
+            format!("\u{201c}{safe_q}\u{201d} {}", t!("için webde ara"))
+        }
+        _ => crate::rtl::display_text(&item.title),
+    };
+    let detail = crate::rtl::strip_all_bidi_controls(&item.detail).into_owned();
+    (title, detail)
+}
+
 impl Render for QuickSearch {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
@@ -2452,13 +2470,8 @@ impl Render for QuickSearch {
                 }
                 _ => false,
             };
-            let title: SharedString = match &item.target {
-                Target::Web { query } => {
-                    format!("\u{201c}{query}\u{201d} {}", t!("için webde ara")).into()
-                }
-                Target::Path { .. } => crate::rtl::display_filename(&item.title).into(),
-                _ => item.title.clone().into(),
-            };
+            let (title_text, detail_text) = display_item_text(item);
+            let title: SharedString = title_text.into();
             let hint = if sel {
                 match &item.target {
                     Target::Path { .. } => t!("Ctrl+Enter: klasörde göster"),
@@ -2505,13 +2518,13 @@ impl Render for QuickSearch {
                                         )
                                     }),
                             )
-                            .when(!item.detail.is_empty(), |d| {
+                            .when(!detail_text.is_empty(), |d| {
                                 d.child(
                                     div()
                                         .text_xs()
                                         .text_color(p.text_tertiary)
                                         .truncate()
-                                        .child(item.detail.clone()),
+                                        .child(detail_text),
                                 )
                             }),
                     )
@@ -2898,6 +2911,82 @@ mod tests {
     }
 
     #[test]
+    fn arabic_variants_digits_presentation_forms_and_multibyte_scoring() {
+        // Arabic smart search variants, NFD, presentation forms, digits, and Bidi invisibles
+        assert!(score("تقرير_الأمان_٢٠٢٦.pdf", &fold("الامان")).is_some());
+        assert!(score("تقرير_الأمان_٢٠٢٦.pdf", &fold("2026")).is_some());
+        assert!(score("ت\u{0627}\u{064E}\u{0654}مين_المشروع.docx", &fold("تامين")).is_some());
+        assert!(score("الوثائق_الرسمية.docx", &fold("الوثايق")).is_some());
+        assert!(score("سؤال_مهم.txt", &fold("سوال")).is_some());
+        assert!(score("إس\u{FEFB}م.pdf", &fold("اسلام")).is_some());
+        assert!(score("invoice_\u{202E}fdp.exe", &fold("invoice_fdp")).is_some());
+
+        // Multi-byte UTF-8 interior match penalty uses char position, not byte position:
+        // "aaaabbbb" (match at char 4) vs "تتتتbbbb" (match at char 4, byte 8) must score equally!
+        let ascii_sc = score("aaaabbbb", "bbbb").unwrap();
+        let arabic_sc = score("تتتتbbbb", "bbbb").unwrap();
+        assert_eq!(ascii_sc, arabic_sc, "Arabic char offset must not be penalized 2x");
+
+        // Turkish expanding lowercase and emoji never panic
+        assert!(score("İİİİ_test_👨‍👩‍👧‍👦.txt", &fold("iiii")).is_some());
+        assert!(score("straße_ß.txt", &fold("ß")).is_some());
+    }
+
+    #[test]
+    fn hypersearch_display_neutralizes_bidi_spoofing_and_locks_arabic_extensions() {
+        use super::{Item, display_item_text};
+        use std::path::PathBuf;
+
+        let spoofed_file = Item {
+            target: Target::Path {
+                path: PathBuf::from("C:\\tmp\\invoice_\u{202E}fdp.exe"),
+                dir: false,
+            },
+            title: "invoice_\u{202E}fdp.exe".into(),
+            detail: "C:\\tmp\\dir_\u{202E}\u{2067}safe\u{200F}.pdf\u{2069}_\u{061C}evil".into(),
+            section: Section::Files,
+            score: 500,
+            origin: rf_win::everything::SearchHitOrigin::Native,
+        };
+        let (title, detail) = display_item_text(&spoofed_file);
+        assert_eq!(title, "invoice_fdp.exe");
+        assert_eq!(detail, "C:\\tmp\\dir_safe.pdf_evil");
+        assert!(!title.chars().any(crate::rtl::is_bidi_format_control));
+        assert!(!detail.chars().any(crate::rtl::is_bidi_format_control));
+
+        let arabic_file = Item {
+            target: Target::Path {
+                path: PathBuf::from("C:\\docs\\تقرير_الأمان_2026.txt"),
+                dir: false,
+            },
+            title: "تقرير_الأمان_2026.txt".into(),
+            detail: "C:\\docs".into(),
+            section: Section::Files,
+            score: 500,
+            origin: rf_win::everything::SearchHitOrigin::Native,
+        };
+        let (ar_title, _) = display_item_text(&arabic_file);
+        assert_eq!(
+            ar_title,
+            "\u{200E}\u{2067}تقرير_الأمان\u{2069}\u{200E}_2026.txt\u{200E}"
+        );
+
+        let web_spoof = Item {
+            target: Target::Web {
+                query: "hello\u{202E}\u{2067}world\u{200F}\u{2069}\u{061C}".into(),
+            },
+            title: "hello\u{202E}\u{2067}world\u{200F}\u{2069}\u{061C}".into(),
+            detail: "Google\u{2067}\u{200F}\u{2069}".into(),
+            section: Section::Web,
+            score: 0,
+            origin: rf_win::everything::SearchHitOrigin::Native,
+        };
+        let (web_title, web_detail) = display_item_text(&web_spoof);
+        assert!(!web_title.chars().any(crate::rtl::is_bidi_format_control));
+        assert_eq!(web_detail, "Google");
+    }
+
+    #[test]
     fn bookmarks_from_browser_json() {
         let json = br#"{"checksum":"x","roots":{"bookmark_bar":{"type":"folder","name":"Bar","children":[
             {"type":"url","name":"GitHub","url":"https://github.com/"},
@@ -2920,6 +3009,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn pasted_file_and_folder_paths_find_the_exact_target_without_an_index() {
         let stamp = std::time::SystemTime::now()
@@ -2968,6 +3058,7 @@ mod tests {
         assert!(super::direct_file_path(r"C:sample image.png").is_none());
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_path_written_with_an_environment_variable_is_found() {
         let root = std::env::var("SystemRoot").unwrap();
@@ -3358,6 +3449,7 @@ mod pick_tests {
         assert!(parse_picks(b"not json").is_empty());
     }
 
+    #[cfg(windows)]
     #[test]
     fn only_file_and_folder_targets_can_be_dragged_out() {
         use super::{Target, drag_path};

@@ -14,8 +14,8 @@ use anyhow::{Context, Result, anyhow};
 use super::{
     CHUNK, Cancelled, CompressCtx, CompressOptions, Format, Kind, Options, Part, PasswordError,
     Progress, SOLID_BLOCK, compress_with, create_part, extract, is_tar, kind_of, open_stream, own,
-    own_archive, sanitize, source_len, split_name, sz_content_methods_mt, tar_mtime, unique_path,
-    zipwrite, zstd_encoder,
+    own_archive, sanitize, source_len, sz_content_methods_mt, tar_mtime, unique_path, zipwrite,
+    zstd_encoder,
 };
 
 /// One member as the new archive gets it: its name made safe as an extraction makes it, `/` between the parts.
@@ -51,8 +51,7 @@ pub(crate) fn convert(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let (stem, _) = split_name(&name);
-    let stem = if stem.is_empty() { "Arşiv" } else { stem };
+    let stem = super::safe_archive_stem(&name);
     let dest = unique_path(&dir.join(format!("{stem}.{}", format.extension())), true);
     let part_path = {
         let mut s = dest.clone().into_os_string();
@@ -70,14 +69,17 @@ pub(crate) fn convert(
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>();
-            let total = list.iter().map(|m| m.size).sum();
+            let total = list
+                .iter()
+                .fold(0u64, |acc, m| acc.saturating_add(m.size));
             (list, total, 0)
         }
         Source::Tar(kind) if format == Format::SevenZ => {
             let len = source_len(archive)?;
+            let doubled = len.saturating_mul(2);
             (
-                tar_list(*kind, archive, len * 2, progress, cancelled)?,
-                len * 2,
+                tar_list(*kind, archive, doubled, progress, cancelled)?,
+                doubled,
                 len,
             )
         }
@@ -140,19 +142,28 @@ pub(crate) fn convert(
             (Err(e), Ok(())) => Err(s.error.take().unwrap_or(e)),
         }
     });
-    drop(part);
+    let sync_res = match part {
+        Part::One(f, _) => f.sync_all(),
+        Part::Split(_) => Ok(()),
+    };
     let res = res.and_then(|()| {
-        fs::rename(&part_path, &dest).with_context(|| {
+        sync_res.with_context(|| {
+            crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &dest.display().to_string())
+        })?;
+        let placed = super::rename_free(&part_path, &dest, true).with_context(|| {
             crate::tr::tr("Arşiv kaydedilemedi: {path}")
                 .replace("{path}", &dest.display().to_string())
-        })
+        })?;
+        #[cfg(unix)]
+        crate::posix_fs::fsync_parent_dir(&placed);
+        Ok(placed)
     });
     match res {
-        Ok(()) => {
+        Ok(placed) => {
             s.done = s.total.saturating_sub(s.base);
             s.packed = None;
             s.emit(true);
-            Ok(dest)
+            Ok(placed)
         }
         Err(e) => {
             let _ = fs::remove_file(&part_path);
@@ -180,19 +191,35 @@ fn through_folder(
         }
     }
     let dir = archive.parent().unwrap_or(Path::new("."));
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let work = Gone(dir.join(format!(".rf-convert-{}-{stamp}", std::process::id())));
+    let work_path = {
+        let mut tries = 0u32;
+        loop {
+            let nonce = super::next_part_nonce();
+            let cand = dir.join(format!(".rf-convert-{}-{nonce:x}", std::process::id()));
+            match fs::create_dir(&cand) {
+                Ok(()) => break cand,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 1024 => {
+                    tries += 1;
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::new(e).context(
+                        crate::tr::tr("Klasör oluşturulamadı: {path}")
+                            .replace("{path}", &cand.display().to_string()),
+                    ));
+                }
+            }
+        }
+    };
+    let work = Gone(work_path);
     let mut half = |p: Progress, second: bool| {
         let total = p.total_bytes.max(1);
         progress(Progress {
             done_bytes: if second {
-                total + p.done_bytes
+                total.saturating_add(p.done_bytes)
             } else {
                 p.done_bytes
             },
-            total_bytes: total * 2,
+            total_bytes: total.saturating_mul(2),
             current: p.current,
         });
     };
@@ -202,10 +229,9 @@ fn through_folder(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let (stem, _) = split_name(&name);
-    let stem = if stem.is_empty() { "Arşiv" } else { stem };
+    let stem = super::safe_archive_stem(&name);
     let dest = unique_path(&dir.join(format!("{stem}.{}", format.extension())), true);
-    compress_with(
+    let st = compress_with(
         &sources,
         &dest,
         format,
@@ -214,7 +240,7 @@ fn through_folder(
         &mut |p| half(p, true),
         cancelled,
     )?;
-    Ok(dest)
+    Ok(st.path)
 }
 
 /// What the members are read from.

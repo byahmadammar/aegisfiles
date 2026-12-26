@@ -278,7 +278,7 @@ impl Store {
 
     /// Reads the file. See the top of this file for what happens to a file that cannot be used.
     pub fn load(path: &Path) -> (Store, LoadOutcome) {
-        let text = match crate::read_config(path) {
+        let text = match read_layout_nofollow(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return (Store::default(), LoadOutcome::NoFile);
@@ -342,29 +342,29 @@ impl Store {
     }
 
     fn corrupt(path: &Path, reason: String) -> (Store, LoadOutcome) {
-        let before = aside_names(path);
-        crate::backup_corrupt(path);
-        let aside = aside_names(path).into_iter().find(|p| !before.contains(p));
-        (Store::default(), LoadOutcome::Recovered { aside, reason })
+        let aside = crate::backup_corrupt_checked(path).ok();
+        let store = if aside.is_none() {
+            Store {
+                blocked: Some(Blocked::Unreadable(
+                    "could not back up corrupt layout file".into(),
+                )),
+                ..Store::default()
+            }
+        } else {
+            Store::default()
+        };
+        (store, LoadOutcome::Recovered { aside, reason })
     }
 
-    /// Writes the file atomically (a temporary file next to it, then a rename over it). Refuses while the store is blocked.
+    /// Writes the file atomically (an unpredictable `create_new(true)` temporary file next to it,
+    /// `flush` + `sync_all`, atomic rename, and parent-dir sync). Refuses while the store is
+    /// blocked or if the target is a symlink, reparse point, or directory.
     pub fn save(&mut self, path: &Path) -> Result<(), SaveError> {
         if let Some(b) = &self.blocked {
             return Err(SaveError::Blocked(b.clone()));
         }
         let text = serde_json::to_string_pretty(self)?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(format!(".tmp-{}", std::process::id()));
-        let tmp = PathBuf::from(tmp);
-        let r = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path));
-        if r.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        r?;
+        crate::sec::atomic_write_bytes_nofollow(path, text.as_bytes())?;
         self.dirty = false;
         Ok(())
     }
@@ -378,19 +378,31 @@ impl Store {
     }
 }
 
-fn aside_names(path: &Path) -> Vec<PathBuf> {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
-        return Vec::new();
-    };
-    let prefix = format!("{name}.bozuk-");
-    std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-                .map(|e| e.path())
-                .collect()
-        })
-        .unwrap_or_default()
+/// Handle-bound regular-file read refusing symlinks/reparse points and FIFOs/devices,
+/// with brief retry on transient sharing-violation locks.
+fn read_layout_nofollow(path: &Path) -> std::io::Result<String> {
+    const MAX_LAYOUT_BYTES: u64 = 32 * 1024 * 1024;
+    let mut last = None;
+    for attempt in 0..3 {
+        match crate::sec::read_regular_to_string_nofollow(path, Some(MAX_LAYOUT_BYTES)) {
+            Ok(t) => return Ok(t),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.kind() == std::io::ErrorKind::InvalidData
+                    || e.kind() == std::io::ErrorKind::InvalidInput
+                    || crate::sec::is_symlink_or_reparse(path).unwrap_or(false) =>
+            {
+                return Err(e);
+            }
+            Err(e) => {
+                last = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("read failed")))
 }
 
 #[cfg(test)]
@@ -714,6 +726,50 @@ mod tests {
         let (back, outcome) = Store::load(&path);
         assert_eq!(outcome, LoadOutcome::Loaded);
         assert_eq!(back, s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adversarial_symlink_and_fifo_refused_without_clobber_or_hang() {
+        let dir = temp("adv-sym");
+        let victim = dir.join("victim.json");
+        std::fs::write(&victim, b"do-not-overwrite").unwrap();
+        let link = dir.join("desktop-layout.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        // Save over a symlink must fail and leave victim intact.
+        let mut s = Store::default();
+        s.set_show_icons(false);
+        assert!(matches!(s.save(&link), Err(SaveError::Io(_))));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-overwrite");
+
+        // Load through a symlink must refuse (Unreadable + blocked), never follow or move aside.
+        let (mut loaded, outcome) = Store::load(&link);
+        assert!(matches!(outcome, LoadOutcome::Unreadable { .. }));
+        assert!(loaded.blocked().is_some());
+        assert!(matches!(loaded.save(&link), Err(SaveError::Blocked(_))));
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-overwrite");
+
+        // FIFO must not block load or save.
+        let fifo = dir.join("layout.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (loaded_fifo, outcome_fifo) = Store::load(&fifo);
+        assert!(matches!(outcome_fifo, LoadOutcome::Unreadable { .. }));
+        assert!(loaded_fifo.blocked().is_some());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

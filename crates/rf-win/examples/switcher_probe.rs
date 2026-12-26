@@ -4,6 +4,8 @@
 //!
 //!   cargo run --release -p rf-win --example switcher_probe
 
+#[cfg(windows)]
+mod win_example {
 use std::time::Duration;
 
 use rf_win::switcher::{self, ComRoute, Options};
@@ -13,7 +15,7 @@ fn median(mut v: Vec<Duration>) -> Duration {
     v[v.len() / 2]
 }
 
-fn main() {
+pub(super) fn main() {
     // the first call is shown apart: page faults and COM start-up are not the cost of every opening
     let first = switcher::list(ComRoute::CallingThread, Options::default());
     let runs = 20;
@@ -118,3 +120,12 @@ fn main() {
         median(pure)
     );
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

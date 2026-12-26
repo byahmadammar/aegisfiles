@@ -6,12 +6,14 @@
 //!
 //! The widths are those of a dock with six apps and the two places (8 icons, one separator), no weather and no tray strip.
 
+#[cfg(windows)]
+mod win_example {
 use rf_win::dock::empty_spot;
 use rf_win::dock::hover::{Slot, slot_spans};
 use rf_win::dock::layout::{self, ICON_REST, MIDDLE_HEIGHT, Rect, Widths, radius};
 use rf_win::dock::size::{self, DockSize};
 
-fn main() {
+pub(super) fn main() {
     let monitor = Rect::new(0, 0, 1920, 1080);
     let work = Rect::new(0, 0, 1920, 1032);
     let (left_units, right_units) = (276.0, 215.0);
@@ -101,3 +103,12 @@ fn main() {
         println!();
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

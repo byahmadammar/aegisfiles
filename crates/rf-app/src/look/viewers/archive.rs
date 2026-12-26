@@ -507,6 +507,7 @@ impl Render for ArchiveView {
 mod tests {
     use super::{build_tree, rows, rustyfiles_launch};
 
+    #[cfg(windows)]
     #[test]
     fn archives_open_in_rustyfiles_as_folder_or_selected() {
         let zip = std::path::Path::new(r"C:\a b\x.zip");

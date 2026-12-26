@@ -10,17 +10,18 @@ use gpui_kit::{
 use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 use unicode_segmentation::UnicodeSegmentation;
 
+pub fn is_bidi_format_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 pub fn has_bidi_override(text: &str) -> bool {
     text.chars().any(|c| matches!(c, '\u{202A}'..='\u{202E}'))
 }
 
-/// Detects potentially deceptive BiDi override/embedding characters (including `U+202E` RLO),
-/// invisible Arabic Letter Mark (`U+061C`), or unbalanced BiDi isolate controls (`U+2066`..=`U+2069`)
-/// in a raw filename on disk.
-pub fn has_bidi_override_spoof(text: &str) -> bool {
-    if has_bidi_override(text) || text.contains('\u{061C}') {
-        return true;
-    }
+fn has_unbalanced_bidi_isolates(text: &str) -> bool {
     let mut depth = 0i32;
     for c in text.chars() {
         match c {
@@ -37,48 +38,120 @@ pub fn has_bidi_override_spoof(text: &str) -> bool {
     depth != 0
 }
 
-/// Formats a transparent bilingual warning showing the stripped real filename and extension
-/// without altering the real filename on disk.
-pub fn bidi_spoof_warning_text(name: &str, rtl_ui: bool) -> String {
-    let real: String = name
-        .chars()
-        .filter(|c| {
-            !matches!(
-                *c,
-                '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{061C}'
-                    | '\u{200E}'
-                    | '\u{200F}'
-            )
-        })
-        .collect();
-    if rtl_ui {
-        format!(
-            "تحذير أمني: اسم الملف يحتوي على محارف تحكم مخفية في اتجاه النص (BiDi/RLO) قد تخفي الامتداد الحقيقي.\nالاسم الفعلي على القرص: {real}\nهل تريد المتابعة وفتح الملف؟"
-        )
-    } else {
-        format!(
-            "Security warning: this filename contains hidden BiDi/RLO override characters that can disguise its real extension.\nReal name on disk: {real}\nDo you want to open it anyway?"
-        )
+/// Detects potentially deceptive BiDi override/embedding characters (including `U+202E` RLO),
+/// unbalanced BiDi isolate controls (`U+2066`..=`U+2069`), balanced isolates that can reorder
+/// filename extensions (wrapping `.` or using RLI/FSI alongside an extension), and invisible
+/// strong RTL marks (`U+061C` ALM, `U+200F` RLM) in a raw filename on disk.
+pub fn has_bidi_override_spoof(text: &str) -> bool {
+    if has_bidi_override(text) {
+        return true;
     }
+    let has_dot = text.contains('.');
+    let mut depth = 0i32;
+    for c in text.chars() {
+        match c {
+            '\u{061C}' | '\u{200F}' => return true,
+            '\u{2067}' | '\u{2068}' => {
+                if has_dot {
+                    return true;
+                }
+                depth += 1;
+            }
+            '\u{2066}' => depth += 1,
+            '\u{2069}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            '.' if depth > 0 => return true,
+            _ => {}
+        }
+    }
+    depth != 0
 }
 
-pub fn sanitize_bidi_overrides(text: &str) -> std::borrow::Cow<'_, str> {
-    if has_bidi_override(text) {
-        std::borrow::Cow::Owned(
-            text.chars()
-                .filter(|c| !matches!(*c, '\u{202A}'..='\u{202E}'))
-                .collect(),
-        )
+/// Strips all BiDi format controls (`U+061C`, `U+200E`, `U+200F`, `U+202A..=U+202E`,
+/// `U+2066..=U+2069`) without allocating when none are present.
+pub fn strip_all_bidi_controls(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().any(is_bidi_format_control) {
+        std::borrow::Cow::Owned(text.chars().filter(|c| !is_bidi_format_control(*c)).collect())
     } else {
         std::borrow::Cow::Borrowed(text)
     }
 }
 
+/// Formats a transparent bilingual warning showing the stripped real filename and extension
+/// without altering the real filename on disk.
+pub fn bidi_spoof_warning_text(name: &str, rtl_ui: bool) -> String {
+    let real = strip_all_bidi_controls(name);
+    let isolated = format!("\u{200E}\u{2066}{real}\u{2069}\u{200E}");
+    if rtl_ui {
+        format!(
+            "\u{200F}تحذير أمني: اسم الملف يحتوي على محارف تحكم مخفية في اتجاه النص (BiDi/RLO) قد تخفي الامتداد الحقيقي.\n\u{200F}الاسم الفعلي على القرص: {isolated}\n\u{200F}هل تريد المتابعة وفتح الملف؟"
+        )
+    } else {
+        format!(
+            "Security warning: this filename contains hidden BiDi/RLO override characters that can disguise its real extension.\nReal name on disk: {isolated}\nDo you want to open it anyway?"
+        )
+    }
+}
+
+/// Strips explicit BiDi overrides/embeddings (`U+202A..=U+202E`) and any unbalanced BiDi isolate
+/// controls (`U+2066..=U+2069`) while preserving legitimately balanced isolates and UI marks.
+pub fn sanitize_bidi_overrides(text: &str) -> std::borrow::Cow<'_, str> {
+    if !has_bidi_override(text) && !has_unbalanced_bidi_isolates(text) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut open: Vec<usize> = Vec::new();
+    let mut drop_at: Vec<usize> = Vec::new();
+    for (idx, c) in text.char_indices() {
+        match c {
+            '\u{202A}'..='\u{202E}' => drop_at.push(idx),
+            '\u{2066}' | '\u{2067}' | '\u{2068}' => open.push(idx),
+            '\u{2069}' => {
+                if open.pop().is_none() {
+                    drop_at.push(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    drop_at.extend(open);
+    drop_at.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    for (idx, c) in text.char_indices() {
+        if drop_at.binary_search(&idx).is_err() {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn is_single_rli_wrapped(text: &str) -> bool {
+    if !(text.starts_with('\u{2067}') && text.ends_with('\u{2069}')) {
+        return false;
+    }
+    let last = text.len() - '\u{2069}'.len_utf8();
+    let mut depth = 0usize;
+    for (idx, c) in text.char_indices() {
+        match c {
+            '\u{2066}' | '\u{2067}' | '\u{2068}' => depth += 1,
+            '\u{2069}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && idx != last {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
 pub fn display_text(text: &str) -> String {
     let clean = sanitize_bidi_overrides(text);
-    if clean.starts_with('\u{2067}') && clean.ends_with('\u{2069}') {
+    if is_single_rli_wrapped(&clean) {
         return clean.into_owned();
     }
     if first_strong_is_rtl(&clean) {
@@ -119,7 +192,18 @@ pub fn wrap_rtl_lines(text: &str, avail_width: f32, measure: impl Fn(&str) -> f3
     if clean.is_empty() {
         return Vec::new();
     }
-    let avail = avail_width.max(1.0);
+    let avail = if avail_width.is_finite() && avail_width >= 1.0 {
+        avail_width
+    } else {
+        1.0
+    };
+    let with_rlm = |line: &str| {
+        if line.starts_with('\u{200F}') {
+            line.to_string()
+        } else {
+            format!("\u{200F}{line}")
+        }
+    };
     let mut out = Vec::new();
     for para in clean.split('\n') {
         let trimmed = para.trim();
@@ -135,17 +219,17 @@ pub fn wrap_rtl_lines(text: &str, avail_width: f32, measure: impl Fn(&str) -> f3
                 continue;
             }
             let candidate = format!("{current} {word}");
-            let shaped = format!("\u{200F}{candidate}");
+            let shaped = with_rlm(&candidate);
             if measure(&shaped) <= avail {
                 current = candidate;
             } else {
-                out.push(format!("\u{200F}{current}"));
+                out.push(with_rlm(&current));
                 current.clear();
                 current.push_str(word);
             }
         }
         if !current.is_empty() {
-            out.push(format!("\u{200F}{current}"));
+            out.push(with_rlm(&current));
         }
     }
     out
@@ -174,9 +258,11 @@ pub fn format_mixed_rtl_message(text: &str) -> String {
                     .split(": ")
                     .map(|seg| {
                         let s = seg.trim_matches([
-                            '\u{200E}', '\u{200F}', '\u{2066}', '\u{2067}', '\u{2069}',
+                            '\u{200E}', '\u{200F}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
                         ]);
-                        if has_rtl(s) {
+                        // Splitting on `": "` can bisect an isolate pair; re-sanitize per clause.
+                        let s = sanitize_bidi_overrides(s);
+                        if has_rtl(&s) {
                             format!("\u{2067}{s}\u{2069}")
                         } else {
                             format!("\u{200E}\u{2066}{s}\u{2069}\u{200E}")
@@ -239,7 +325,9 @@ fn split_filename_ext(name: &str) -> (&str, &str) {
 }
 
 /// Formats file and folder names containing RTL characters so:
-/// 1. Explicit BiDi spoofing overrides (`U+202A..=U+202E`) are stripped.
+/// 1. All raw BiDi format controls (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E`, `U+200F`,
+///    `U+061C`) are stripped so attackers cannot spoof extensions via RLO, isolates, ALM, or RLM,
+///    and repeated formatting remains idempotent.
 /// 2. Pure/RTL-framed folder names without a file extension keep natural `\u{200F}` RTL reading order.
 /// 3. Filenames with an extension or trailing version/numeric suffix (e.g.
 ///    `"تقرير_الأمان_2026.txt"`, `"وثيقة_تصميم_v1.2.2_Final.pdf"`, `"ملخص_المشروع.md"`) isolate
@@ -247,34 +335,11 @@ fn split_filename_ext(name: &str) -> (&str, &str) {
 ///    multi-word Arabic stems in true RTL order while locking `_2026.txt` / `_v1.2.2_Final.pdf`
 ///    and the `.ext` dot at the trailing end without dot-flipping (`txt.2026`) or buried `.pdf_`.
 pub fn display_filename(name: &str) -> String {
-    let needs_strip = name.chars().any(|c| {
-        matches!(
-            c,
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}'
-        )
-    });
-    let clean: std::borrow::Cow<'_, str> = if needs_strip {
-        std::borrow::Cow::Owned(
-            name.chars()
-                .filter(|c| {
-                    !matches!(
-                        *c,
-                        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}'
-                    )
-                })
-                .collect(),
-        )
-    } else {
-        std::borrow::Cow::Borrowed(name)
-    };
+    let clean = strip_all_bidi_controls(name);
     if !has_rtl(&clean) {
         return clean.into_owned();
     }
-    let trimmed = clean.trim_matches(['\u{200E}', '\u{200F}']);
-    if !has_rtl(trimmed) {
-        return trimmed.to_string();
-    }
-    let (stem, ext) = split_filename_ext(trimmed);
+    let (stem, ext) = split_filename_ext(&clean);
     let mut first_rtl: Option<usize> = None;
     let mut last_rtl_end: Option<usize> = None;
     let mut chars = stem.char_indices().peekable();
@@ -378,6 +443,14 @@ fn box_marks(text: &str) -> Vec<usize> {
     Vec::new()
 }
 
+fn floor_char_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// Puts the isolate of [`edit_text`] back around a rename box text that an edit left without it. Typing a Persian name
 /// over a Latin stem is that edit. The selection keeps its place in the name. (issue 3527)
 pub fn keep_edit_isolate<M: InputModeKind>(
@@ -397,9 +470,10 @@ pub fn keep_edit_isolate<M: InputModeKind>(
     let marks = box_marks(&val);
     let at = |i: usize| {
         let gone: usize = marks.iter().filter(|&&m| m < i).count() * '\u{2069}'.len_utf8();
-        (i.saturating_sub(gone) + offset).min(shown.len())
+        floor_char_boundary(&shown, i.saturating_sub(gone).saturating_add(offset))
     };
-    let range = at(range.start)..at(range.end);
+    let (start, end) = (at(range.start), at(range.end));
+    let range = start.min(end)..start.max(end);
     state.update(cx, |s, cx| {
         s.set_value(shown, window, cx);
         s.set_selected_range_with_direction(range, reversed, cx);
@@ -525,6 +599,16 @@ fn visual_boundaries(text: &str) -> Vec<usize> {
             }
         }
     }
+    // Preserve the trailing empty line boundary after a final paragraph separator (`\n`, `\r`, `\u{2029}`)
+    // so a caret placed at `text.len()` is never trapped.
+    if text
+        .chars()
+        .next_back()
+        .is_some_and(|ch| bidi_class(ch) == BidiClass::B)
+        && boundaries.last() != Some(&text.len())
+    {
+        boundaries.push(text.len());
+    }
     if boundaries.is_empty() {
         boundaries.push(0);
     }
@@ -544,6 +628,19 @@ fn move_selection(
     }
 
     let boundaries = visual_boundaries(text);
+    let len = text.len();
+    let range = range.start.min(range.end).min(len)..range.start.max(range.end).min(len);
+    let clamped_cursor = cursor.min(len);
+    // Recover cleanly if a caller passes a cursor offset inside a combining/ZWJ cluster.
+    let cursor = if boundaries.contains(&clamped_cursor) {
+        clamped_cursor
+    } else {
+        boundaries
+            .iter()
+            .copied()
+            .min_by_key(|&b| b.abs_diff(clamped_cursor))
+            .unwrap_or(0)
+    };
     let step = match direction {
         VisualDirection::Left => -1isize,
         VisualDirection::Right => 1,
@@ -786,7 +883,7 @@ fn selection_spans(
     let glyphs: Vec<(usize, Pixels)> = glyphs.collect();
     let mut edges: Vec<Pixels> = glyphs.iter().map(|(_, x)| *x).collect();
     edges.push(width);
-    edges.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    edges.sort_by(|a, b| f32::from(*a).total_cmp(&f32::from(*b)));
     edges.dedup();
     let mut spans: Vec<Range<Pixels>> = glyphs
         .iter()
@@ -794,11 +891,7 @@ fn selection_spans(
         .map(|(_, x)| *x..edges.iter().copied().find(|e| e > x).unwrap_or(width))
         .filter(|span| span.end > span.start)
         .collect();
-    spans.sort_by(|a, b| {
-        a.start
-            .partial_cmp(&b.start)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    spans.sort_by(|a, b| f32::from(a.start).total_cmp(&f32::from(b.start)));
     let mut joined: Vec<Range<Pixels>> = Vec::with_capacity(spans.len());
     for span in spans {
         match joined.last_mut() {
@@ -1177,5 +1270,146 @@ mod tests {
         assert_eq!(display_filename(alm_spoof), "reportfdp.exe");
         assert!(bidi_spoof_warning_text(alm_spoof, false).contains("reportfdp.exe"));
         assert!(!bidi_spoof_warning_text("a\u{200F}\u{200E}b.exe", false).contains('\u{200F}'));
+    }
+
+    #[test]
+    fn adversarial_bidi_spoofing_vectors_detected_and_neutralized() {
+        let spoof_vectors = [
+            "invoice_\u{202E}fdp.exe",              // RLO
+            "invoice_\u{202D}fdp.exe",              // LRO
+            "invoice_\u{202B}fdp.exe",              // RLE
+            "invoice_\u{202A}fdp.exe",              // LRE
+            "invoice_\u{202C}fdp.exe",              // PDF
+            "invoice_\u{2067}pdf\u{200F}.exe",      // Unbalanced RLI + RLM
+            "invoice_\u{2067}pdf\u{200F}.exe\u{2069}", // Balanced RLI + RLM extension flip!
+            "invoice_\u{2068}pdf.exe\u{2069}",      // Balanced FSI wrapping dot
+            "invoice_\u{2066}pdf.exe\u{2069}",      // Balanced LRI wrapping dot
+            "invoice_\u{2069}pdf.exe",              // Unmatched PDI
+            "invoice_\u{200F}pdf\u{200F}.exe",      // RLM
+            "invoice_\u{061C}pdf\u{061C}.exe",      // ALM
+            "تقرير_pdf.\u{061C}exe\u{061C}",        // Arabic + ALM extension spoof
+            "تقرير_\u{2069}ا\u{2067}fdp.exe",       // Interior PDI breakout + unclosed RLI
+        ];
+        for name in spoof_vectors {
+            assert!(
+                has_bidi_override_spoof(name),
+                "must detect BiDi spoof vector: {name:?}"
+            );
+            let shown = display_filename(name);
+            assert!(
+                !has_bidi_override(&shown),
+                "display_filename leaked override in {name:?} -> {shown:?}"
+            );
+            assert!(
+                !has_unbalanced_bidi_isolates(&shown),
+                "display_filename leaked unbalanced isolate in {name:?} -> {shown:?}"
+            );
+            let vis = visual_string(&shown);
+            assert!(
+                vis.ends_with(".exe"),
+                "real .exe extension must stay visually at trailing end for {name:?}, got vis={vis:?} (shown={shown:?})"
+            );
+            // Warning text strips all bidi controls and keeps real extension at end
+            let warn_en = bidi_spoof_warning_text(name, false);
+            let warn_ar = bidi_spoof_warning_text(name, true);
+            assert!(!has_bidi_override(&warn_en) && !has_unbalanced_bidi_isolates(&warn_en));
+            assert!(!has_bidi_override(&warn_ar) && !has_unbalanced_bidi_isolates(&warn_ar));
+            assert!(!warn_en.contains('\u{061C}') && !warn_ar.contains('\u{061C}'));
+        }
+
+        // Benign names must not false-positive
+        for benign in [
+            "تقرير_الأمان_2026.txt",
+            "وثيقة_تصميم_v1.2.2_Final.pdf",
+            "می\u{200C}خواهم.txt",
+            "2026-\u{200E}12-25.txt",
+            "",
+        ] {
+            assert!(
+                !has_bidi_override_spoof(benign),
+                "false positive on benign filename: {benign:?}"
+            );
+        }
+
+        // display_filename must be idempotent
+        for name in [
+            "تقرير_الأمان_2026.txt",
+            "مجلد_عربي",
+            "وثيقة_تصميم_v1.2.2_Final.pdf",
+            "invoice_\u{202E}fdp.exe",
+        ] {
+            let once = display_filename(name);
+            let twice = display_filename(&once);
+            assert_eq!(once, twice, "display_filename must be idempotent for {name:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_display_text_and_mixed_message_handle_split_and_unbalanced_isolates() {
+        // Unbalanced isolates stripped, balanced isolates preserved
+        assert_eq!(sanitize_bidi_overrides("\u{2067}سلام\u{2069}"), "\u{2067}سلام\u{2069}");
+        assert_eq!(sanitize_bidi_overrides("report\u{2067}.pdf"), "report.pdf");
+        assert_eq!(sanitize_bidi_overrides("a\u{2067}b\u{2069}\u{2069}c"), "a\u{2067}b\u{2069}c");
+        assert_eq!(sanitize_bidi_overrides("\u{2069}abc\u{2067}"), "abc");
+
+        // Two adjacent isolates are NOT a single outer wrapper
+        let split = "\u{2067}سلام\u{2069} mid \u{2067}مرحبا\u{2069}";
+        let wrapped = display_text(split);
+        assert_eq!(wrapped, format!("\u{2067}{split}\u{2069}"));
+
+        // Isolate split across ": " in format_mixed_rtl_message must not leak unclosed isolate
+        let msg = format_mixed_rtl_message("خطأ \u{2067}foo: bar\u{2069}");
+        assert!(
+            !has_unbalanced_bidi_isolates(&msg),
+            "leaked unbalanced isolate across colon split: {msg:?}"
+        );
+
+        // wrap_rtl_lines handles empty, NaN/zero width, combining marks, and existing RLM
+        assert!(wrap_rtl_lines("", 10.0, |_| 1.0).is_empty());
+        let nan_wrapped = wrap_rtl_lines("\u{200F}مرحبا بالعالم", f32::NAN, |s| s.chars().count() as f32);
+        assert_eq!(nan_wrapped.len(), 2);
+        assert!(!nan_wrapped[0].starts_with("\u{200F}\u{200F}"));
+    }
+
+    #[test]
+    fn visual_boundaries_and_move_selection_handle_trailing_newlines_combining_emoji_and_nan() {
+        // Trailing newline boundary must exist so caret on empty trailing line is not trapped
+        let trailing = "ابت\n";
+        let bounds = visual_boundaries(trailing);
+        assert_eq!(bounds.last(), Some(&trailing.len()));
+        let moved = move_selection(
+            trailing,
+            trailing.len()..trailing.len(),
+            trailing.len(),
+            false,
+            VisualDirection::Left,
+            false,
+        )
+        .unwrap();
+        assert_ne!(moved.0.start, trailing.len(), "caret must escape trailing line");
+
+        // Mid-cluster cursor inside Arabic letter + combining mark must recover instead of freezing
+        let harakat = "ش\u{064E}ب";
+        let recovered = move_selection(harakat, 2..2, 2, false, VisualDirection::Left, false).unwrap();
+        assert!(harakat.is_char_boundary(recovered.0.start));
+        assert!(harakat.is_char_boundary(recovered.0.end));
+
+        // Emoji ZWJ + Arabic mixed text never panics and produces only valid char boundaries
+        let emoji_ar = "👨‍👩‍👧‍👦 مرحبا🌍";
+        let eb = visual_boundaries(emoji_ar);
+        assert!(eb.iter().all(|&o| emoji_ar.is_char_boundary(o)));
+        assert!(move_selection(emoji_ar, 0..0, 0, false, VisualDirection::Right, false).is_some());
+        // Reversed / out-of-bounds input ranges never panic
+        assert!(move_selection(emoji_ar, 999..1, 999, true, VisualDirection::Left, false).is_some());
+        assert_eq!(visual_boundaries(""), vec![0]);
+
+        // selection_spans must never panic on NaN coordinates or tied combining-mark x positions
+        let tied = vec![(0, px(0.)), (2, px(0.)), (4, px(10.))];
+        assert_eq!(
+            selection_spans(tied.into_iter(), px(20.), 0..4),
+            vec![px(0.)..px(10.)]
+        );
+        let with_nan = vec![(0, px(f32::NAN)), (1, px(0.)), (2, px(10.))];
+        let _ = selection_spans(with_nan.into_iter(), px(20.), 0..3);
     }
 }

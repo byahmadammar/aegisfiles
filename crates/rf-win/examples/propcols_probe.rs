@@ -5,6 +5,8 @@
 //! `cargo run --release -p rf-win --example propcols_probe -- <folder> [--compare]`
 //!
 //! `--compare` repeats the batch with other flag sets of the property store (to choose the flags).
+#[cfg(windows)]
+mod win_example {
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -63,7 +65,7 @@ fn batch(label: &str, flags: Option<i32>, files: &[PathBuf]) {
     );
 }
 
-fn main() {
+pub(super) fn main() {
     let mut args = std::env::args().skip(1);
     let Some(dir) = args.next() else {
         eprintln!("usage: propcols_probe <folder> [--compare]");
@@ -121,3 +123,12 @@ fn main() {
         batch("default flags, second run", None, &files);
     }
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

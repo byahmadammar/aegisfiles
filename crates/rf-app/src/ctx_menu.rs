@@ -3936,6 +3936,7 @@ mod terminal_tests {
     use super::can_open_terminal;
     use std::path::Path;
 
+    #[cfg(windows)]
     #[test]
     fn a_terminal_only_where_one_can_start() {
         let root = std::env::temp_dir().join(format!("rf-can-terminal-{}", std::process::id()));
@@ -4039,6 +4040,7 @@ mod program_commands_tests {
         assert_eq!(plain_title("E&xtract here…"), "extract here");
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_command_is_the_same_whatever_file_it_names() {
         use super::{command_key, variable_names};
@@ -5152,6 +5154,7 @@ mod move_to_tests {
     use super::{MOVE_TO_MAX, move_targets};
     use std::path::PathBuf;
 
+    #[cfg(windows)]
     #[test]
     fn folders_in_name_order_without_the_selected_ones() {
         let shown = ["photos 10", "Archive", "photos 2", "Work", "beta"];

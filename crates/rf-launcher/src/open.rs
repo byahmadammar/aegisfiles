@@ -14,20 +14,26 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// The undoing halves of the two registrations that would otherwise point at nothing: the same files rf-win compiles, so the undo
+// here can never drift from what the app writes.
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../../rf-win/src/default_fm_undo.rs"]
+mod default_fm_undo;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../../rf-win/src/dialog_reg.rs"]
+mod dialog_reg;
+
+#[cfg(windows)]
+mod win_main {
 use std::ffi::OsString;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
-// The undoing halves of the two registrations that would otherwise point at nothing: the same files rf-win compiles, so the undo
-// here can never drift from what the app writes.
-#[allow(dead_code)]
-#[path = "../../rf-win/src/default_fm_undo.rs"]
-mod default_fm_undo;
-#[allow(dead_code)]
-#[path = "../../rf-win/src/dialog_reg.rs"]
-mod dialog_reg;
+use super::{default_fm_undo, dialog_reg};
 
 /// The package identity's name, the start of its family and full names (packaging/msix/AppxManifest.xml, scripts/msix-pack.ps1).
 const PACKAGE_NAME: &str = "GelenMedya.rustyfiles_";
@@ -37,7 +43,7 @@ const CHECK_ARG: &str = "--uninstall-check";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn main() -> ExitCode {
+pub(super) fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
         return ExitCode::FAILURE;
@@ -478,3 +484,12 @@ mod tests {
         let _ = windows_registry::CURRENT_USER.remove_tree(&key);
     }
 }
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    win_main::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

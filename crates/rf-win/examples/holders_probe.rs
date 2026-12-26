@@ -4,7 +4,9 @@
 //! Lists the processes this one may look into (the user's own); the ones it may not (the system's, an elevated program, an
 //! antivirus) are named at the end, since one of them may be the holder. Reads only; nothing is closed or asked to let go.
 
-fn main() {
+#[cfg(windows)]
+mod win_example {
+pub(super) fn main() {
     let letter = std::env::args()
         .nth(1)
         .and_then(|a| a.chars().next())
@@ -21,3 +23,12 @@ fn main() {
     println!("{} process(es) could not be looked into:", closed.len());
     println!("  {}", closed.join(", "));
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

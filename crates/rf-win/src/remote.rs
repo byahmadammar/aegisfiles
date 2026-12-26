@@ -34,7 +34,8 @@ pub fn local_handle_stamp(file: &std::fs::File) -> std::io::Result<LocalHandleSt
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            GetFileInformationByHandle,
         };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(
@@ -44,6 +45,12 @@ pub fn local_handle_stamp(file: &std::fs::File) -> std::io::Result<LocalHandleSt
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "refusing to upload reparse point / symlink",
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to upload directory handle as regular file",
             ));
         }
         let byte_len = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
@@ -57,28 +64,50 @@ pub fn local_handle_stamp(file: &std::fs::File) -> std::io::Result<LocalHandleSt
             mtime_100ns,
         })
     }
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(windows)))]
     {
-        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to upload non-regular file / symlink",
+            ));
+        }
+        let dev = meta.dev();
+        let ino = meta.ino();
+        let mtime_100ns = (meta.mtime() as u64)
+            .wrapping_mul(10_000_000)
+            .wrapping_add((meta.mtime_nsec() as u64) / 100)
+            ^ (meta.ctime() as u64)
+                .wrapping_mul(1_000_000_007)
+                .wrapping_add(meta.ctime_nsec() as u64);
+        Ok(LocalHandleStamp {
+            volume_serial: (dev as u32) ^ ((dev >> 32) as u32),
+            file_index_high: (ino >> 32) as u32,
+            file_index_low: ino as u32,
+            byte_len: meta.len(),
+            mtime_100ns,
+        })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to upload non-regular file / symlink",
+            ));
+        }
         let mtime_100ns = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| (d.as_nanos() / 100) as u64);
-        #[cfg(unix)]
-        let (volume_serial, file_index_high, file_index_low) = (
-            meta.dev() as u32,
-            (meta.ino() >> 32) as u32,
-            meta.ino() as u32,
-        );
-        #[cfg(not(unix))]
-        let (volume_serial, file_index_high, file_index_low) = (0, 0, 0);
         Ok(LocalHandleStamp {
-            volume_serial,
-            file_index_high,
-            file_index_low,
+            volume_serial: 0,
+            file_index_high: 0,
+            file_index_low: 0,
             byte_len: meta.len(),
             mtime_100ns,
         })
@@ -143,7 +172,7 @@ pub fn has_ntfs_ads(path: &Path) -> bool {
 }
 
 /// Opens a local regular file once with `FILE_FLAG_OPEN_REPARSE_POINT` (rejecting symlinks/reparse points).
-fn open_local_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_local_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -161,7 +190,7 @@ fn open_local_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let lmeta = std::fs::symlink_metadata(path)?;
-        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "refusing to upload symlink or non-regular file",
@@ -182,6 +211,7 @@ fn open_local_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
                 "source path changed identity between symlink check and open",
             ));
         }
+        let _ = local_handle_stamp(&f)?;
         Ok(f)
     }
 }
@@ -273,42 +303,10 @@ pub fn find_existing_targets(
     Ok(existing)
 }
 
-/// Strips any `user[:pass]@` credentials from every remote URL (or bare authority string)
-/// inside `url` before emitting it in errors or diagnostics, returning `scheme://host[:port]/path`
-/// (or `host[:port]/path` for bare authority strings). Match the FTP and SFTP parsers:
-/// only a normalized slash ends the authority (and whitespace ends an embedded URL inside an
-/// error sentence). Both `?` and `#` can be part of a password before the last `@` (P1-01).
+/// Strips any `user[:pass]@` credentials, sensitive query/fragment tokens, and control/bidi
+/// characters from a remote URL or error string via the canonical `rf-core` redactor (P1-01).
 pub fn redact_remote_url(url: &str) -> String {
-    let normalized = url.replace('\\', "/");
-    if !normalized.contains("://") {
-        let auth_end = normalized
-            .find(|c: char| c == '/' || c.is_whitespace())
-            .unwrap_or(normalized.len());
-        let (authority, suffix) = normalized.split_at(auth_end);
-        let hostport = match authority.rfind('@') {
-            Some(at) => &authority[at + 1..],
-            None => authority,
-        };
-        return format!("{hostport}{suffix}");
-    }
-    let mut out = String::with_capacity(normalized.len());
-    let mut rest = normalized.as_str();
-    while let Some(idx) = rest.find("://") {
-        out.push_str(&rest[..idx + 3]);
-        let after = &rest[idx + 3..];
-        let auth_end = after
-            .find(|c: char| c == '/' || c.is_whitespace())
-            .unwrap_or(after.len());
-        let (authority, suffix) = after.split_at(auth_end);
-        let hostport = match authority.rfind('@') {
-            Some(at) => &authority[at + 1..],
-            None => authority,
-        };
-        out.push_str(hostport);
-        rest = suffix;
-    }
-    out.push_str(rest);
-    out
+    rf_core::history::redact_remote_url(url)
 }
 
 /// Joins a child name onto an FTP or SFTP directory URL.
@@ -397,10 +395,10 @@ pub fn may_delete_local_after_remote_move(_v: &RemoteMoveVerification) -> bool {
     false
 }
 
-/// Computes SHA-256 of a local file.
+/// Computes SHA-256 of a local regular file (rejecting symlinks/reparse points).
 pub fn sha256_local_file(path: &Path) -> std::io::Result<[u8; 32]> {
     use sha2::{Digest, Sha256};
-    let mut f = std::fs::File::open(path)?;
+    let mut f = open_local_regular_file(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -418,6 +416,10 @@ pub trait RemoteTransport {
     fn exists(&mut self, url: &str) -> std::io::Result<bool>;
     fn dir_exists(&mut self, url: &str) -> std::io::Result<bool>;
     fn make_dir(&mut self, parent_url: &str, name: &str) -> std::io::Result<()>;
+    fn delete(&mut self, url: &str, is_dir: bool) -> std::io::Result<()> {
+        let _ = (url, is_dir);
+        Ok(())
+    }
     fn upload_file_handle_hashed(
         &mut self,
         file: &mut std::fs::File,
@@ -445,6 +447,10 @@ impl RemoteTransport for LiveTransport {
         make_dir(parent_url, name)
     }
 
+    fn delete(&mut self, url: &str, is_dir: bool) -> std::io::Result<()> {
+        delete(url, is_dir)
+    }
+
     fn upload_file_handle_hashed(
         &mut self,
         file: &mut std::fs::File,
@@ -470,6 +476,47 @@ impl RemoteTransport for LiveTransport {
     }
 }
 
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn checked_local_basename(local: &Path) -> std::io::Result<&str> {
+    let name = local.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid local name: {}", local.display()),
+        )
+    })?;
+    if !sftp::safe_name(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unsafe remote upload basename: {:?}", redact_remote_url(name)),
+        ));
+    }
+    Ok(name)
+}
+
+fn cleanup_rejected_upload(
+    transport: &mut dyn RemoteTransport,
+    remote_url: &str,
+    primary: std::io::Error,
+) -> std::io::Error {
+    match transport.delete(remote_url, false) {
+        Ok(()) => primary,
+        Err(ce) => std::io::Error::new(
+            primary.kind(),
+            redact_remote_url(&format!(
+                "{primary} (additionally failed deleting unverified remote file '{}': {ce})",
+                redact_remote_url(remote_url)
+            )),
+        ),
+    }
+}
+
 fn upload_and_verify_item_with(
     transport: &mut dyn RemoteTransport,
     local: &Path,
@@ -483,12 +530,7 @@ fn upload_and_verify_item_with(
             "directory nesting too deep for remote upload",
         ));
     }
-    let name = local.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid local name: {}", local.display()),
-        )
-    })?;
+    let name = checked_local_basename(local)?;
     let meta = std::fs::symlink_metadata(local)?;
     if meta.file_type().is_symlink() {
         return Err(std::io::Error::new(
@@ -501,7 +543,10 @@ fn upload_and_verify_item_with(
         if let Err(mk_err) = transport.make_dir(dest_dir_url, name)
             && !transport.dir_exists(&remote_url).unwrap_or(false)
         {
-            return Err(mk_err);
+            return Err(std::io::Error::new(
+                mk_err.kind(),
+                redact_remote_url(&mk_err.to_string()),
+            ));
         }
         let mut child_count = 0usize;
         let mut child_paths = Vec::new();
@@ -557,19 +602,29 @@ fn upload_and_verify_item_with(
         return Ok(());
     }
     match transport.remote_file_sha256(&remote_url, max_verify_bytes)? {
-        Some(remote_digest) if remote_digest == stream_digest => {
+        Some(remote_digest) if ct_eq_32(&remote_digest, &stream_digest) => {
             report.files_verified += 1;
             Ok(())
         }
-        Some(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "remote SHA-256 content mismatch for '{name}' (equal-size or corrupted upload rejected)"
+        Some(_) => Err(cleanup_rejected_upload(
+            transport,
+            &remote_url,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "remote SHA-256 content mismatch for '{}' (equal-size or corrupted upload rejected)",
+                    redact_remote_url(name)
+                ),
             ),
         )),
-        None => Err(std::io::Error::other(format!(
-            "remote SHA-256 verification unavailable for '{name}' (size {uploaded_len} <= cap {max_verify_bytes})"
-        ))),
+        None => Err(cleanup_rejected_upload(
+            transport,
+            &remote_url,
+            std::io::Error::other(format!(
+                "remote SHA-256 verification unavailable for '{}' (size {uploaded_len} <= cap {max_verify_bytes})",
+                redact_remote_url(name)
+            )),
+        )),
     }
 }
 
@@ -582,6 +637,10 @@ pub fn upload_and_verify_batch_with(
     dest_dir_url: &str,
     max_verify_bytes: u64,
 ) -> std::io::Result<RemoteBatchReport> {
+    let mut names = Vec::with_capacity(sources.len());
+    for s in sources {
+        names.push(checked_local_basename(s)?);
+    }
     let dups = find_duplicate_batch_basenames(sources);
     if !dups.is_empty() {
         return Err(std::io::Error::new(
@@ -593,12 +652,10 @@ pub fn upload_and_verify_batch_with(
         ));
     }
     let mut existing = Vec::new();
-    for s in sources {
-        if let Some(name) = s.file_name().and_then(|n| n.to_str()) {
-            let child = child_url(dest_dir_url, name);
-            if transport.exists(&child)? {
-                existing.push(name.to_string());
-            }
+    for name in names {
+        let child = child_url(dest_dir_url, name);
+        if transport.exists(&child)? {
+            existing.push(name.to_string());
         }
     }
     if !existing.is_empty() {
@@ -720,6 +777,8 @@ mod tests {
         corrupt_readback: Option<Vec<u8>>,
         mutate_source_after_open: Option<PathBuf>,
         drop_empty_dir: bool,
+        fail_delete: bool,
+        deleted_urls: Vec<String>,
         upload_calls: usize,
     }
 
@@ -733,6 +792,8 @@ mod tests {
                 corrupt_readback: None,
                 mutate_source_after_open: None,
                 drop_empty_dir: false,
+                fail_delete: false,
+                deleted_urls: Vec::new(),
                 upload_calls: 0,
             }
         }
@@ -751,6 +812,15 @@ mod tests {
             if !self.drop_empty_dir {
                 self.dirs.insert(child_url(parent_url, name));
             }
+            Ok(())
+        }
+
+        fn delete(&mut self, url: &str, _is_dir: bool) -> std::io::Result<()> {
+            if self.fail_delete {
+                return Err(std::io::Error::other(format!("delete refused: {url}")));
+            }
+            self.deleted_urls.push(url.to_string());
+            self.files.remove(url);
             Ok(())
         }
 
@@ -870,6 +940,11 @@ mod tests {
         .expect_err("equal-size corrupted readback must fail");
         assert!(err.to_string().contains("mismatch"), "{err}");
         assert!(f.exists(), "local source must remain untouched");
+        assert!(
+            !mock.files.contains_key("sftp://mock/out/data.bin"),
+            "corrupted remote file must be deleted after SHA-256 mismatch"
+        );
+        assert_eq!(mock.deleted_urls, vec!["sftp://mock/out/data.bin"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1040,6 +1115,37 @@ mod tests {
             !msg.contains("%40"),
             "encoded password fragment leaked: {msg}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redteam_digest_mismatch_cleanup_failure_redacts_credentials_and_handles_multi_url() {
+        let root = test_root("redteam-cleanup-redact");
+        let f = root.join("data.bin");
+        std::fs::write(&f, b"ABCDEFGH").unwrap();
+
+        let mut mock = MockRemote::new();
+        mock.corrupt_readback = Some(b"ABCDEXYZ".to_vec());
+        mock.fail_delete = true;
+        let dest = "sftp://alice:p@ss/slash?k#h@mock.local:2222/out";
+        let err =
+            upload_and_verify_batch_with(&mut mock, &[f], dest, MAX_REMOTE_VERIFY_BYTES)
+                .expect_err("corrupted upload must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("mismatch"), "{msg}");
+        assert!(msg.contains("failed deleting unverified remote file"), "{msg}");
+        for secret in ["alice", "p@ss", "slash", "?k#h"] {
+            assert!(!msg.contains(secret), "leaked {secret:?} in {msg}");
+        }
+
+        let multi = redact_remote_url(
+            "copy SFTP://u1:pa/ss@h1:22/x?token=TOK1#F1 -> FTPS://:SEC2@[::1]:990/y?password=PW2#F2",
+        );
+        for tok in ["u1", "pa/ss", "TOK1", "F1", "SEC2", "PW2", "F2"] {
+            assert!(!multi.contains(tok), "leaked {tok:?} in {multi:?}");
+        }
+        assert!(multi.contains("SFTP://h1:22/x?token=[redacted]#[redacted]"), "{multi}");
+        assert!(multi.contains("FTPS://[::1]:990/y?password=[redacted]#[redacted]"), "{multi}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

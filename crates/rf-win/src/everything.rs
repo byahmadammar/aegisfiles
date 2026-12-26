@@ -1225,12 +1225,15 @@ fn systime_to_unix_ms(t: std::io::Result<SystemTime>) -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// Strips extended-length `\\?\` prefixes so Everything's path parser matches normal Win32 paths.
+/// Strips extended-length `\\?\` / `\??\` prefixes (including case-insensitive `UNC\`) so
+/// Everything's path parser matches normal Win32 paths.
 pub fn normalize_scope_path(p: &Path) -> String {
     let s = p.to_string_lossy().replace('/', "\\");
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+    if s.as_bytes().get(..8).is_some_and(|b| {
+        b.eq_ignore_ascii_case(br"\\?\unc\") || b.eq_ignore_ascii_case(br"\??\unc\")
+    }) {
+        format!(r"\\{}", &s[8..])
+    } else if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\??\")) {
         rest.to_string()
     } else {
         s
@@ -1241,7 +1244,11 @@ pub fn normalize_scope_path(p: &Path) -> String {
 /// checks work reliably on paths exceeding `MAX_PATH` (`260`).
 fn to_long_path_aware(p: &Path) -> PathBuf {
     let s = p.to_string_lossy().replace('/', "\\");
-    if s.len() < 240 || s.starts_with(r"\\?\") {
+    if s.len() < 240
+        || s.starts_with(r"\\?\")
+        || s.starts_with(r"\\.\")
+        || s.starts_with(r"\??\")
+    {
         return PathBuf::from(s);
     }
     if let Some(unc) = s.strip_prefix(r"\\") {
@@ -1264,6 +1271,63 @@ pub fn drive_root_of(p: &Path) -> Option<PathBuf> {
     None
 }
 
+fn sanitize_everything_ext_token(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|&c| {
+            !c.is_whitespace()
+                && !c.is_control()
+                && !matches!(
+                    c,
+                    '"' | ';' | '|' | '<' | '>' | '!' | ':' | '(' | ')' | '*' | '?' | '/' | '\\'
+                )
+        })
+        .collect()
+}
+
+fn sanitize_everything_date_token(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|&c| {
+            !c.is_whitespace()
+                && !c.is_control()
+                && !matches!(c, '"' | ';' | '|' | '<' | '>' | '!' | ':' | '(' | ')')
+        })
+        .collect()
+}
+
+/// Escapes `"` (and `\"` without doubling into `\\x22`) as `\x22` and `&` (and `\&` without
+/// doubling into `\\x26`) as `\x26` for safe embedding inside Everything's `regex:"..."` quoted
+/// syntax (neutralizing quote breakout and Everything `&quot:` / `&lt:` / `&gt:` / `&amp:` entity decoding).
+fn escape_everything_quoted_regex(q: &str) -> String {
+    let mut out = String::with_capacity(q.len() + 8);
+    let mut chars = q.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.peek() {
+                Some(&'"') => {
+                    let _ = chars.next();
+                    out.push_str(r"\x22");
+                }
+                Some(&'&') => {
+                    let _ = chars.next();
+                    out.push_str(r"\x26");
+                }
+                Some(&'\\') => {
+                    let _ = chars.next();
+                    out.push_str(r"\\");
+                }
+                _ => out.push('\\'),
+            },
+            '"' => out.push_str(r"\x22"),
+            '&' => out.push_str(r"\x26"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Builds a safe Everything query string combining optional scope folder/drive, structured filters,
 /// and user query (preserving native Everything syntax, Unicode/Arabic, long paths, and regex).
 pub fn build_query(raw_query: &str, scope_root: Option<&Path>, filters: &SearchFilters) -> String {
@@ -1272,21 +1336,37 @@ pub fn build_query(raw_query: &str, scope_root: Option<&Path>, filters: &SearchF
     if let Some(root) = scope_root
         && !root.as_os_str().is_empty()
     {
-        let mut clean = normalize_scope_path(root);
-        if !clean.ends_with('\\') {
-            clean.push('\\');
+        let normalized = normalize_scope_path(root);
+        let has_drive_colon = normalized
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|b| b[0].is_ascii_alphabetic() && b[1] == b':');
+        // Strip controls, `"`, and any `:` beyond drive letter `X:` (prevents Everything `&quot:`
+        // entity breakout and ADS injection while preserving legitimate `&` in folder names like `C:\R&D`).
+        let mut clean = String::with_capacity(normalized.len() + 1);
+        for (idx, c) in normalized.char_indices() {
+            if c.is_control() || c == '"' {
+                continue;
+            }
+            if c == ':' && !(has_drive_colon && idx == 1) {
+                continue;
+            }
+            clean.push(c);
         }
-        // Escape any embedded double quote
-        let escaped = clean.replace('"', "\"\"");
-        // In Everything syntax, trailing `\` inside `"..."` guarantees exact folder-prefix matching (`C:\a\` won't match `C:\ab\`).
-        parts.push(format!("\"{escaped}\""));
+        if !clean.is_empty() {
+            if !clean.ends_with('\\') {
+                clean.push('\\');
+            }
+            // In Everything syntax, trailing `\` inside `"..."` guarantees exact folder-prefix matching (`C:\a\` won't match `C:\ab\`).
+            parts.push(format!("\"{clean}\""));
+        }
     }
 
     if !filters.extensions.is_empty() {
         let exts: Vec<String> = filters
             .extensions
             .iter()
-            .map(|e| e.trim().trim_start_matches('.').replace(['"', ' '], ""))
+            .map(|e| sanitize_everything_ext_token(e))
             .filter(|e| !e.is_empty())
             .collect();
         if !exts.is_empty() {
@@ -1301,29 +1381,54 @@ pub fn build_query(raw_query: &str, scope_root: Option<&Path>, filters: &SearchF
         (None, None) => {}
     }
 
-    match (
-        filters.modified_after.as_deref(),
-        filters.modified_before.as_deref(),
-    ) {
-        (Some(after), Some(before)) if !after.trim().is_empty() && !before.trim().is_empty() => {
-            parts.push(format!("dm:{}..{}", after.trim(), before.trim()));
+    let after = filters
+        .modified_after
+        .as_deref()
+        .map(sanitize_everything_date_token)
+        .filter(|s| !s.is_empty());
+    let before = filters
+        .modified_before
+        .as_deref()
+        .map(sanitize_everything_date_token)
+        .filter(|s| !s.is_empty());
+    match (after.as_deref(), before.as_deref()) {
+        (Some(after), Some(before)) => {
+            parts.push(format!("dm:{after}..{before}"));
         }
-        (Some(after), _) if !after.trim().is_empty() => {
-            parts.push(format!("dm:>={}", after.trim()));
+        (Some(after), None) => {
+            parts.push(format!("dm:>={after}"));
         }
-        (_, Some(before)) if !before.trim().is_empty() => {
-            parts.push(format!("dm:<={}", before.trim()));
+        (None, Some(before)) => {
+            parts.push(format!("dm:<={before}"));
         }
-        _ => {}
+        (None, None) => {}
     }
 
-    let q = raw_query.trim();
+    let q_clean: String = raw_query.chars().filter(|&c| !c.is_control()).collect();
+    let q = q_clean.trim();
     if !q.is_empty() {
-        if filters.regex && !q.to_ascii_lowercase().starts_with("regex:") {
-            if q.contains(char::is_whitespace) && !q.contains('"') {
-                parts.push(format!("regex:\"{q}\""));
+        if filters.regex {
+            // Strip any redundant leading `regex:` prefix BEFORE applying quoting/escaping so
+            // `raw_query = "regex:foo | parent:C:\\Windows"` cannot bypass regex quoting.
+            let body = if q
+                .as_bytes()
+                .get(..6)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"regex:"))
+            {
+                q[6..].trim()
             } else {
-                parts.push(format!("regex:{q}"));
+                q
+            };
+            if !body.is_empty() {
+                let needs_quotes = body.chars().any(|c| {
+                    c.is_whitespace() || matches!(c, '|' | '"' | '<' | '>' | '&' | '!' | ';')
+                });
+                if needs_quotes {
+                    let safe = escape_everything_quoted_regex(body);
+                    parts.push(format!("regex:\"{safe}\""));
+                } else {
+                    parts.push(format!("regex:{body}"));
+                }
             }
         } else {
             parts.push(q.to_string());
@@ -1378,6 +1483,31 @@ type FakeNativeAccessProbe = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 #[cfg(test)]
 static TEST_NATIVE_ACCESS_PROBE: Mutex<Option<FakeNativeAccessProbe>> = Mutex::new(None);
 
+/// Pure classifier for NT Object Manager targets returned by `QueryDosDeviceW`.
+/// Rejects `SUBST` (`\??\...`, `\Global??\...`, `\DosDevices\...`), empty targets, and all
+/// network/VM/remote filesystem redirector device mappings.
+fn is_redirected_dos_device_target(target: &str) -> bool {
+    let low = target.to_ascii_lowercase();
+    if low.is_empty() || !low.starts_with(r"\device\") {
+        return true;
+    }
+    low.contains("lanmanredirector")
+        || low.contains("webdavredirector")
+        || low.contains(r"\device\mup")
+        || low.contains("mrxsmb")
+        || low.contains("mrxdav")
+        || low.contains("webclient")
+        || low.contains("davclnt")
+        || low.contains("rdpdr")
+        || low.contains(r"\device\nfs")
+        || low.contains("dfsclient")
+        || low.contains(r"\device\hgfs")
+        || low.contains("vboxmini")
+        || low.contains("vboxsf")
+        || low.contains("p9np")
+        || low.contains("tsclient")
+}
+
 /// Classifies `X:` using local NT Object Manager symbolic-link metadata (`QueryDosDeviceW`) and
 /// `GetDriveTypeW` without probing remote SMB/WebDAV shares on the network.
 pub fn resolve_drive_locality(drive_letter: char) -> DriveLocality {
@@ -1391,32 +1521,35 @@ pub fn resolve_drive_locality(drive_letter: char) -> DriveLocality {
     }
 
     let dev_name: [u16; 3] = [up as u16, b':' as u16, 0];
-    let mut target_buf = vec![0u16; 512];
-    let qlen = unsafe {
-        QueryDosDeviceW(
-            dev_name.as_ptr(),
-            target_buf.as_mut_ptr(),
-            target_buf.len() as u32,
-        )
-    };
-    if qlen > 0 {
-        let first_nul = target_buf[..qlen as usize]
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(qlen as usize);
-        let target = String::from_utf16_lossy(&target_buf[..first_nul]).to_ascii_lowercase();
-        // Reject `SUBST` virtual drives (`\??\...`) and all network redirector device mappings
-        // before any filesystem open or metadata call can touch a redirected or remote target.
-        if target.starts_with(r"\??\")
-            || target.contains("lanmanredirector")
-            || target.contains("webdavredirector")
-            || target.contains(r"\device\mup")
-            || target.contains("mrxsmb")
-            || target.contains("rdpdr")
-            || target.contains(r"\device\nfs")
-        {
-            return DriveLocality::NonLocalOrRedirected;
+    let mut cap = 512usize;
+    let target = loop {
+        let mut target_buf = vec![0u16; cap];
+        let qlen = unsafe {
+            QueryDosDeviceW(
+                dev_name.as_ptr(),
+                target_buf.as_mut_ptr(),
+                target_buf.len() as u32,
+            )
+        };
+        if qlen > 0 {
+            let first_nul = target_buf[..qlen as usize]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(qlen as usize);
+            break String::from_utf16_lossy(&target_buf[..first_nul]);
         }
+        let err = unsafe { windows::Win32::Foundation::GetLastError() };
+        if err == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER && cap < 32_768 {
+            cap = (cap * 4).min(32_768);
+            continue;
+        }
+        // Fail closed when `QueryDosDeviceW` cannot resolve the drive's NT device mapping
+        // (including oversized `SUBST` paths exceeding 32 KiB).
+        return DriveLocality::NonLocalOrRedirected;
+    };
+
+    if is_redirected_dos_device_target(&target) {
+        return DriveLocality::NonLocalOrRedirected;
     }
 
     let root_w: [u16; 4] = [up as u16, b':' as u16, b'\\' as u16, 0];
@@ -1438,10 +1571,10 @@ fn is_reserved_dos_device_stem(segment: &str) -> bool {
         .trim_end_matches(' ');
     if stem.is_empty() {
         // Dotfiles/dot-directories (e.g. `.gemini`, `.gitignore`) start with `.`; `...` and `. `
-        // were already rejected by `seg.trim_end_matches(['.', ' ']).is_empty()`.
+        // are rejected by the trailing-dot/space check in path normalization.
         return false;
     }
-    let up = stem.to_uppercase();
+    let up = stem.to_ascii_uppercase();
     matches!(
         up.as_str(),
         "CON"
@@ -1451,6 +1584,7 @@ fn is_reserved_dos_device_stem(segment: &str) -> bool {
             | "CONIN$"
             | "CONOUT$"
             | "CLOCK$"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -1463,6 +1597,7 @@ fn is_reserved_dos_device_stem(segment: &str) -> bool {
             | "COM\u{00B9}"
             | "COM\u{00B2}"
             | "COM\u{00B3}"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -1480,9 +1615,10 @@ fn is_reserved_dos_device_stem(segment: &str) -> bool {
 
 /// Pure lexical validation of a local Windows drive path (`X:\...`) with ZERO filesystem or network I/O.
 /// Rejects UNC/remote shares, device paths (`\\.\`, `\\?\Volume`, DOS device names), NTFS alternate
-/// data streams (`:`), NUL bytes, relative paths, `.`/`..` traversal segments, and empty segments.
+/// data streams (`:`), NUL/control bytes, illegal Win32 filename chars, trailing dots/spaces on any
+/// segment, relative/drive-relative paths, `.`/`..` traversal segments, and empty/double segments.
 fn normalize_strict_local_path(raw: &Path) -> Option<PathBuf> {
-    let s = raw.to_str().or_else(|| None);
+    let s = raw.to_str();
     let lossy;
     let text = match s {
         Some(t) => t,
@@ -1494,7 +1630,7 @@ fn normalize_strict_local_path(raw: &Path) -> Option<PathBuf> {
             lossy.as_ref()
         }
     };
-    if text.is_empty() || text.contains('\0') {
+    if text.is_empty() || text.bytes().any(|b| b < 0x20) {
         return None;
     }
     let norm = text.replace('/', "\\");
@@ -1516,27 +1652,24 @@ fn normalize_strict_local_path(raw: &Path) -> Option<PathBuf> {
         return None;
     }
     let drive_letter = (bytes[0] as char).to_ascii_uppercase();
-    let tail = &stripped[3..];
+    let tail_raw = &stripped[3..];
     // Reject any colon beyond `X:\` (blocks NTFS Alternate Data Streams such as `file.txt:secret`)
-    if tail.contains(':') {
+    // and all Win32 illegal filename characters.
+    if tail_raw.contains([':', '<', '>', '"', '|', '?', '*']) {
         return None;
     }
+    let tail = tail_raw.strip_suffix('\\').unwrap_or(tail_raw);
     let mut clean = String::with_capacity(stripped.len());
     clean.push(drive_letter);
     clean.push_str(":\\");
     if !tail.is_empty() {
-        if tail.contains(r"\\") {
-            return None;
-        }
         let mut first = true;
         for seg in tail.split('\\') {
-            if seg.is_empty() {
-                // Allow a single trailing backslash on directory/scope paths, never `\\` mid-path
-                continue;
-            }
-            if seg == "."
+            if seg.is_empty()
+                || seg == "."
                 || seg == ".."
-                || seg.trim_end_matches(['.', ' ']).is_empty()
+                || seg.ends_with('.')
+                || seg.ends_with(' ')
                 || is_reserved_dos_device_stem(seg)
             {
                 return None;
@@ -1557,11 +1690,12 @@ fn normalize_strict_local_path(raw: &Path) -> Option<PathBuf> {
 }
 
 /// Lexical normalization for Native Search paths (`SearchHitOrigin::Native`):
-/// - Rejects NUL bytes, invalid UTF-16, raw device namespaces (`\\.\`, `\\?\Volume`, `\??\`),
-///   reserved DOS device names, `.` / `..` traversal, empty segments, and NTFS ADS (`:`).
-/// - Preserves explicit native UNC share paths (`\\server\share\...`) and mapped network volumes
-///   (`Z:\...`) alongside local drives (`C:\...`), flagging whether the target is remote/mapped so
-///   callers can enforce explicit remote-root containment.
+/// - Rejects NUL/control bytes, invalid UTF-16, raw device namespaces (`\\.\`, `\\?\Volume`, `\??\`),
+///   reserved DOS device names, trailing dots/spaces, illegal filename chars, `.` / `..` traversal,
+///   empty segments, and NTFS ADS (`:`).
+/// - Preserves explicit native UNC share paths (`\\server\share\...`, including case-insensitive
+///   `\\?\UNC\...`) and mapped network volumes (`Z:\...`) alongside local drives (`C:\...`),
+///   flagging whether the target is remote/mapped so callers can enforce explicit remote-root containment.
 fn normalize_strict_native_search_path(raw: &Path) -> Option<(PathBuf, bool)> {
     let lossy;
     let text = match raw.to_str() {
@@ -1574,22 +1708,32 @@ fn normalize_strict_native_search_path(raw: &Path) -> Option<(PathBuf, bool)> {
             lossy.as_ref()
         }
     };
-    if text.is_empty() || text.contains('\0') {
+    if text.is_empty() || text.bytes().any(|b| b < 0x20) {
         return None;
     }
     let norm = text.replace('/', "\\");
     if norm.starts_with(r"\\.\") || norm.starts_with(r"\??\") {
         return None;
     }
-    if let Some(unc_tail) = norm.strip_prefix(r"\\?\UNC\").or_else(|| {
-        (!norm.starts_with(r"\\?\"))
-            .then(|| norm.strip_prefix(r"\\"))
-            .flatten()
-    }) {
-        if unc_tail.is_empty() || unc_tail.contains(':') || unc_tail.starts_with('\\') {
+    let unc_tail_opt = if norm
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(br"\\?\unc\"))
+    {
+        Some(&norm[8..])
+    } else if !norm.starts_with(r"\\?\") {
+        norm.strip_prefix(r"\\")
+    } else {
+        None
+    };
+    if let Some(unc_tail) = unc_tail_opt {
+        if unc_tail.is_empty()
+            || unc_tail.starts_with('\\')
+            || unc_tail.contains([':', '<', '>', '"', '|', '?', '*'])
+        {
             return None;
         }
-        let trimmed = unc_tail.trim_end_matches('\\');
+        let trimmed = unc_tail.strip_suffix('\\').unwrap_or(unc_tail);
         if trimmed.contains(r"\\") {
             return None;
         }
@@ -1600,7 +1744,9 @@ fn normalize_strict_native_search_path(raw: &Path) -> Option<(PathBuf, bool)> {
             || server == "."
             || server == ".."
             || server == "?"
-            || server.trim_end_matches(['.', ' ']).is_empty()
+            || server.contains(' ')
+            || server.ends_with('.')
+            || server.ends_with(' ')
             || is_reserved_dos_device_stem(server)
         {
             return None;
@@ -1609,7 +1755,8 @@ fn normalize_strict_native_search_path(raw: &Path) -> Option<(PathBuf, bool)> {
             || share == "."
             || share == ".."
             || share.eq_ignore_ascii_case("ipc$")
-            || share.trim_end_matches(['.', ' ']).is_empty()
+            || share.ends_with('.')
+            || share.ends_with(' ')
             || is_reserved_dos_device_stem(share)
         {
             return None;
@@ -1619,7 +1766,8 @@ fn normalize_strict_native_search_path(raw: &Path) -> Option<(PathBuf, bool)> {
             if seg.is_empty()
                 || seg == "."
                 || seg == ".."
-                || seg.trim_end_matches(['.', ' ']).is_empty()
+                || seg.ends_with('.')
+                || seg.ends_with(' ')
                 || is_reserved_dos_device_stem(seg)
             {
                 return None;
@@ -1642,26 +1790,22 @@ fn normalize_strict_native_search_path(raw: &Path) -> Option<(PathBuf, bool)> {
         return None;
     }
     let drive_letter = (bytes[0] as char).to_ascii_uppercase();
-    let tail = &stripped[3..];
-    if tail.contains(':') {
+    let tail_raw = &stripped[3..];
+    if tail_raw.contains([':', '<', '>', '"', '|', '?', '*']) {
         return None;
     }
+    let tail = tail_raw.strip_suffix('\\').unwrap_or(tail_raw);
     let mut clean = String::with_capacity(stripped.len());
     clean.push(drive_letter);
     clean.push_str(":\\");
     if !tail.is_empty() {
-        let trimmed = tail.trim_end_matches('\\');
-        if trimmed.contains(r"\\") {
-            return None;
-        }
         let mut first = true;
-        for seg in trimmed.split('\\') {
-            if seg.is_empty() {
-                continue;
-            }
-            if seg == "."
+        for seg in tail.split('\\') {
+            if seg.is_empty()
+                || seg == "."
                 || seg == ".."
-                || seg.trim_end_matches(['.', ' ']).is_empty()
+                || seg.ends_with('.')
+                || seg.ends_with(' ')
                 || is_reserved_dos_device_stem(seg)
             {
                 return None;
@@ -1677,17 +1821,48 @@ fn normalize_strict_native_search_path(raw: &Path) -> Option<(PathBuf, bool)> {
     Some((PathBuf::from(clean), is_remote))
 }
 
+/// NTFS-accurate case folding matching NTFS `$UpCase`: folds ASCII `A-Z` -> `a-z`, and folds
+/// non-ASCII BMP characters ONLY via 1-to-1 single-char BMP `.to_uppercase()` (never aliasing
+/// `U+212A`, `U+1E9E`/`U+00DF`, `U+212B`/`U+00C5`, `U+2126`/`U+03A9`, `U+03F4`/`U+0398`, `U+0130`, `U+0131`, `U+017F`).
+fn ntfs_fold_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else if (c as u32) <= 0xFFFF {
+            let mut it = c.to_uppercase();
+            match (it.next(), it.next()) {
+                (Some(up), None) if !up.is_ascii() && (up as u32) <= 0xFFFF => out.push(up),
+                _ => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn lexical_within_scope(candidate: &Path, scope_root: &Path) -> bool {
-    let cand_low = candidate
-        .to_string_lossy()
-        .trim_end_matches('\\')
-        .to_lowercase();
-    let root_low = scope_root
-        .to_string_lossy()
-        .trim_end_matches('\\')
-        .to_lowercase();
+    let cand_low = ntfs_fold_case(
+        candidate
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\'),
+    );
+    let root_low = ntfs_fold_case(
+        scope_root
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\'),
+    );
+    if root_low.is_empty() {
+        return false;
+    }
     if root_low.len() == 2 && root_low.ends_with(':') {
-        return cand_low.starts_with(&root_low);
+        return cand_low == root_low
+            || (cand_low.len() > 2
+                && cand_low.as_bytes()[2] == b'\\'
+                && cand_low.starts_with(&root_low));
     }
     if cand_low == root_low {
         return true;
@@ -1714,11 +1889,15 @@ pub fn validate_candidate_path_policy(
 }
 
 fn dir_key_lower(p: &Path) -> String {
-    p.to_string_lossy().trim_end_matches('\\').to_lowercase()
+    ntfs_fold_case(
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\'),
+    )
 }
 
 /// Opens a directory with caller-token `FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES` without following
-/// reparse points, proving visible directory enumeration rights.
+/// reparse points, proving visible directory enumeration rights and exact non-redirected identity.
 fn caller_can_list_non_reparse_dir(dir: &Path) -> bool {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     const FILE_LIST_DIRECTORY: u32 = 0x0001;
@@ -1740,7 +1919,22 @@ fn caller_can_list_non_reparse_dir(dir: &Path) -> bool {
     let Ok(meta) = handle.metadata() else {
         return false;
     };
-    meta.is_dir() && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+    if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return false;
+    }
+    // Verify the open handle resolves strictly to `dir` itself (catches swapped parent junctions
+    // before caching `true` in `dir_cache`, while permitting legitimate 8.3 short components such
+    // as `C:\Users\RUNNER~1\...` via `long_dos_path_of`, which does NOT follow junctions/symlinks).
+    let Some(fp) = final_dos_path_of_handle(&handle) else {
+        return false;
+    };
+    if dir_key_lower(&fp) == dir_key_lower(dir) {
+        return true;
+    }
+    let Some(expected) = long_dos_path_of(dir) else {
+        return false;
+    };
+    dir_key_lower(&fp) == dir_key_lower(&expected)
 }
 
 fn check_dir_listable_cached(dir: &Path, cache: Option<&Mutex<HashMap<String, bool>>>) -> bool {
@@ -1775,6 +1969,26 @@ fn final_dos_path_of_handle(file: &std::fs::File) -> Option<PathBuf> {
     }
     let s = String::from_utf16(&buf[..len as usize]).ok()?;
     normalize_strict_local_path(Path::new(&s))
+}
+
+fn final_native_path_of_handle(file: &std::fs::File) -> Option<(PathBuf, bool)> {
+    use std::os::windows::io::AsRawHandle;
+    let raw = file.as_raw_handle();
+    let mut buf = vec![0u16; 512];
+    note_fs_probe();
+    let mut len = unsafe { GetFinalPathNameByHandleW(raw, buf.as_mut_ptr(), buf.len() as u32, 0) };
+    if len == 0 {
+        return None;
+    }
+    if (len as usize) >= buf.len() {
+        buf.resize(len as usize + 2, 0);
+        len = unsafe { GetFinalPathNameByHandleW(raw, buf.as_mut_ptr(), buf.len() as u32, 0) };
+        if len == 0 || (len as usize) >= buf.len() {
+            return None;
+        }
+    }
+    let s = String::from_utf16(&buf[..len as usize]).ok()?;
+    normalize_strict_native_search_path(Path::new(&s))
 }
 
 /// Expands Windows 8.3 short path components (such as `C:\Users\RUNNER~1\...` on Windows CI
@@ -1937,7 +2151,9 @@ fn authorize_and_stat_candidate_bounded(
             return None;
         }
         let link_name = clean_candidate.file_name()?.to_string_lossy().into_owned();
-        return Some((clean_candidate.to_path_buf(), link_name, target_meta));
+        // Return the canonical non-reparse `final_target` (never the mutable symlink path) to close
+        // action-time symlink-repointing TOCTOU while retaining `link_name` for hit-name matching.
+        return Some((final_target, link_name, target_meta));
     }
 
     // 3. Open `clean_candidate` under the caller's token requesting INTENDED object access:
@@ -1979,12 +2195,243 @@ fn authorize_and_stat_candidate_bounded(
     Some((final_path, actual_name, handle_meta))
 }
 
+fn native_remote_anchor_root(clean: &Path) -> Option<PathBuf> {
+    let s = clean.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\") {
+        let mut segs = rest.split('\\');
+        let server = segs.next()?;
+        let share = segs.next()?;
+        if server.is_empty() || share.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(format!(r"\\{server}\{share}")))
+    } else {
+        drive_root_of(clean)
+    }
+}
+
+fn open_non_reparse_remote_dir(dir: &Path) -> Option<(std::fs::File, PathBuf, bool)> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let probe = to_long_path_aware(dir);
+    note_fs_probe();
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        // Omit `FILE_SHARE_DELETE` (share READ|WRITE only) so pinned ancestors cannot be
+        // renamed or swapped for a junction/symlink while the target handle is opened.
+        .share_mode(1 | 2)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&probe)
+        .ok()?;
+    let meta = handle.metadata().ok()?;
+    if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return None;
+    }
+    let (final_path, is_remote) = final_native_path_of_handle(&handle)?;
+    Some((handle, final_path, is_remote))
+}
+
+/// Computes the expected canonical path of `path` under a verified volume/share anchor handle.
+/// For UNC paths (`\\server\share\...`), requires exact identity with `path`.
+/// For mapped drive paths (`Z:\sub`), allows either `Z:\sub` or `<resolved_anchor>\sub`.
+fn remote_handle_matches_expected(
+    expected: &Path,
+    resolved: &Path,
+    anchor: &Path,
+    resolved_anchor: &Path,
+) -> bool {
+    if dir_key_lower(resolved) == dir_key_lower(expected) {
+        return true;
+    }
+    // Mapped-drive case: `anchor` is `Z:\` and `resolved_anchor` is `\\server\share`.
+    let exp_k = dir_key_lower(expected);
+    let anc_k = dir_key_lower(anchor);
+    if !anc_k.starts_with(r"\\")
+        && let Some(tail) = exp_k.strip_prefix(&anc_k)
+        && (tail.is_empty() || tail.starts_with('\\'))
+    {
+        let mapped_expected = format!("{}{}", dir_key_lower(resolved_anchor), tail);
+        return dir_key_lower(resolved) == mapped_expected;
+    }
+    false
+}
+
+fn authorize_native_remote_target_bounded(
+    clean_target: &Path,
+    clean_scope: Option<&(PathBuf, bool)>,
+    allow_remote: bool,
+    depth: u8,
+) -> anyhow::Result<PathBuf> {
+    if depth >= MAX_REPARSE_DEPTH {
+        anyhow::bail!("Native search target exceeded maximum reparse depth");
+    }
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_READ_DATA: u32 = 0x0001;
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let anchor = native_remote_anchor_root(clean_target)
+        .ok_or_else(|| anyhow::anyhow!("Native search target has no valid volume/share root"))?;
+
+    // Pin the volume/share anchor first (without `FILE_SHARE_DELETE`) so every ancestor and
+    // `scope_root` below it is verified against the exact kernel-resolved share/volume identity.
+    let (anchor_handle, resolved_anchor, _) = open_non_reparse_remote_dir(&anchor)
+        .ok_or_else(|| anyhow::anyhow!("Native search volume/share root is not listable"))?;
+    if anchor.to_string_lossy().starts_with(r"\\")
+        && dir_key_lower(&resolved_anchor) != dir_key_lower(&anchor)
+    {
+        anyhow::bail!("Native search UNC share root redirected unexpectedly");
+    }
+
+    // Walk EVERY intermediate ancestor from the volume/share root down to `clean_target.parent()`,
+    // pinning each without `FILE_SHARE_DELETE` and verifying its kernel-resolved path matches.
+    let mut ancestors: Vec<PathBuf> = Vec::new();
+    let mut cur = clean_target.parent();
+    while let Some(p) = cur {
+        if !lexical_within_scope(p, &anchor) {
+            break;
+        }
+        ancestors.push(p.to_path_buf());
+        if dir_key_lower(p) == dir_key_lower(&anchor) {
+            break;
+        }
+        cur = p.parent();
+    }
+    ancestors.reverse();
+    let mut _pinned_ancestors: Vec<std::fs::File> = Vec::with_capacity(ancestors.len() + 2);
+    _pinned_ancestors.push(anchor_handle);
+    for anc in &ancestors {
+        let (h, anc_final, _) = open_non_reparse_remote_dir(anc).ok_or_else(|| {
+            anyhow::anyhow!("Native search ancestor directory is a reparse point or not listable")
+        })?;
+        if !remote_handle_matches_expected(anc, &anc_final, &anchor, &resolved_anchor) {
+            anyhow::bail!("Native search ancestor directory redirected outside expected path");
+        }
+        _pinned_ancestors.push(h);
+    }
+
+    let canonical_scope = if let Some((sr, sr_remote)) = clean_scope {
+        let (sr_handle, resolved_sr, resolved_sr_remote) =
+            open_non_reparse_remote_dir(sr).ok_or_else(|| {
+                anyhow::anyhow!("Native search scope root is a reparse point or not listable")
+            })?;
+        if resolved_sr_remote && !*sr_remote {
+            anyhow::bail!("Local native search scope redirected to a remote target");
+        }
+        if !remote_handle_matches_expected(sr, &resolved_sr, &anchor, &resolved_anchor) {
+            anyhow::bail!("Native search scope root redirected outside expected share/directory");
+        }
+        _pinned_ancestors.push(sr_handle);
+        Some((resolved_sr, *sr_remote || resolved_sr_remote))
+    } else {
+        None
+    };
+
+    let probe = to_long_path_aware(clean_target);
+    note_fs_probe();
+    let sym_meta = std::fs::symlink_metadata(&probe)
+        .map_err(|_| anyhow::anyhow!("Native search target is no longer accessible"))?;
+    if (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        note_fs_probe();
+        let link_target = std::fs::read_link(&probe)
+            .map_err(|_| anyhow::anyhow!("Native search reparse target could not be inspected"))?;
+        let resolved = if link_target.is_relative() {
+            clean_target
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("Reparse target has no parent"))?
+                .join(link_target)
+        } else {
+            link_target
+        };
+        let (clean_link, link_remote) = normalize_strict_native_search_path(&resolved)
+            .ok_or_else(|| anyhow::anyhow!("Native search reparse target rejected by policy"))?;
+        if let Some((sr, sr_remote)) = clean_scope {
+            let within_lex = lexical_within_scope(&clean_link, sr)
+                || canonical_scope
+                    .as_ref()
+                    .is_some_and(|(csr, _)| lexical_within_scope(&clean_link, csr));
+            if !within_lex || (link_remote && !*sr_remote) {
+                anyhow::bail!("Native search reparse target escaped scope");
+            }
+        } else if link_remote && !allow_remote {
+            anyhow::bail!("Unscoped folder search does not allow remote reparse targets");
+        }
+        if !link_remote && clean_scope.is_none_or(|(_, sr_rem)| !*sr_rem) {
+            let local_scope = clean_scope.map(|(sr, _)| sr.as_path());
+            let (verified, _, _) = authorize_and_stat_candidate_bounded(
+                &clean_link,
+                local_scope,
+                None,
+                None,
+                depth + 1,
+            )
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Native search reparse target is no longer accessible or escaped scope"
+                        )
+                    })?;
+            return Ok(verified);
+        }
+        return authorize_native_remote_target_bounded(
+            &clean_link,
+            clean_scope,
+            allow_remote,
+            depth + 1,
+        );
+    }
+
+    // Open target WITH `FILE_FLAG_OPEN_REPARSE_POINT`, re-verify non-reparse on the live handle,
+    // AND verify `GetFinalPathNameByHandleW(&handle)` stays strictly inside canonical scope
+    // (closing intermediate-ancestor junction-swap TOCTOU on mapped/SMB volumes).
+    note_fs_probe();
+    let handle = if sym_meta.is_dir() {
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+            .share_mode(7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&probe)
+    } else {
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_DATA | FILE_READ_ATTRIBUTES)
+            .share_mode(7)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&probe)
+    }
+    .map_err(|_| anyhow::anyhow!("Native search target denied under caller token"))?;
+    let handle_meta = handle
+        .metadata()
+        .map_err(|_| anyhow::anyhow!("Native search target metadata unavailable"))?;
+    if (handle_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        anyhow::bail!("Native search target became a reparse point during open");
+    }
+    let (final_path, final_is_remote) = final_native_path_of_handle(&handle).ok_or_else(|| {
+        anyhow::anyhow!("Native search target failed kernel final-path verification")
+    })?;
+    if let Some((ref csr, sr_remote)) = canonical_scope {
+        if !lexical_within_scope(&final_path, csr) || (final_is_remote && !sr_remote) {
+            anyhow::bail!("Native search target resolved outside canonical scope");
+        }
+    } else if final_is_remote && !allow_remote {
+        anyhow::bail!("Unscoped folder search resolved to disallowed remote target");
+    }
+
+    Ok(final_path)
+}
+
 /// Re-validates a Native Search result path (`SearchHitOrigin::Native`) under Native Search's own
 /// scope and caller-token access policy:
 /// - Preserves explicit UNC share (`\\server\share\...`) and mapped-drive (`Z:\...`) targets when
 ///   `allow_remote` is true and (if scoped) `scope_root` explicitly covers that same share/volume.
-/// - Blocks device namespaces, ADS, traversal, local-to-remote scope escapes, and inaccessible
-///   objects under the caller's token.
+/// - Blocks device namespaces, ADS, traversal, local-to-remote scope escapes, intermediate
+///   reparse/junction escapes, chained reparse cycles, and inaccessible objects under the caller's token.
 pub fn revalidate_native_search_path(
     path: &Path,
     scope_root: Option<&Path>,
@@ -2016,7 +2463,8 @@ pub fn revalidate_native_search_path(
 
     // For purely local native targets, enforce the same handle-verified caller-token access &
     // non-escaping reparse check as local paths; for explicit remote/UNC/mapped native targets,
-    // verify caller-token read/list access without blocking explicit UNC shares.
+    // verify non-reparse ancestors, bounded reparse resolution, and caller-token read/list access
+    // without blocking explicit UNC shares.
     if !target_is_remote && clean_scope.as_ref().is_none_or(|(_, sr_rem)| !*sr_rem) {
         let local_scope = clean_scope.as_ref().map(|(sr, _)| sr.as_path());
         let (verified, _, _) = authorize_and_stat_candidate(&clean_target, local_scope, None)
@@ -2037,53 +2485,7 @@ pub fn revalidate_native_search_path(
         };
     }
 
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    const FILE_READ_DATA: u32 = 0x0001;
-    const FILE_LIST_DIRECTORY: u32 = 0x0001;
-    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
-    let probe = to_long_path_aware(&clean_target);
-    note_fs_probe();
-    let sym_meta = std::fs::symlink_metadata(&probe)
-        .map_err(|_| anyhow::anyhow!("Native search target is no longer accessible"))?;
-    if (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        note_fs_probe();
-        let link_target = std::fs::read_link(&probe)
-            .map_err(|_| anyhow::anyhow!("Native search reparse target could not be inspected"))?;
-        let resolved = if link_target.is_relative() {
-            clean_target
-                .parent()
-                .ok_or_else(|| anyhow::anyhow!("Reparse target has no parent"))?
-                .join(link_target)
-        } else {
-            link_target
-        };
-        let (clean_link, link_remote) = normalize_strict_native_search_path(&resolved)
-            .ok_or_else(|| anyhow::anyhow!("Native search reparse target rejected by policy"))?;
-        if let Some((ref sr, sr_remote)) = clean_scope {
-            if !lexical_within_scope(&clean_link, sr) || (link_remote && !sr_remote) {
-                anyhow::bail!("Native search reparse target escaped scope");
-            }
-        }
-    }
-    note_fs_probe();
-    let _handle = if sym_meta.is_dir() {
-        std::fs::OpenOptions::new()
-            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
-            .share_mode(7)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(&probe)
-    } else {
-        std::fs::OpenOptions::new()
-            .access_mode(FILE_READ_DATA | FILE_READ_ATTRIBUTES)
-            .share_mode(7)
-            .open(&probe)
-    }
-    .map_err(|_| anyhow::anyhow!("Native search target denied under caller token"))?;
-
-    Ok(clean_target)
+    authorize_native_remote_target_bounded(&clean_target, clean_scope.as_ref(), allow_remote, 0)
 }
 
 /// Dispatches action-time authorization according to the hit's recorded [`SearchHitOrigin`] and
@@ -2195,6 +2597,7 @@ fn validate_and_build_hit_pre_resolved(
     let clean_candidate = normalize_strict_local_path(&full)?;
     if let Some(sr) = clean_scope
         && !lexical_within_scope(&clean_candidate, sr)
+        && !pre_resolved_scope.is_some_and(|rsr| lexical_within_scope(&clean_candidate, rsr))
     {
         return None;
     }
@@ -2208,7 +2611,7 @@ fn validate_and_build_hit_pre_resolved(
     )?;
 
     // Reject stale or mismatched IPC filename (including 8.3 short-name mismatch against actual disk entry)
-    if !item.name.is_empty() && actual_name.to_lowercase() != item.name.to_lowercase() {
+    if !item.name.is_empty() && ntfs_fold_case(&actual_name) != ntfs_fold_case(&item.name) {
         return None;
     }
 
@@ -2965,8 +3368,38 @@ pub fn normalize_arabic_for_search(s: &str) -> String {
     rf_core::entry::normalize_arabic_search(s)
 }
 
+fn is_ignored_bidi_or_zw(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn is_pure_diacritic_presentation_form(c: char) -> bool {
+    matches!(
+        c,
+        '\u{FC5E}'..='\u{FC63}'
+            | '\u{FCF2}'..='\u{FCF4}'
+            | '\u{FE70}'..='\u{FE72}'
+            | '\u{FE74}'..='\u{FE7F}'
+    )
+}
+
 fn is_arabic_codepoint(c: char) -> bool {
-    matches!(c, '\u{0600}'..='\u{06FF}')
+    c != '\u{061C}'
+        && matches!(
+            c,
+            '\u{0600}'..='\u{06FF}'
+                | '\u{0750}'..='\u{077F}'
+                | '\u{0870}'..='\u{08FF}'
+                | '\u{FB50}'..='\u{FDFF}'
+                | '\u{FE70}'..='\u{FEFC}'
+        )
 }
 
 fn has_arabic_codepoint(s: &str) -> bool {
@@ -2981,7 +3414,109 @@ fn is_arabic_diacritic_or_tatweel(c: char) -> bool {
                 | '\u{064B}'..='\u{065F}'
                 | '\u{0670}'
                 | '\u{06D6}'..='\u{06ED}'
+                | '\u{08CA}'..='\u{08E1}'
+                | '\u{08E3}'..='\u{08FF}'
         )
+        || is_pure_diacritic_presentation_form(c)
+        || is_ignored_bidi_or_zw(c)
+}
+
+fn is_pre_nfc_arabic_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0610}'..='\u{061A}'
+            | '\u{0640}'
+            | '\u{064B}'..='\u{0652}'
+            | '\u{0656}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06ED}'
+            | '\u{08CA}'..='\u{08E1}'
+            | '\u{08E3}'..='\u{08FF}'
+    ) || is_pure_diacritic_presentation_form(c)
+        || is_ignored_bidi_or_zw(c)
+}
+
+/// Decomposes Arabic Presentation Forms-A/B (contextual glyphs & Lam-Alef ligatures) into base
+/// Arabic codepoints, and composes canonical Arabic NFD pairs (`و+0654 -> ؤ`, `ي+0654 -> ئ`,
+/// `ا+0653/0654/0655 -> آ/أ/إ`, etc.) even across intervening tatweel/harakat/ZWSP before
+/// diacritic stripping so NFD queries match NFC names identically to `rf-core`.
+fn preprocess_arabic_query_chars(input: &str) -> Vec<char> {
+    let mut out = Vec::with_capacity(input.len());
+    for ch in input.chars() {
+        if is_pre_nfc_arabic_mark(ch) {
+            continue;
+        }
+        // Canonical Arabic NFD -> NFC composition against the preceding base letter.
+        if let Some(&prev) = out.last() {
+            let composed = match (prev, ch) {
+                ('ا', '\u{0653}') => Some('آ'),
+                ('ا', '\u{0654}') => Some('أ'),
+                ('ا', '\u{0655}') => Some('إ'),
+                ('و', '\u{0654}') => Some('ؤ'),
+                ('ي', '\u{0654}') => Some('ئ'),
+                ('\u{06D5}', '\u{0654}') => Some('\u{06C0}'),
+                ('\u{06D2}', '\u{0654}') => Some('\u{06D3}'),
+                _ => None,
+            };
+            if let Some(c) = composed {
+                *out.last_mut().unwrap() = c;
+                continue;
+            }
+        }
+        match ch {
+            // Lam-Alef ligatures (Presentation Forms-B)
+            '\u{FEF5}'..='\u{FEF6}' => out.extend(['ل', 'آ']),
+            '\u{FEF7}'..='\u{FEF8}' => out.extend(['ل', 'أ']),
+            '\u{FEF9}'..='\u{FEFA}' => out.extend(['ل', 'إ']),
+            '\u{FEFB}'..='\u{FEFC}' => out.extend(['ل', 'ا']),
+            // Allah ligature (Presentation Forms-A, matching `rf-core/src/entry.rs`)
+            '\u{FDF2}' => out.extend(['ا', 'ل', 'ل', 'ه']),
+            // Common Presentation Forms-A (Alef Wasla, Persian Kaf/Yeh, Heh+Hamza)
+            '\u{FB50}'..='\u{FB51}' => out.push('\u{0671}'),
+            '\u{FB8E}'..='\u{FB91}' => out.push('\u{06A9}'),
+            '\u{FBA4}'..='\u{FBA5}' => out.push('\u{06C0}'),
+            '\u{FBFC}'..='\u{FBFF}' => out.push('\u{06CC}'),
+            // Standard Arabic Presentation Forms-B (U+FE80..=U+FEF4)
+            '\u{FE80}' => out.push('ء'),
+            '\u{FE81}'..='\u{FE82}' => out.push('آ'),
+            '\u{FE83}'..='\u{FE84}' => out.push('أ'),
+            '\u{FE85}'..='\u{FE86}' => out.push('ؤ'),
+            '\u{FE87}'..='\u{FE88}' => out.push('إ'),
+            '\u{FE89}'..='\u{FE8C}' => out.push('ئ'),
+            '\u{FE8D}'..='\u{FE8E}' => out.push('ا'),
+            '\u{FE8F}'..='\u{FE92}' => out.push('ب'),
+            '\u{FE93}'..='\u{FE94}' => out.push('ة'),
+            '\u{FE95}'..='\u{FE98}' => out.push('ت'),
+            '\u{FE99}'..='\u{FE9C}' => out.push('ث'),
+            '\u{FE9D}'..='\u{FEA0}' => out.push('ج'),
+            '\u{FEA1}'..='\u{FEA4}' => out.push('ح'),
+            '\u{FEA5}'..='\u{FEA8}' => out.push('خ'),
+            '\u{FEA9}'..='\u{FEAA}' => out.push('د'),
+            '\u{FEAB}'..='\u{FEAC}' => out.push('ذ'),
+            '\u{FEAD}'..='\u{FEAE}' => out.push('ر'),
+            '\u{FEAF}'..='\u{FEB0}' => out.push('ز'),
+            '\u{FEB1}'..='\u{FEB4}' => out.push('س'),
+            '\u{FEB5}'..='\u{FEB8}' => out.push('ش'),
+            '\u{FEB9}'..='\u{FEBC}' => out.push('ص'),
+            '\u{FEBD}'..='\u{FEC0}' => out.push('ض'),
+            '\u{FEC1}'..='\u{FEC4}' => out.push('ط'),
+            '\u{FEC5}'..='\u{FEC8}' => out.push('ظ'),
+            '\u{FEC9}'..='\u{FECC}' => out.push('ع'),
+            '\u{FECD}'..='\u{FED0}' => out.push('غ'),
+            '\u{FED1}'..='\u{FED4}' => out.push('ف'),
+            '\u{FED5}'..='\u{FED8}' => out.push('ق'),
+            '\u{FED9}'..='\u{FEDC}' => out.push('ك'),
+            '\u{FEDD}'..='\u{FEE0}' => out.push('ل'),
+            '\u{FEE1}'..='\u{FEE4}' => out.push('م'),
+            '\u{FEE5}'..='\u{FEE8}' => out.push('ن'),
+            '\u{FEE9}'..='\u{FEEC}' => out.push('ه'),
+            '\u{FEED}'..='\u{FEEE}' => out.push('و'),
+            '\u{FEEF}'..='\u{FEF0}' => out.push('ى'),
+            '\u{FEF1}'..='\u{FEF4}' => out.push('ي'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn split_query_tokens(s: &str) -> Vec<&str> {
@@ -3037,139 +3572,240 @@ fn looks_like_scope_path(inner: &str) -> bool {
         || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
 }
 
-fn expand_arabic_chars_to_regex(input: &str, collapse_ws_to_regex: bool) -> Option<String> {
-    const MARK_CLASS: &str =
-        "[\u{0640}\u{0610}-\u{061A}\u{064B}-\u{065F}\u{0670}\u{06D6}-\u{06ED}]*";
-    const MAX_ARABIC_REGEX_BYTES: usize = 8192;
-    let normalized = rf_core::entry::nfc_cow(input);
-    if !has_arabic_codepoint(&normalized) {
-        return None;
+/// PCRE safety bounds preventing catastrophic backtracking and IPC/regex size amplification.
+/// At most 1 interior `*` wildcard, at most 4 `?` wildcards, and at most 8 possessive `\s++`
+/// whitespace runs are allowed (with leading `*` stripped, trailing `*` possessive `.*+`, and
+/// combining-mark runs possessive `*+`), keeping worst-case `libpcre2-8` latency <1 ms even on
+/// 250-char adversarial filenames.
+const MAX_ARABIC_REGEX_WILDCARDS: usize = 1;
+const MAX_ARABIC_REGEX_QMARKS: usize = 4;
+const MAX_ARABIC_REGEX_WS_RUNS: usize = 8;
+const MAX_ARABIC_REGEX_ELEMENTS: usize = 48;
+const MAX_ARABIC_REGEX_OUTPUT_BYTES: usize = 4_096;
+const MAX_ARABIC_EXPANDED_TOKENS: usize = 24;
+const MAX_ARABIC_EXPANDED_QUERY_BYTES: usize = 12_288;
+
+enum ArabicExpandResult {
+    Expanded(String),
+    NotApplicable,
+    LimitExceeded,
+}
+
+fn expand_arabic_chars_to_regex(input: &str, collapse_ws_to_regex: bool) -> ArabicExpandResult {
+    // Matches tatweel, Arabic diacritics (standard + Extended-A, including NFD hamza `\u{0653}-\u{0655}`),
+    // and bidi/zero-width invisibles using a possessive quantifier (`*+`) so mark spans never
+    // create PCRE backtracking states.
+    const MARK_CLASS: &str = "[\u{0640}\u{0610}-\u{061A}\u{064B}-\u{065F}\u{0670}\u{06D6}-\u{06ED}\u{08CA}-\u{08E1}\u{08E3}-\u{08FF}\u{061C}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}\u{2066}-\u{2069}\u{FEFF}]*+";
+    if !has_arabic_codepoint(input) {
+        return ArabicExpandResult::NotApplicable;
     }
-    let mut out = String::with_capacity(normalized.len() * 4);
+    let chars = preprocess_arabic_query_chars(input);
+    let mut out = String::with_capacity((chars.len() * 16).min(MAX_ARABIC_REGEX_OUTPUT_BYTES));
     let mut emitted = false;
+    let mut elements = 0usize;
+    let mut interior_wildcards = 0usize;
+    let mut qmarks = 0usize;
+    let mut ws_runs = 0usize;
     let mut prev_ws = false;
-    let mut prev_star = false;
-    for ch in normalized.chars() {
-        if is_arabic_diacritic_or_tatweel(ch) || ch == '"' {
+    let mut pending_star = false;
+    for ch in chars {
+        if is_arabic_diacritic_or_tatweel(ch) || ch == '"' || ch == '\0' {
             continue;
         }
         if collapse_ws_to_regex && ch.is_whitespace() {
-            if emitted && !prev_ws {
-                out.push_str(r"\s+");
+            if emitted && !prev_ws && !pending_star {
+                ws_runs += 1;
+                elements += 1;
+                if ws_runs > MAX_ARABIC_REGEX_WS_RUNS || elements > MAX_ARABIC_REGEX_ELEMENTS {
+                    return ArabicExpandResult::LimitExceeded;
+                }
+                // Possessive `\s++` eliminates exponential backtracking against `?` (`.`) wildcards.
+                out.push_str(r"\s++");
                 prev_ws = true;
-                prev_star = false;
             }
             continue;
+        }
+        if (ch as u32) < 0x20 {
+            continue;
+        }
+        if ch == '*' {
+            // Leading `*` is redundant in an unanchored substring regex; interior/trailing runs
+            // collapse into a single pending wildcard.
+            if emitted {
+                pending_star = true;
+                prev_ws = false;
+            }
+            continue;
+        }
+        if pending_star {
+            interior_wildcards += 1;
+            if interior_wildcards > MAX_ARABIC_REGEX_WILDCARDS {
+                return ArabicExpandResult::LimitExceeded;
+            }
+            elements += 1;
+            if elements > MAX_ARABIC_REGEX_ELEMENTS {
+                return ArabicExpandResult::LimitExceeded;
+            }
+            out.push_str(".*");
+            pending_star = false;
         }
         prev_ws = false;
-        if ch == '*' {
-            if !prev_star {
-                out.push_str(".*");
-                prev_star = true;
-                emitted = true;
-            }
-            if out.len() > MAX_ARABIC_REGEX_BYTES {
-                return None;
-            }
-            continue;
-        }
-        prev_star = false;
         emitted = true;
+        elements += 1;
+        if elements > MAX_ARABIC_REGEX_ELEMENTS {
+            return ArabicExpandResult::LimitExceeded;
+        }
         match ch {
-            'ا' | 'أ' | 'إ' | 'آ' | '\u{0671}' => {
-                out.push_str("[اأإآ\u{0671}]");
+            'ا' | 'أ' | 'إ' | 'آ' | '\u{0671}' | '\u{0672}' | '\u{0673}' => {
+                out.push_str("[اأإآ\u{0671}\u{0672}\u{0673}]");
                 out.push_str(MARK_CLASS);
             }
-            'ؤ' => {
-                out.push_str("(?:ؤ|و\u{0654})");
+            'ة' | 'ه' | '\u{06C0}' | '\u{06C3}' => {
+                out.push_str("[ةه\u{06C0}\u{06C3}]");
                 out.push_str(MARK_CLASS);
             }
-            'ئ' => {
-                out.push_str("(?:ئ|ي\u{0654})");
+            'ى' | 'ي' | '\u{06CC}' | 'ئ' => {
+                out.push_str("[ىي\u{06CC}ئ]");
                 out.push_str(MARK_CLASS);
             }
-            'ة' | 'ه' => {
-                out.push_str("[ةه]");
+            'و' | 'ؤ' => {
+                out.push_str("[وؤ]");
                 out.push_str(MARK_CLASS);
             }
-            'ى' | 'ي' | '\u{06CC}' => {
-                out.push_str("[ىي\u{06CC}]");
+            'ك' | '\u{06A9}' | '\u{06AA}' => {
+                out.push_str("[ك\u{06A9}\u{06AA}]");
                 out.push_str(MARK_CLASS);
             }
-            'ك' | '\u{06A9}' => {
-                out.push_str("[ك\u{06A9}]");
+            '0' | '\u{0660}' | '\u{06F0}' => {
+                out.push_str("[0\u{0660}\u{06F0}]");
+                out.push_str(MARK_CLASS);
+            }
+            '1' | '\u{0661}' | '\u{06F1}' => {
+                out.push_str("[1\u{0661}\u{06F1}]");
+                out.push_str(MARK_CLASS);
+            }
+            '2' | '\u{0662}' | '\u{06F2}' => {
+                out.push_str("[2\u{0662}\u{06F2}]");
+                out.push_str(MARK_CLASS);
+            }
+            '3' | '\u{0663}' | '\u{06F3}' => {
+                out.push_str("[3\u{0663}\u{06F3}]");
+                out.push_str(MARK_CLASS);
+            }
+            '4' | '\u{0664}' | '\u{06F4}' => {
+                out.push_str("[4\u{0664}\u{06F4}]");
+                out.push_str(MARK_CLASS);
+            }
+            '5' | '\u{0665}' | '\u{06F5}' => {
+                out.push_str("[5\u{0665}\u{06F5}]");
+                out.push_str(MARK_CLASS);
+            }
+            '6' | '\u{0666}' | '\u{06F6}' => {
+                out.push_str("[6\u{0666}\u{06F6}]");
+                out.push_str(MARK_CLASS);
+            }
+            '7' | '\u{0667}' | '\u{06F7}' => {
+                out.push_str("[7\u{0667}\u{06F7}]");
+                out.push_str(MARK_CLASS);
+            }
+            '8' | '\u{0668}' | '\u{06F8}' => {
+                out.push_str("[8\u{0668}\u{06F8}]");
+                out.push_str(MARK_CLASS);
+            }
+            '9' | '\u{0669}' | '\u{06F9}' => {
+                out.push_str("[9\u{0669}\u{06F9}]");
                 out.push_str(MARK_CLASS);
             }
             c if is_arabic_codepoint(c) => {
                 out.push(c);
                 out.push_str(MARK_CLASS);
             }
-            '?' => out.push('.'),
+            '?' => {
+                qmarks += 1;
+                if qmarks > MAX_ARABIC_REGEX_QMARKS {
+                    return ArabicExpandResult::LimitExceeded;
+                }
+                out.push('.');
+            }
+            // Neutralize Everything entity sequences like `&quot:` inside `regex:"..."` while
+            // matching a literal `&` in PCRE.
+            '&' => out.push_str(r"\x26"),
             '.' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '\\' | '|' => {
                 out.push('\\');
                 out.push(ch);
             }
             c => out.push(c),
         }
-        if out.len() > MAX_ARABIC_REGEX_BYTES {
-            return None;
+        if out.len() > MAX_ARABIC_REGEX_OUTPUT_BYTES {
+            return ArabicExpandResult::LimitExceeded;
         }
     }
-    if prev_ws && out.ends_with(r"\s+") {
-        out.truncate(out.len() - 3);
+    if prev_ws && out.ends_with(r"\s++") {
+        out.truncate(out.len() - 4);
+    }
+    if pending_star && emitted {
+        // Possessive trailing wildcard: zero backtracking overhead.
+        out.push_str(".*+");
     }
     if !emitted {
-        return None;
+        return ArabicExpandResult::NotApplicable;
     }
-    Some(format!("regex:\"{out}\""))
+    ArabicExpandResult::Expanded(format!("regex:\"{out}\""))
 }
 
-fn expand_arabic_token_to_regex(token: &str) -> Option<String> {
+fn expand_arabic_token_to_regex(token: &str) -> ArabicExpandResult {
     expand_arabic_chars_to_regex(token, false)
 }
 
-fn expand_plain_segment(segment: &str) -> (String, bool) {
-    let (neg, rest) = match segment.strip_prefix('!') {
-        Some(r) => ("!", r),
-        None => ("", segment),
-    };
+fn is_arabic_expandable_everything_op(op_lower: &str) -> bool {
+    matches!(
+        op_lower,
+        "path" | "nopath" | "folder" | "file" | "stem" | "startwith" | "endwith" | "exact"
+    )
+}
+
+fn expand_plain_segment(segment: &str) -> Result<(String, bool), ()> {
+    let mut neg_len = 0usize;
+    let mut rest = segment;
+    while let Some(r) = rest.strip_prefix('!') {
+        neg_len += 1;
+        rest = r;
+    }
+    let neg = &segment[..neg_len];
     if let Some(colon) = rest.find(':') {
         let op_raw = &rest[..colon];
         let op_lower = op_raw.to_ascii_lowercase();
         let val = &rest[colon + 1..];
         if !val.is_empty()
-            && matches!(
-                op_lower.as_str(),
-                "path"
-                    | "nopath"
-                    | "folder"
-                    | "file"
-                    | "stem"
-                    | "startwith"
-                    | "endwith"
-                    | "exact"
-            )
+            && is_arabic_expandable_everything_op(&op_lower)
             && has_arabic_codepoint(val)
-            && let Some(rx) = expand_arabic_token_to_regex(val)
         {
-            return (format!("{neg}{op_raw}:{rx}"), true);
+            match expand_arabic_token_to_regex(val) {
+                ArabicExpandResult::Expanded(rx) => {
+                    return Ok((format!("{neg}{op_raw}:{rx}"), true));
+                }
+                ArabicExpandResult::NotApplicable => {}
+                ArabicExpandResult::LimitExceeded => return Err(()),
+            }
         }
         // Preserve all other operators (`ext:`, `size:`, `dm:`, empty `folder:`/`file:`, etc.).
-        return (segment.to_string(), false);
+        return Ok((segment.to_string(), false));
     }
-    if let Some(rx) = expand_arabic_token_to_regex(rest) {
-        if rest.contains(['\\', '/']) {
-            // Unquoted Arabic path segments need `path:` so Everything matches across directory separators.
-            (format!("{neg}path:{rx}"), true)
-        } else {
-            (format!("{neg}{rx}"), true)
+    match expand_arabic_token_to_regex(rest) {
+        ArabicExpandResult::Expanded(rx) => {
+            if rest.contains(['\\', '/']) {
+                // Unquoted Arabic path segments need `path:` so Everything matches across directory separators.
+                Ok((format!("{neg}path:{rx}"), true))
+            } else {
+                Ok((format!("{neg}{rx}"), true))
+            }
         }
-    } else {
-        (segment.to_string(), false)
+        ArabicExpandResult::NotApplicable => Ok((segment.to_string(), false)),
+        ArabicExpandResult::LimitExceeded => Err(()),
     }
 }
 
-fn expand_token_with_grouping(token: &str) -> (String, bool) {
+fn expand_token_with_grouping(token: &str) -> Result<(String, bool), ()> {
     // Everything 1.4/1.5 uses `< ... >` for grouping and `|` for OR; only treat `(` / `)` as
     // grouping delimiters when paired with `|` so literal filename parentheses like `تقرير(2).pdf`
     // remain escaped inside the single regex instead of being split.
@@ -3181,7 +3817,7 @@ fn expand_token_with_grouping(token: &str) -> (String, bool) {
         let is_delim = matches!(ch, '<' | '>' | '|') || (split_parens && matches!(ch, '(' | ')'));
         if is_delim {
             if idx > seg_start {
-                let (seg, exp) = expand_plain_segment(&token[seg_start..idx]);
+                let (seg, exp) = expand_plain_segment(&token[seg_start..idx])?;
                 out.push_str(&seg);
                 expanded_any |= exp;
             }
@@ -3190,24 +3826,28 @@ fn expand_token_with_grouping(token: &str) -> (String, bool) {
         }
     }
     if seg_start < token.len() {
-        let (seg, exp) = expand_plain_segment(&token[seg_start..]);
+        let (seg, exp) = expand_plain_segment(&token[seg_start..])?;
         out.push_str(&seg);
         expanded_any |= exp;
     }
     if expanded_any {
-        (out, true)
+        Ok((out, true))
     } else {
-        (token.to_string(), false)
+        Ok((token.to_string(), false))
     }
 }
 
-/// Expands plain Arabic tokens, grouped `(a|b)` expressions, quoted Arabic phrases, and
-/// `path:<arabic>` / `!<arabic>` inside a formatted Everything query into PCRE `regex:"..."`
-/// character-class expressions so `أ/إ/آ/ٱ <-> ا`, `ة <-> ه`, `ى/ی <-> ي`, `ك <-> ک`, tatweel,
-/// and Arabic combining marks match identically to Native search.
+/// Expands plain Arabic tokens, grouped `(a|b)` / `<a|b>` expressions, quoted Arabic phrases, and
+/// `path:`/`folder:`/`file:`/`stem:`/`startwith:`/`endwith:`/`exact:`/`nopath:` Arabic terms
+/// inside a formatted Everything query into PCRE `regex:"..."` character-class expressions
+/// matching `rf_core::entry::normalize_arabic_search` (alef/hamza variants, teh marbuta/heh,
+/// yeh/alef maksura/yeh-hamza, waw/waw-hamza, kaf/keheh, Arabic-Indic digits, NFD composition,
+/// Presentation Forms, tatweel, diacritics, and bidi marks).
+///
+/// Enforces strict wildcard collapsing and size caps to prevent PCRE ReDoS and IPC bloat.
 /// Returns `(expanded_query, arabic_expanded)`. Leaves `filters.regex`, explicit `regex:` queries
-/// (including `(regex:...)` and `content:regex:...`), quoted scope paths, and Everything operators
-/// (`ext:`, `size:`, `dm:`, `folder:`, `file:`, etc.) untouched.
+/// (including `(regex:...)`, `<regex:...>`, and `content:regex:...`), quoted scope paths, and
+/// other Everything operators (`ext:`, `size:`, `dm:`, empty `folder:`/`file:`, etc.) untouched.
 pub fn expand_arabic_query_for_everything_ipc(
     formatted_query: &str,
     filters: &SearchFilters,
@@ -3220,28 +3860,75 @@ pub fn expand_arabic_query_for_everything_ipc(
         return (formatted_query.to_string(), false);
     }
     let mut expanded_any = false;
+    let mut expanded_count = 0usize;
+    let mut total_bytes = 0usize;
     let mut out_tokens: Vec<String> = Vec::with_capacity(tokens.len());
     for token in tokens {
         if token.contains('"') {
-            // Expand quoted Arabic phrases (e.g. `"تقرير الامان"`), never quoted scope paths.
-            if token.starts_with('"') && token.ends_with('"') && token.len() >= 2 {
-                let inner = &token[1..token.len() - 1];
-                if !looks_like_scope_path(inner) && has_arabic_codepoint(inner) {
-                    if let Some(rx) = expand_arabic_chars_to_regex(inner, true) {
-                        out_tokens.push(rx);
-                        expanded_any = true;
-                        continue;
+            // Support quoted `<op>:"<arabic>"` and `!<op>:"<arabic>"` tokens as well as plain `"<arabic>"`.
+            let mut neg_len = 0usize;
+            let mut rest = token;
+            while let Some(r) = rest.strip_prefix('!') {
+                neg_len += 1;
+                rest = r;
+            }
+            let neg = &token[..neg_len];
+            let (prefix, quoted) = if let Some(colon) = rest.find(':')
+                && !rest[..colon].contains('"')
+                && is_arabic_expandable_everything_op(&rest[..colon].to_ascii_lowercase())
+            {
+                (&rest[..=colon], &rest[colon + 1..])
+            } else {
+                ("", rest)
+            };
+            if quoted.starts_with('"') && quoted.ends_with('"') && quoted.len() >= 2 {
+                let inner = &quoted[1..quoted.len() - 1];
+                if !inner.contains('"')
+                    && !looks_like_scope_path(inner)
+                    && has_arabic_codepoint(inner)
+                {
+                    match expand_arabic_chars_to_regex(inner, true) {
+                        ArabicExpandResult::Expanded(rx) => {
+                            let combined = format!("{neg}{prefix}{rx}");
+                            expanded_count += 1;
+                            total_bytes = total_bytes.saturating_add(combined.len() + 1);
+                            if expanded_count > MAX_ARABIC_EXPANDED_TOKENS
+                                || total_bytes > MAX_ARABIC_EXPANDED_QUERY_BYTES
+                            {
+                                return (formatted_query.to_string(), false);
+                            }
+                            out_tokens.push(combined);
+                            expanded_any = true;
+                            continue;
+                        }
+                        ArabicExpandResult::NotApplicable => {}
+                        ArabicExpandResult::LimitExceeded => {
+                            return (formatted_query.to_string(), false);
+                        }
                     }
                 }
             }
+            total_bytes = total_bytes.saturating_add(token.len() + 1);
             out_tokens.push(token.to_string());
             continue;
         }
         if matches!(token, "|" | "!" | "<" | ">" | "(" | ")") {
+            total_bytes = total_bytes.saturating_add(token.len() + 1);
             out_tokens.push(token.to_string());
             continue;
         }
-        let (expanded, exp) = expand_token_with_grouping(token);
+        let Ok((expanded, exp)) = expand_token_with_grouping(token) else {
+            return (formatted_query.to_string(), false);
+        };
+        if exp {
+            expanded_count += 1;
+        }
+        total_bytes = total_bytes.saturating_add(expanded.len() + 1);
+        if expanded_count > MAX_ARABIC_EXPANDED_TOKENS
+            || total_bytes > MAX_ARABIC_EXPANDED_QUERY_BYTES
+        {
+            return (formatted_query.to_string(), false);
+        }
         out_tokens.push(expanded);
         expanded_any |= exp;
     }
@@ -6042,7 +6729,7 @@ mod tests {
             "must split and preserve '|': {q}"
         );
         assert!(
-            q.contains("[ةه]"),
+            q.contains("[ةه\u{06C0}\u{06C3}]"),
             "must normalize ta marbuta inside group: {q}"
         );
 
@@ -6059,7 +6746,7 @@ mod tests {
             "must expand phrase whitespace to \\s+: {q}"
         );
         assert!(
-            q.contains("[اأإآ\u{0671}]"),
+            q.contains("[اأإآ\u{0671}\u{0672}\u{0673}]"),
             "must normalize alif variants inside phrase: {q}"
         );
 
@@ -6070,15 +6757,18 @@ mod tests {
         assert!(q.starts_with(r#""C:\SandboxLiveBench\" ext:pdf;docx size:>=100 folder: "#));
         assert!(q.contains(r#"regex:""#));
         assert!(
-            q.contains(r#"\+v1.*"#),
-            "must escape '+' and map '*' -> '.*': {q}"
+            q.contains("\\+v[1\u{0661}\u{06F1}]") && q.contains(".*"),
+            "must escape '+', normalize Arabic-Indic digits, and map '*' -> '.*': {q}"
         );
         assert!(q.contains(r#"!regex:""#), "must preserve '!' negation: {q}");
         assert!(
             q.contains(r#"path:regex:""#),
             "must expand path:<arabic>: {q}"
         );
-        assert!(q.contains("[ةه]"), "must normalize ta marbuta: {q}");
+        assert!(
+            q.contains("[ةه\u{06C0}\u{06C3}]"),
+            "must normalize ta marbuta: {q}"
+        );
 
         // Pure tatweel/diacritics must not emit empty `regex:""`.
         let (q, exp) = expand_arabic_query_for_everything_ipc("\u{0640}\u{064E}", &defaults);
@@ -6091,11 +6781,21 @@ mod tests {
         assert!(exp_angle && q_angle.starts_with(r#"<regex:""#) && q_angle.ends_with(r#"">"#), "{q_angle}");
         let (q_parens, exp_parens) =
             expand_arabic_query_for_everything_ipc("تقرير(2).pdf", &defaults);
-        assert!(exp_parens && q_parens.contains(r#"\(2\)\.pdf"#), "literal parens must stay escaped: {q_parens}");
+        assert!(
+            exp_parens
+                && q_parens.starts_with(r#"regex:""#)
+                && q_parens.contains("\\([2\u{0662}\u{06F2}]")
+                && q_parens.contains(r#"\)\.pdf"#),
+            "literal parens must stay escaped in single regex with digit parity: {q_parens}"
+        );
         let (q_nfd, exp_nfd) =
             expand_arabic_query_for_everything_ipc("ت\u{0627}\u{0654}مين مسؤول رئيس", &defaults);
         assert!(
-            exp_nfd && q_nfd.contains("[اأإآ\u{0671}]") && q_nfd.contains("(?:ؤ|و\u{0654})") && q_nfd.contains("(?:ئ|ي\u{0654})"),
+            exp_nfd
+                && q_nfd.contains("[اأإآ\u{0671}\u{0672}\u{0673}]")
+                && q_nfd.contains("[وؤ]")
+                && q_nfd.contains("[ىي\u{06CC}ئ]")
+                && q_nfd.contains("\u{064B}-\u{065F}"),
             "{q_nfd}"
         );
         let (q_op, exp_op) =
@@ -6111,6 +6811,338 @@ mod tests {
         if avail {
             assert!(lat.is_some());
         }
+    }
+
+    #[test]
+    fn redteam_path_policy_and_query_hardening() {
+        static PATH_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _serial = PATH_TEST_LOCK.lock();
+        struct ResetResolver;
+        impl Drop for ResetResolver {
+            fn drop(&mut self) {
+                *TEST_DRIVE_RESOLVER.lock() = None;
+            }
+        }
+        let _reset = ResetResolver;
+        *TEST_DRIVE_RESOLVER.lock() = Some(Arc::new(|letter| {
+            if letter == 'C' {
+                DriveLocality::LocalVolume
+            } else {
+                DriveLocality::NonLocalOrRedirected
+            }
+        }));
+
+        // 1. Mixed-case `\\?\unc\` normalization must never produce relative `unc\...`.
+        assert_eq!(
+            normalize_scope_path(Path::new(r"\\?\unc\Server\Share\Sub")),
+            r"\\Server\Share\Sub"
+        );
+        let (norm_unc, is_rem) =
+            normalize_strict_native_search_path(Path::new(r"\\?\unc\Server\Share\Doc.pdf"))
+                .expect("case-insensitive \\\\?\\unc\\ must normalize cleanly");
+        assert!(is_rem);
+        assert_eq!(norm_unc, PathBuf::from(r"\\Server\Share\Doc.pdf"));
+
+        // 2. Trailing dots/spaces, control chars, illegal Win32 chars, double backslashes,
+        //    drive-relative paths, ADS, and COM0/LPT0/superscript DOS device stems must all reject.
+        for bad in [
+            r"C:\safe\secret.txt.",
+            r"C:\safe\secret.txt ",
+            r"C:\safe \file.txt",
+            r"C:\safe.\file.txt",
+            r"C:\safe\\file.txt",
+            r"C:\safe\file.txt\\",
+            r"C:relative.txt",
+            r"C:\safe\COM0.txt",
+            r"C:\safe\LPT0.log",
+            r"C:\safe\COM¹.txt",
+            r"C:\safe\LPT³ .pdf",
+            r"C:\safe\CON .txt",
+            r"C:\safe\file.txt:hidden",
+            r"C:\safe\bad<name>.txt",
+            r"C:\safe\bad|name.txt",
+            r"C:\safe\bad?name.txt",
+            r"C:\safe\bad*name.txt",
+            "C:\\safe\\bad\r\n.txt",
+            "C:\\safe\\bad\t.txt",
+            r"\\.\GLOBALROOT\Device\HarddiskVolume1\Windows",
+            r"\??\UNC\evil\share\x",
+        ] {
+            assert!(
+                validate_candidate_path_policy(Path::new(bad), Some(Path::new(r"C:\safe")))
+                    .is_none(),
+                "local policy must reject: {bad:?}"
+            );
+            assert!(
+                normalize_strict_native_search_path(Path::new(bad)).is_none(),
+                "native policy must reject: {bad:?}"
+            );
+        }
+
+        // 3. `lexical_within_scope` must reject drive-relative `C:evil` against `C:\`, prefix confusion,
+        //    and Kelvin sign `U+212A` (`K`) NTFS case-folding aliasing.
+        assert!(!lexical_within_scope(
+            Path::new(r"C:relative.txt"),
+            Path::new(r"C:\")
+        ));
+        assert!(!lexical_within_scope(
+            Path::new(r"C:\safehouse\doc.txt"),
+            Path::new(r"C:\safe")
+        ));
+        assert!(!lexical_within_scope(
+            Path::new("C:\\Work\\Des\u{212A}\\secret.txt"),
+            Path::new(r"C:\Work\Desk")
+        ));
+        assert!(!lexical_within_scope(
+            Path::new("C:\\Work\\Gro\u{1E9E}\\secret.txt"),
+            Path::new("C:\\Work\\Gro\u{00DF}")
+        ));
+        assert!(!lexical_within_scope(
+            Path::new("C:\\Work\\\u{2126}\\secret.txt"),
+            Path::new("C:\\Work\\\u{03A9}")
+        ));
+        assert!(!lexical_within_scope(
+            Path::new("C:\\Work\\\u{212B}ke\\secret.txt"),
+            Path::new("C:\\Work\\\u{00C5}ke")
+        ));
+        assert!(lexical_within_scope(
+            Path::new(r"C:\safe\doc.txt"),
+            Path::new(r"C:\")
+        ));
+
+        // 4. `remote_handle_matches_expected` enforces exact UNC share/path identity and catches
+        //    parent-junction redirects to another share, while allowing legitimate mapped drives.
+        assert!(remote_handle_matches_expected(
+            Path::new(r"\\server\share\parent\Allowed"),
+            Path::new(r"\\SERVER\SHARE\parent\Allowed"),
+            Path::new(r"\\server\share"),
+            Path::new(r"\\server\share"),
+        ));
+        assert!(!remote_handle_matches_expected(
+            Path::new(r"\\server\share\parent\Allowed"),
+            Path::new(r"\\other\share\Victim\Allowed"),
+            Path::new(r"\\server\share"),
+            Path::new(r"\\server\share"),
+        ));
+        assert!(remote_handle_matches_expected(
+            Path::new(r"Z:\parent\Allowed"),
+            Path::new(r"\\server\share\parent\Allowed"),
+            Path::new(r"Z:\"),
+            Path::new(r"\\server\share"),
+        ));
+        assert!(!remote_handle_matches_expected(
+            Path::new(r"Z:\parent\Allowed"),
+            Path::new(r"\\other\share\Victim\Allowed"),
+            Path::new(r"Z:\"),
+            Path::new(r"\\server\share"),
+        ));
+
+        // 5. `is_redirected_dos_device_target` rejects SUBST, empty, and all redirectors.
+        for redirected in [
+            "",
+            r"\??\C:\Users\me\SubstFolder",
+            r"\Global??\C:\Subst",
+            r"\DosDevices\C:\Subst",
+            r"\Device\LanmanRedirector\;Z:0000\server\share",
+            r"\Device\WebDavRedirector\host\dav",
+            r"\Device\Mup\server\share",
+            r"\Device\HGFS\shared",
+            r"\Device\VBoxMiniRdr\shared",
+            r"\Device\RdpDr\tsclient",
+            r"\Device\P9NP\wsl",
+        ] {
+            assert!(
+                is_redirected_dos_device_target(redirected),
+                "must classify as redirected: {redirected:?}"
+            );
+        }
+        assert!(!is_redirected_dos_device_target(r"\Device\HarddiskVolume3"));
+
+        // 6. `normalize_scope_path` strips `\??\` and `\??\unc\` as well as `\\?\`.
+        assert_eq!(normalize_scope_path(Path::new(r"\??\C:\Safe")), r"C:\Safe");
+        assert_eq!(
+            normalize_scope_path(Path::new(r"\??\unc\Server\Share")),
+            r"\\Server\Share"
+        );
+
+        // 7. `build_query` neutralizes operator/quote/entity/control injection in scope, filters, and regex.
+        let mut f = SearchFilters::default();
+        f.extensions = vec!["pdf | parent:C:\\Windows".into(), ".txt;exe".into()];
+        f.modified_after = Some("2026-01-01 | regex:.*".into());
+        f.regex = true;
+        let q = build_query("foo \" | C:\\Windows\0\r\n", Some(Path::new("C:\\Safe\"&quot:Dir")), &f);
+        assert!(!q.contains('\0') && !q.contains('\r') && !q.contains('\n'));
+        assert!(
+            q.starts_with(r#""C:\Safe&quotDir\" "#) && !q.contains("&quot:"),
+            "unexpected scope: {q}"
+        );
+        assert!(
+            !q.contains("parent:") && !q.contains("ext:pdf |"),
+            "extension injection leaked: {q}"
+        );
+        assert!(
+            q.contains(r#"regex:"foo \x22 | C:\Windows""#),
+            "regex with quote+space must stay safely quoted: {q}"
+        );
+
+        // Unquoted `|`, `"`, `\"`, `\&`, `&quot:`, and leading `regex:` in `filters.regex` must all be quoted & escaped cleanly.
+        let f_rx = SearchFilters {
+            regex: true,
+            ..SearchFilters::default()
+        };
+        assert_eq!(
+            build_query(r"foo|parent:C:\Windows", None, &f_rx),
+            r#"regex:"foo|parent:C:\Windows""#
+        );
+        assert_eq!(
+            build_query(r"regex:foo | parent:C:\Windows", None, &f_rx),
+            r#"regex:"foo | parent:C:\Windows""#
+        );
+        assert_eq!(
+            build_query("foo\"bar", None, &f_rx),
+            r#"regex:"foo\x22bar""#
+        );
+        assert_eq!(
+            build_query(r#"foo \" bar"#, None, &f_rx),
+            r#"regex:"foo \x22 bar""#
+        );
+        assert_eq!(
+            build_query(r"foo\&quot:", None, &f_rx),
+            r#"regex:"foo\x26quot:""#
+        );
+        assert_eq!(
+            build_query("foo &quot: | ext:exe", None, &f_rx),
+            r#"regex:"foo \x26quot: | ext:exe""#
+        );
+    }
+
+    #[test]
+    fn redteam_arabic_ipc_redos_injection_and_parity() {
+        let defaults = SearchFilters::default();
+
+        // 1. ReDoS protection: consecutive `*` collapse to one `.*`, leading `*` is stripped,
+        //    quoted phrases emit possessive `\s++`, and >1 interior `*` (`ا*ا*ة`, `*ا*ا*ا*ا*ب`)
+        //    or >4 `?` (`"ا ? ? ? ? ? ? ة"`) bail out cleanly.
+        let (collapsed, exp) = expand_arabic_query_for_everything_ipc("ت**\u{064E}*ـ*ز", &defaults);
+        assert!(exp);
+        assert_eq!(
+            collapsed.matches(".*").count(),
+            1,
+            "consecutive stars must collapse to a single .*: {collapsed}"
+        );
+
+        for redos_pat in [
+            "*ا*ا*ا*ا*ب",
+            "ا*ا*ة",
+            "ا*ب*ت*ث*ج",
+            "\"ا ? ? ? ? ? ? ة\"",
+            "\"ا ? ? ? ? ? ? ? ? ? ? ة\"",
+        ] {
+            let (q_stars, exp_stars) =
+                expand_arabic_query_for_everything_ipc(redos_pat, &defaults);
+            assert!(
+                !exp_stars && q_stars == redos_pat,
+                "ReDoS pattern ({redos_pat}) must bail out safely instead of emitting backtracking regex"
+            );
+        }
+
+        let (q_phrase, exp_phrase) =
+            expand_arabic_query_for_everything_ipc("\"تقرير الامان\"", &defaults);
+        assert!(exp_phrase && q_phrase.contains(r"\s++"));
+
+        let huge_arabic = "ا".repeat(200);
+        let (q_huge, exp_huge) = expand_arabic_query_for_everything_ipc(&huge_arabic, &defaults);
+        assert!(
+            !exp_huge && q_huge == huge_arabic,
+            "oversized Arabic token must bail out cleanly instead of exploding PCRE size"
+        );
+
+        // Allah ligature `U+FDF2` (`ﷲ`) expands to `الله` classes matching `rf-core`.
+        let (q_allah, exp_allah) = expand_arabic_query_for_everything_ipc("\u{FDF2}", &defaults);
+        assert!(
+            exp_allah
+                && q_allah.contains("[اأإآ\u{0671}\u{0672}\u{0673}]")
+                && q_allah.contains('ل')
+                && q_allah.contains("[ةه\u{06C0}\u{06C3}]"),
+            "U+FDF2 must decompose to الله classes: {q_allah}"
+        );
+
+        // 2. `<...>` Everything grouping, `<regex:...>`, and quoted `path:"..."` support.
+        let (q_re_angle, exp_re_angle) =
+            expand_arabic_query_for_everything_ipc("<regex:تقرير>", &defaults);
+        assert!(!exp_re_angle && q_re_angle == "<regex:تقرير>");
+
+        let (q_angle, exp_angle) =
+            expand_arabic_query_for_everything_ipc("<تقرير|خطة>", &defaults);
+        assert!(exp_angle);
+        assert!(q_angle.starts_with(r#"<regex:""#) && q_angle.ends_with(r#"">"#));
+        assert!(q_angle.contains(r#""|regex:""#));
+
+        let (q_path_quoted, exp_path_quoted) =
+            expand_arabic_query_for_everything_ipc(r#"path:"تقرير الامان""#, &defaults);
+        assert!(exp_path_quoted);
+        assert!(
+            q_path_quoted.starts_with(r#"path:regex:""#) && q_path_quoted.contains(r#"\s+"#),
+            "quoted path:<arabic> must expand cleanly: {q_path_quoted}"
+        );
+
+        // 3. Entity/NUL/metacharacter injection neutralization inside quoted Arabic phrases
+        //    and unquoted backslash escaping.
+        let (q_inj, exp_inj) = expand_arabic_query_for_everything_ipc(
+            "\"تقرير &quot: | (a+b)[c].^$?\0\"",
+            &defaults,
+        );
+        assert!(exp_inj);
+        assert!(!q_inj.contains('\0'));
+        assert!(!q_inj.contains("&quot:"), "must neutralize &quot: entity: {q_inj}");
+        assert!(q_inj.contains(r"\x26quot:"), "must escape '&' as \\x26: {q_inj}");
+        assert!(
+            q_inj.contains(r"\(a\+b\)\[c\]\.\^\$."),
+            "must escape all PCRE metacharacters: {q_inj}"
+        );
+        let (q_bs, exp_bs) = expand_arabic_query_for_everything_ipc(r"تقرير\ملخص", &defaults);
+        assert!(exp_bs && q_bs.contains(r"\\"), "must escape backslash: {q_bs}");
+
+        // 4. ALM (\u{061C}) alone must NOT trigger Arabic expansion; bidi invisibles in Arabic
+        //    queries are stripped and matched via MARK_CLASS.
+        let (q_alm, exp_alm) =
+            expand_arabic_query_for_everything_ipc("report\u{061C}.pdf", &defaults);
+        assert!(!exp_alm && q_alm == "report\u{061C}.pdf");
+
+        let (q_bidi, exp_bidi) =
+            expand_arabic_query_for_everything_ipc("ت\u{202E}ق\u{200B}رير", &defaults);
+        assert!(exp_bidi);
+        assert!(
+            !q_bidi.starts_with("regex:\"\u{202E}")
+                && q_bidi.contains("\u{202A}-\u{202E}"),
+            "bidi overrides must be stripped from query and tolerated in MARK_CLASS: {q_bidi}"
+        );
+
+        // 5. NFD composition, Presentation Forms (Lam-Alef `ﻻ`, isolated/medial glyphs),
+        //    and rf-core parity (`ؤ/و`, `ئ/ي`, Arabic-Indic digits `٢٠٢٦`).
+        let (q_nfd, exp_nfd) =
+            expand_arabic_query_for_everything_ipc("و\u{0654}ي\u{0654}", &defaults);
+        assert!(exp_nfd);
+        assert!(q_nfd.contains("[وؤ]") && q_nfd.contains("[ىي\u{06CC}ئ]"));
+
+        let (q_pf, exp_pf) = expand_arabic_query_for_everything_ipc("\u{FEFB}\u{FE94}", &defaults);
+        assert!(exp_pf);
+        assert!(
+            q_pf.contains('ل')
+                && q_pf.contains("[اأإآ\u{0671}\u{0672}\u{0673}]")
+                && q_pf.contains("[ةه\u{06C0}\u{06C3}]"),
+            "Presentation Forms (Lam-Alef + Teh Marbuta) must expand to canonical classes: {q_pf}"
+        );
+
+        let (q_digits, exp_digits) =
+            expand_arabic_query_for_everything_ipc("تقرير_٢٠٢٦", &defaults);
+        assert!(exp_digits);
+        assert!(
+            q_digits.contains("[2\u{0662}\u{06F2}]")
+                && q_digits.contains("[0\u{0660}\u{06F0}]")
+                && q_digits.contains("[6\u{0666}\u{06F6}]"),
+            "Arabic-Indic digits must expand to cross-script digit classes: {q_digits}"
+        );
     }
 
     #[test]

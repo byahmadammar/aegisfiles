@@ -276,8 +276,96 @@ fn listed_ids(dir: &Path) -> Option<(u32, Option<HashMap<OsString, u128>>)> {
     }
 }
 
+/// NTFS-accurate case folding matching NTFS `$UpCase`: folds ASCII `A-Z` -> `a-z`, and folds
+/// non-ASCII BMP characters ONLY via 1-to-1 single-char BMP `.to_uppercase()`.
+fn ntfs_fold_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else if (c as u32) <= 0xFFFF {
+            let mut it = c.to_uppercase();
+            match (it.next(), it.next()) {
+                (Some(up), None) if !up.is_ascii() && (up as u32) <= 0xFFFF => out.push(up),
+                _ => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn norm_copy_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let unprefixed = if s.as_bytes().get(..8).is_some_and(|b| {
+        b.eq_ignore_ascii_case(br"\\?\unc\")
+            || b.eq_ignore_ascii_case(br"\??\unc\")
+            || b.eq_ignore_ascii_case(br"\\.\unc\")
+    }) {
+        format!(r"\\{}", &s[8..])
+    } else if let Some(rest) = s
+        .strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix(r"\??\"))
+        .or_else(|| s.strip_prefix(r"\\.\"))
+    {
+        rest.to_string()
+    } else {
+        s
+    };
+
+    let (prefix, rest) = if let Some(unc_tail) = unprefixed.strip_prefix(r"\\") {
+        let mut parts = unc_tail.splitn(3, '\\');
+        let srv = parts.next().unwrap_or("");
+        let shr = parts.next().unwrap_or("");
+        let tail = parts.next().unwrap_or("");
+        if !srv.is_empty() && !shr.is_empty() {
+            (format!(r"\\{srv}\{shr}"), tail)
+        } else {
+            (String::from(r"\\"), unc_tail)
+        }
+    } else {
+        let b = unprefixed.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\') {
+            (unprefixed[..2].to_string(), unprefixed[2..].trim_start_matches('\\'))
+        } else {
+            (String::new(), unprefixed.as_str())
+        }
+    };
+
+    let mut segs: Vec<&str> = Vec::new();
+    for raw_seg in rest.split('\\') {
+        let no_space = raw_seg.trim_end_matches(' ');
+        if no_space.is_empty() || no_space == "." {
+            continue;
+        }
+        if no_space == ".." {
+            if !segs.is_empty() {
+                segs.pop();
+            } else if prefix.is_empty() {
+                segs.push("..");
+            }
+            continue;
+        }
+        let clean = no_space.trim_end_matches(['.', ' ']);
+        if clean.is_empty() {
+            continue;
+        }
+        segs.push(clean);
+    }
+
+    let mut out = prefix;
+    for seg in segs {
+        if !out.is_empty() && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push_str(seg);
+    }
+    ntfs_fold_case(out.trim_end_matches('\\'))
+}
+
 fn key(p: &Path) -> String {
-    p.to_string_lossy().to_lowercase()
+    norm_copy_key(p)
 }
 
 pub(crate) fn is_reparse(m: &std::fs::Metadata) -> bool {
@@ -1087,9 +1175,22 @@ impl Run<'_> {
     }
 
     fn dst_parent_has_reparse_ancestor(&self, dst_parent: &Path) -> bool {
-        !self.dest_root.as_os_str().is_empty()
-            && inside(dst_parent, &self.dest_root)
-            && crate::fastdelete::has_reparse_between(&self.dest_root, dst_parent)
+        if self.dest_root.as_os_str().is_empty() {
+            return false;
+        }
+        if !inside(dst_parent, &self.dest_root) {
+            return true;
+        }
+        if crate::fastdelete::has_reparse_between(&self.dest_root, dst_parent) {
+            return true;
+        }
+        // `has_reparse_between(&self.dest_root, dst_parent)` walks strictly above `dst_parent`
+        // when `dst_parent != self.dest_root`; always verify `dst_parent` itself is a plain
+        // non-reparse directory too (critical for network paths where `dir_identity_of_handle` is skipped).
+        !matches!(
+            std::fs::symlink_metadata(dst_parent),
+            Ok(m) if !is_reparse(&m) && m.is_dir()
+        )
     }
 
     /// Atomically creates (once per `dst_parent` per `Run`) a brand-new controlled staging directory
@@ -1420,17 +1521,21 @@ fn io_to_job_error(e: std::io::Error) -> JobError {
     JobError::Io(io_to_win32_error(e))
 }
 
+fn csprng_u64(salt: u64) -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(salt);
+    h.write_u32(std::process::id());
+    h.finish()
+}
+
 fn next_stage_nonce() -> String {
     static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let stack_addr = (&seq as *const u64 as usize) as u64;
-    let mixed = (nanos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ seq.wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ stack_addr.rotate_left(17);
-    format!("{:x}-{mixed:016x}-{seq:x}", std::process::id())
+    let r1 = csprng_u64(seq);
+    let r2 = csprng_u64(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ r1);
+    format!("{:x}-{r1:016x}{r2:08x}-{seq:x}", std::process::id())
 }
 
 /// Creates `stage_path` atomically with an explicit `SE_DACL_PROTECTED` (non-inheriting) DACL
@@ -1843,14 +1948,9 @@ fn part_name_salted(dst: &Path, tag: &str, attempt: u32) -> PathBuf {
 
 fn unpredictable_run_tag() -> String {
     static SEQ: AtomicUsize = AtomicUsize::new(1);
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    format!(
-        "{}-{nanos:x}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    )
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) as u64;
+    let r1 = csprng_u64(seq);
+    format!("{}-{r1:016x}-{seq}", std::process::id())
 }
 
 /// Reads the immutable `(volume_serial, file_index_high, file_index_low)` of a plain non-reparse file.
@@ -2145,7 +2245,7 @@ pub static DROP_WSL_ZONE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 
 /// Whether `p` is inside a WSL distribution (`\\wsl.localhost\<distro>` or `\\wsl$\<distro>`, also in the `\\?\UNC\` spelling).
 pub fn on_wsl(p: &Path) -> bool {
-    let s = p.to_string_lossy().to_lowercase();
+    let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
     let s = s
         .strip_prefix(r"\\?\unc\")
         .or_else(|| s.strip_prefix(r"\\"))
@@ -2608,6 +2708,9 @@ fn write_unjournaled_aside_sidecar(
     commit_id: NodeIdentity,
 ) -> std::io::Result<()> {
     use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT_RAW: u32 = 0x0020_0000;
+
     let sidecar = unjournaled_aside_sidecar_path(aside_path);
     let payload = serde_json::json!({
         "dst": dst_path,
@@ -2622,10 +2725,18 @@ fn write_unjournaled_aside_sidecar(
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .share_mode(1)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT_RAW)
         .open(&sidecar)?;
-    f.write_all(&bytes)?;
-    f.flush()?;
-    f.sync_data()
+    let res = f
+        .write_all(&bytes)
+        .and_then(|()| f.flush())
+        .and_then(|()| f.sync_data());
+    drop(f);
+    if res.is_err() {
+        let _ = std::fs::remove_file(&sidecar);
+    }
+    res
 }
 
 fn remove_unjournaled_aside_sidecar(aside_path: &Path) {
@@ -3191,10 +3302,13 @@ fn stream_into_owned_handle_and_commit(
         if let Some(wsl_zone_bytes) = deferred_wsl_zone {
             let mut dst_zone = j.dst.as_os_str().to_owned();
             dst_zone.push(":Zone.Identifier");
+            let dst_zone_path = PathBuf::from(dst_zone);
             let mut z_out = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(Path::new(&dst_zone))
+                .share_mode(1)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT_RAW)
+                .open(&dst_zone_path)
                 .map_err(|e| JobError::StreamPreservation {
                     stream: "Zone.Identifier".into(),
                     reason: format!(
@@ -3202,15 +3316,17 @@ fn stream_into_owned_handle_and_commit(
                         j.dst.display()
                     ),
                 })?;
-            z_out
-                .write_all(&wsl_zone_bytes)
-                .map_err(|e| JobError::StreamPreservation {
+            if let Err(e) = z_out.write_all(&wsl_zone_bytes).and_then(|()| z_out.flush()) {
+                drop(z_out);
+                let _ = std::fs::remove_file(&dst_zone_path);
+                return Err(JobError::StreamPreservation {
                     stream: "Zone.Identifier".into(),
                     reason: format!(
                         "failed writing WSL ':Zone.Identifier' sidecar on '{}': {e}",
                         j.dst.display()
                     ),
-                })?;
+                });
+            }
         }
 
         let creation_i64 = ((src_info.ftCreationTime.dwHighDateTime as i64) << 32)
@@ -6555,10 +6671,7 @@ fn journal_start_checked(
             w.record(&["W", &ps(x)])?;
         }
         for (ep, em) in &p.plan_errors {
-            let clean_em: String = em
-                .chars()
-                .map(|c| if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c })
-                .collect();
+            let clean_em = em.replace(['\t', '\r', '\n', '\0'], " ");
             w.record(&["E", &ps(ep), &clean_em])?;
         }
         for j in &p.jobs {
@@ -9394,28 +9507,42 @@ fn same_readers(
 }
 
 /// `inner` is `outer` or inside it, comparing like Windows does (case-insensitive, either
-/// separator).
+/// separator, normalized `\\?\`/`\??\`/`\\?\UNC\` prefixes, and collapsed `.`/`..`).
 fn inside(inner: &Path, outer: &Path) -> bool {
-    let norm = |p: &Path| {
-        p.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
-    };
-    let (i, o) = (norm(inner), norm(outer));
+    let (i, o) = (norm_copy_key(inner), norm_copy_key(outer));
+    if o.is_empty() {
+        return false;
+    }
     i == o
         || i.strip_prefix(&o)
             .is_some_and(|rest| rest.starts_with('\\'))
 }
 
-/// Same drive letter or same `\\server\share`: a move there is a rename.
+/// Same drive letter or same `\\server\share` (normalizing `\\?\` / `\\?\UNC\`): a move there is a rename.
 fn same_volume(a: &Path, b: &Path) -> bool {
-    use std::path::Component;
-    let root = |p: &Path| match p.components().next() {
-        Some(Component::Prefix(x)) => Some(x.as_os_str().to_string_lossy().to_lowercase()),
-        _ => None,
+    let vol_root = |p: &Path| -> Option<String> {
+        let k = norm_copy_key(p);
+        if let Some(unc) = k.strip_prefix(r"\\") {
+            let mut parts = unc.split('\\');
+            let srv = parts.next()?;
+            let shr = parts.next()?;
+            if !srv.is_empty() && !shr.is_empty() {
+                return Some(format!(r"\\{srv}\{shr}"));
+            }
+            return None;
+        }
+        let bytes = k.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'\\')
+        {
+            return Some(k[..2].to_string());
+        }
+        None
     };
-    root(a).is_some() && root(a) == root(b)
+    let ra = vol_root(a);
+    ra.is_some() && ra == vol_root(b)
 }
 
 /// The kinds chosen by hand for drives (Settings › Advanced), by volume key ("E:"): they win over what Windows reports.
@@ -16220,6 +16347,7 @@ mod a05_a17_v3_tests {
 
     #[test]
     fn a17_v3_shutdown_flush_reports_busy_lock_timeout_and_sync_error() {
+        let _serial = crate::shutdown_guard::test_serial().lock();
         let _busy = crate::shutdown_guard::register_durable_sync_hook(|budget| {
             assert!(budget <= Duration::from_millis(200));
             Err("journal writer lock busy past shutdown deadline".to_string())
@@ -16236,5 +16364,78 @@ mod a05_a17_v3_tests {
         assert!(report.flushed_ok >= 1, "{report:?}");
         assert!(crate::shutdown_guard::has_unresolved_flush_failure());
         crate::shutdown_guard::cancel_shutdown_state();
+    }
+
+    #[test]
+    fn redteam_fastcopy_path_confinement_wsl_and_nonce_hardening() {
+        // 1. `inside` normalizes `\\?\`, `\??\`, `\\.\`, mixed-case `\\?\unc\`, trailing dots/spaces,
+        //    collapses `..` and `".. "` traversal, and matches NTFS `$UpCase` (never aliasing
+        //    Kelvin `U+212A`, Sharp S `U+1E9E`/`U+00DF`, Angstrom `U+212B`/`U+00C5`, or Ohm `U+2126`/`U+03A9`).
+        assert!(inside(
+            Path::new(r"\\?\C:\Dest\sub\file.txt"),
+            Path::new(r"C:\dest")
+        ));
+        assert!(inside(
+            Path::new(r"\\.\C:\Dest\sub\file.txt"),
+            Path::new(r"C:\dest")
+        ));
+        assert!(inside(
+            Path::new(r"C:\Dest.\sub\file.txt"),
+            Path::new(r"C:\dest")
+        ));
+        assert!(inside(
+            Path::new(r"\\?\unc\Server\Share\Dest\sub"),
+            Path::new(r"\\server\share\dest")
+        ));
+        assert!(!inside(
+            Path::new(r"C:\Dest\sub\..\..\outside\file.txt"),
+            Path::new(r"C:\dest")
+        ));
+        assert!(!inside(
+            Path::new("C:\\Dest\\sub\\.. \\.. \\outside\\file.txt"),
+            Path::new(r"C:\dest")
+        ));
+        assert!(!inside(
+            Path::new("C:\\Des\u{212A}\\sub\\file.txt"),
+            Path::new(r"C:\Desk")
+        ));
+        assert!(!inside(
+            Path::new("C:\\Gro\u{1E9E}\\sub\\file.txt"),
+            Path::new("C:\\Gro\u{00DF}")
+        ));
+        assert!(!inside(
+            Path::new("C:\\\u{2126}\\sub\\file.txt"),
+            Path::new("C:\\\u{03A9}")
+        ));
+        assert!(!inside(Path::new(r"\foo"), Path::new("")));
+        assert!(!inside(Path::new(r"C:relative"), Path::new(r"C:\")));
+
+        // 2. `same_volume` treats plain and verbatim spellings of the same drive/UNC share equally.
+        assert!(same_volume(
+            Path::new(r"C:\a\1.txt"),
+            Path::new(r"\\?\c:\b\2.txt")
+        ));
+        assert!(same_volume(
+            Path::new(r"\\server\share\a"),
+            Path::new(r"\\?\UNC\SERVER\SHARE\b")
+        ));
+        assert!(!same_volume(
+            Path::new(r"\\server\share1\a"),
+            Path::new(r"\\server\share2\a")
+        ));
+
+        // 3. `on_wsl` catches forward-slash spellings as well as UNC/verbatim spellings.
+        assert!(on_wsl(Path::new("//wsl.localhost/Ubuntu/home/user/a.txt")));
+        assert!(on_wsl(Path::new("//wsl$/Ubuntu/home/user/a.txt")));
+        assert!(on_wsl(Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\a.txt")));
+        assert!(!on_wsl(Path::new(r"C:\wsl.localhost\Ubuntu\a.txt")));
+
+        // 4. Stage nonces and run tags are distinct and carry CSPRNG entropy.
+        let n1 = next_stage_nonce();
+        let n2 = next_stage_nonce();
+        assert_ne!(n1, n2);
+        let t1 = unpredictable_run_tag();
+        let t2 = unpredictable_run_tag();
+        assert_ne!(t1, t2);
     }
 }

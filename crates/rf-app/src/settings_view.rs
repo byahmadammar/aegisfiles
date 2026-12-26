@@ -8848,6 +8848,7 @@ mod wt_choice_tests {
     use super::{Settings, WT_ARGUMENTS_EXAMPLE, WtChoice, wt_arguments_answer};
     use rf_win::wt_profiles::Profile;
 
+    #[cfg(windows)]
     #[test]
     fn custom_starts_from_what_is_chosen() {
         let profile = |name: &str, id: &str, unique_name| Profile {
@@ -8882,6 +8883,7 @@ mod wt_choice_tests {
         assert_eq!(WtChoice::of(&s), WtChoice::Profile(String::new()));
     }
 
+    #[cfg(windows)]
     #[test]
     fn what_custom_saves() {
         assert_eq!(wt_arguments_answer("   "), Ok(String::new()));

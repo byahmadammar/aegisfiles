@@ -82,6 +82,7 @@ pub fn pin_title(pin: &Pinned) -> String {
 mod pin_label_tests {
     use std::path::Path;
 
+    #[cfg(windows)]
     #[test]
     fn only_names_shared_by_two_pins_get_their_parent() {
         let pins = [
@@ -394,6 +395,7 @@ fn arrived_file(e: &std::fs::DirEntry, meta: &std::fs::Metadata, since: i64) -> 
 
 #[cfg(test)]
 mod arrived_tests {
+    #[cfg(windows)]
     #[test]
     fn the_recent_list_never_probes_a_wsl_path_on_its_own() {
         use std::path::Path;
@@ -711,6 +713,7 @@ mod google_drive_tests {
     use super::google_drive_candidates;
     use std::path::{Path, PathBuf};
 
+    #[cfg(windows)]
     #[test]
     fn a_folder_on_another_drive_and_a_virtual_drive_of_any_letter_are_candidates() {
         let c = google_drive_candidates(&['C', 'D', 'P'], Some(Path::new("C:\\Users\\u")), true);
@@ -1765,6 +1768,7 @@ mod pins_follow_tests {
     use super::pins_after;
     use std::path::{Path, PathBuf};
 
+    #[cfg(windows)]
     #[test]
     fn a_pin_goes_with_its_folder_or_follows_it() {
         let pins = vec![

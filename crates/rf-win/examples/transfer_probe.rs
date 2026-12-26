@@ -6,6 +6,8 @@
 //!
 //!     cargo run --offline -p rf-win --example transfer_probe
 
+#[cfg(windows)]
+mod win_example {
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -13,7 +15,7 @@ use std::time::{Duration, Instant};
 use rf_core::transfer::{self as xfer, OpStats, Stage};
 use rf_win::fileops::{Tracker, Transfer};
 
-fn main() {
+pub(super) fn main() {
     let base = std::env::temp_dir().join(format!("rf-transfer-probe-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let (src, dst) = (base.join("kaynak"), base.join("hedef"));
@@ -140,3 +142,12 @@ fn main() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

@@ -87,7 +87,7 @@ fn walk(
             let child_rel = format!("{rel}/{}", c.file_name().to_string_lossy());
             walk(&c.path(), &child_rel, items, sources)?;
         }
-    } else {
+    } else if meta.is_file() {
         items.push(Item {
             path: rel,
             size: meta.len(),
@@ -103,7 +103,7 @@ fn walk(
 #[cfg(unix)]
 fn mode_of(meta: &std::fs::Metadata) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt as _;
-    Some(meta.permissions().mode() & 0o7777)
+    Some(meta.permissions().mode() & 0o0777)
 }
 
 #[cfg(not(unix))]
@@ -172,7 +172,9 @@ async fn send_inner(
     let fp = crate::tls::peer_fingerprint(&conn)
         .ok_or_else(|| anyhow!("the device showed no certificate"))?;
     // (the device must be the one that was chosen: its certificate proves its id)
-    if !peer_id.is_empty() && crate::identity::id_of(&fp) != peer_id {
+    if !peer_id.is_empty()
+        && !crate::trust::ct_eq_bytes(crate::identity::id_of(&fp).as_bytes(), peer_id.as_bytes())
+    {
         conn.close(0u32.into(), b"wrong device");
         bail!("another device answered at that address");
     }
@@ -282,7 +284,7 @@ async fn send_file(
     let path = path.to_path_buf();
     let reader = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
         use std::io::Read as _;
-        let mut file = std::fs::File::open(&path)
+        let mut file = crate::trust::open_regular_read_nofollow(&path)
             .with_context(|| format!("cannot open {}", path.display()))?;
         let mut hasher = blake3::Hasher::new();
         // (the part the other side already has still counts in the hash)
@@ -395,7 +397,12 @@ pub async fn incoming(
         tokio::time::timeout(Duration::from_secs(30), proto::read_frame(&mut ctl_recv)).await??;
     // one of the few connections that may be waiting for their hello at once (`lib.rs`): this one is past it
     drop(before_hello);
-    if hello.proto != proto::PROTOCOL || hello.id != crate::identity::id_of(&fp) {
+    if hello.proto != proto::PROTOCOL
+        || !crate::trust::ct_eq_bytes(
+            hello.id.as_bytes(),
+            crate::identity::id_of(&fp).as_bytes(),
+        )
+    {
         conn.close(1u32.into(), b"bad hello");
         bail!("a peer sent a hello that does not match its certificate");
     }
@@ -466,7 +473,11 @@ async fn receive(
         reason: Some(reason.to_string()),
         resume: Vec::new(),
     };
-    if items.iter().any(|i| proto::safe_parts(&i.path).is_none()) {
+    if items.is_empty()
+        || items.iter().any(|i| {
+            safe_offer_parts(&i.path).is_none() || (!i.is_file() && i.size != 0)
+        })
+    {
         proto::write_frame(ctl_send, &decline("a file name is not allowed")).await?;
         return Err(Declined.into());
     }
@@ -549,9 +560,9 @@ async fn receive(
             if !i.is_file() {
                 0
             } else {
-                std::fs::metadata(s)
-                    .map(|m| m.len())
+                staged_regular_len_nofollow(&dest, s)
                     .ok()
+                    .flatten()
                     .filter(|&l| l <= i.size)
                     .unwrap_or(0)
             }
@@ -571,42 +582,47 @@ async fn receive(
     let done = Arc::new(AtomicU64::new(resume.iter().sum()));
     let ticker = progress_ticker(inner.clone(), tid, done.clone(), total);
     let files = items.iter().filter(|i| i.is_file()).count();
+    let dest_root = Arc::new(dest.clone());
     let stages = Arc::new(stages);
     let sizes: Arc<Vec<u64>> = Arc::new(items.iter().map(|i| i.size).collect());
+    let is_file: Arc<Vec<bool>> = Arc::new(items.iter().map(Item::is_file).collect());
     let resume = Arc::new(resume);
     let mut tasks = Vec::new();
     for _ in 0..files {
         let mut stream = conn.accept_uni().await?;
-        let (stages, sizes, resume, done) =
-            (stages.clone(), sizes.clone(), resume.clone(), done.clone());
+        let (dest_root, stages, sizes, is_file, resume, done) = (
+            dest_root.clone(),
+            stages.clone(),
+            sizes.clone(),
+            is_file.clone(),
+            resume.clone(),
+            done.clone(),
+        );
         tasks.push(tokio::spawn(async move {
             let header: FileHeader = proto::read_frame(&mut stream).await?;
             let index = header.index as usize;
             let stage = stages
                 .get(index)
                 .ok_or_else(|| anyhow!("no item {index}"))?;
+            anyhow::ensure!(
+                is_file.get(index).copied().unwrap_or(false),
+                "item {index} is not a regular file"
+            );
             // (a stream may start no later than what this side said it already has: a later start made the file that long
             // without its bytes being sent, and the sender can hash zeros as easily as anything; reported privately)
             anyhow::ensure!(
                 header.offset <= resume[index] && header.offset <= sizes[index],
                 "offset past what was asked for"
             );
-            if let Some(dir) = stage.parent() {
-                tokio::fs::create_dir_all(dir).await?;
-            }
             // the file is written, and hashed as it is written, on a thread of its own (the network hands over small pieces: one
             // trip to the runtime's file threads each cost a fifth of the speed, and hashing it all again at the end took minutes)
             let offset = header.offset;
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
             let path = stage.clone();
+            let root = dest_root.clone();
             let writer = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
                 use std::io::{Read as _, Seek as _, Write as _};
-                let mut file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .truncate(false)
-                    .open(&path)?;
+                let mut file = open_staging_file_rw_pinned(&root, &path, true, offset > 0)?;
                 file.set_len(offset)?;
                 let mut hasher = blake3::Hasher::new();
                 // (what an earlier attempt left counts in the hash too)
@@ -628,6 +644,9 @@ async fn receive(
                     out.write_all(&piece)?;
                 }
                 out.flush()?;
+                out.into_inner()
+                    .map_err(|e| e.into_error())?
+                    .sync_all()?;
                 Ok(hasher.finalize().to_hex().to_string())
             });
             let mut written = offset;
@@ -662,7 +681,7 @@ async fn receive(
     for (index, item) in items.iter().enumerate() {
         let stage = &stages[index];
         if item.dir {
-            tokio::fs::create_dir_all(stage).await?;
+            create_staging_dirs_nofollow(&dest, stage)?;
             continue;
         }
         if !item.is_file() {
@@ -673,27 +692,36 @@ async fn receive(
             failure = Some(format!("{} missing", item.path));
             continue;
         };
-        if got != want {
-            let _ = tokio::fs::remove_file(stage).await;
+        if !crate::trust::ct_eq_hex_32(got, want) {
+            let _ = unlink_staging_file_pinned(&dest, stage);
             failure = Some(format!("{} arrived damaged", item.path));
             continue;
         }
-        keep_attributes(stage, item);
+        keep_attributes_pinned(&dest, stage, item);
     }
     // links last: none exists while files are written, so no file can be written through one
     let mut tops: Vec<String> = Vec::new();
     if failure.is_none() {
-        let links: std::collections::HashSet<&str> = items
-            .iter()
-            .filter(|i| i.link.is_some())
-            .map(|i| i.path.as_str())
-            .collect();
-        for (index, item) in items.iter().enumerate() {
-            if let Some(to) = &item.link {
-                make_link(&stages[index], to, &item.path, &links);
+        let mut link_paths: Vec<String> = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+            if item.link.is_some() {
+                link_paths.push(item.path.clone());
+                if let Ok(rel) = targets[idx].strip_prefix(&dest) {
+                    let s = rel.to_string_lossy().replace('\\', "/");
+                    if s != item.path {
+                        link_paths.push(s);
+                    }
+                }
             }
         }
-        // then each top-level item takes its real name (a fresh one, if something took it meanwhile)
+        let links: std::collections::HashSet<&str> =
+            link_paths.iter().map(String::as_str).collect();
+        for (index, item) in items.iter().enumerate() {
+            if let Some(to) = &item.link {
+                make_link(&dest, &stages[index], to, &item.path, &links);
+            }
+        }
+        // then each top-level item takes its real name without clobbering any existing file/symlink
         let mut seen = std::collections::HashSet::new();
         for target in targets.iter() {
             let top = top_of(&dest, target);
@@ -708,12 +736,13 @@ async fn receive(
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let to = dest.join(free_name(&dest, &name));
-            if let Err(e) = rename_retrying(&stage, &to).await {
-                failure = Some(format!("cannot name {}: {e}", to.display()));
-                break;
+            match commit_staged_no_replace(&dest, &stage, &name).await {
+                Ok(to) => tops.push(to.to_string_lossy().to_string()),
+                Err(e) => {
+                    failure = Some(format!("cannot name {}: {e}", dest.join(&name).display()));
+                    break;
+                }
             }
-            tops.push(to.to_string_lossy().to_string());
         }
     }
     let outcome = Outcome {
@@ -739,6 +768,868 @@ async fn receive(
     Ok(tops)
 }
 
+/// Hardened offer path validation on top of [`proto::safe_parts`]: additionally rejects
+/// backslashes (`\`), colons (`:`, Windows drive/ADS), DEL (`0x7f`), and any top-level name
+/// whose Windows-trimmed, case-folded spelling ends with the staging suffix `.ferrying`.
+pub(crate) fn safe_offer_parts(path: &str) -> Option<Vec<&str>> {
+    let parts = proto::safe_parts(path)?;
+    if parts.iter().any(|p| {
+        p.contains(['\\', ':']) || p.chars().any(|c| (c as u32) < 32 || c == '\x7f')
+    }) {
+        return None;
+    }
+    if parts.first().is_some_and(|top| {
+        top.trim_end_matches(['.', ' '])
+            .to_ascii_lowercase()
+            .ends_with(PART)
+    }) {
+        return None;
+    }
+    Some(parts)
+}
+
+/// Hardened local component name helper: guards ALL Windows reserved device names (including
+/// trailing spaces before `.` and extended devices `CONIN$`, `CONOUT$`, `COM0`..`COM9`,
+/// `LPT0`..`LPT9`, `COM¹`/`²`/`³`, `LPT¹`/`²`/`³`) and ensures no segment can collapse to `.`,
+/// `..`, empty, or contain separators.
+fn safe_local_name_with(mut s: String, check_windows_reserved: bool) -> String {
+    if check_windows_reserved && proto::is_windows_reserved_name(&s) {
+        s = format!("_{s}");
+    }
+    if s.is_empty() || matches!(s.as_str(), "." | "..") || s.contains(['/', '\\', '\0']) {
+        "_".to_string()
+    } else {
+        s
+    }
+}
+
+fn safe_local_name(part: &str) -> String {
+    safe_local_name_with(proto::local_name(part), cfg!(windows))
+}
+
+#[cfg(unix)]
+mod unix_fs {
+    use std::ffi::{CString, OsStr, c_char, c_int, c_uint};
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use std::ffi::c_long;
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, Path, PathBuf};
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
+    type ModeT = u16;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    )))]
+    type ModeT = u32;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod sys {
+        use std::ffi::{c_int, c_long};
+
+        pub const O_RDONLY: c_int = 0;
+        pub const O_WRONLY: c_int = 1;
+        pub const O_RDWR: c_int = 2;
+        pub const O_CREAT: c_int = 0o100;
+        pub const O_CLOEXEC: c_int = 0o2_000_000;
+        pub const O_NONBLOCK: c_int = 0o4_000;
+
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))]
+        pub const O_NOFOLLOW: c_int = 0o100_000;
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )))]
+        pub const O_NOFOLLOW: c_int = 0o400_000;
+
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))]
+        pub const O_DIRECTORY: c_int = 0o40_000;
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )))]
+        pub const O_DIRECTORY: c_int = 0o200_000;
+
+        pub const AT_FDCWD: c_int = -100;
+        pub const RENAME_NOREPLACE: u32 = 1;
+
+        pub const ELOOP: c_int = 40;
+        pub const ENOTDIR: c_int = 20;
+        pub const ENOSYS: c_int = 38;
+        pub const EOPNOTSUPP: c_int = 95;
+
+        #[cfg(target_arch = "x86_64")]
+        pub const SYS_RENAMEAT2: c_long = 316;
+        #[cfg(target_arch = "x86")]
+        pub const SYS_RENAMEAT2: c_long = 353;
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "loongarch64"
+        ))]
+        pub const SYS_RENAMEAT2: c_long = 276;
+        #[cfg(target_arch = "arm")]
+        pub const SYS_RENAMEAT2: c_long = 382;
+        #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
+        pub const SYS_RENAMEAT2: c_long = 357;
+        #[cfg(target_arch = "s390x")]
+        pub const SYS_RENAMEAT2: c_long = 347;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    mod sys {
+        use std::ffi::c_int;
+
+        pub const O_RDONLY: c_int = 0;
+        pub const O_WRONLY: c_int = 1;
+        pub const O_RDWR: c_int = 2;
+        pub const O_CREAT: c_int = 0x0200;
+        pub const O_CLOEXEC: c_int = 0x0100_0000;
+        pub const O_NONBLOCK: c_int = 0x0004;
+        pub const O_NOFOLLOW: c_int = 0x0100;
+        pub const O_DIRECTORY: c_int = 0x0010_0000;
+        pub const ELOOP: c_int = 62;
+        pub const ENOTDIR: c_int = 20;
+        #[cfg(target_os = "macos")]
+        pub const RENAME_EXCL: u32 = 0x0000_0004;
+        #[cfg(target_os = "macos")]
+        pub const ENOSYS: c_int = 78;
+        #[cfg(target_os = "macos")]
+        pub const ENOTSUP: c_int = 45;
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    mod sys {
+        use std::ffi::c_int;
+
+        pub const O_RDONLY: c_int = 0;
+        pub const O_WRONLY: c_int = 1;
+        pub const O_RDWR: c_int = 2;
+        pub const O_CREAT: c_int = 0x0200;
+        #[cfg(target_os = "openbsd")]
+        pub const O_CLOEXEC: c_int = 0x0001_0000;
+        #[cfg(target_os = "netbsd")]
+        pub const O_CLOEXEC: c_int = 0x0040_0000;
+        #[cfg(not(any(target_os = "openbsd", target_os = "netbsd")))]
+        pub const O_CLOEXEC: c_int = 0x0010_0000;
+        pub const O_NONBLOCK: c_int = 0x0004;
+        pub const O_NOFOLLOW: c_int = 0x0100;
+        #[cfg(target_os = "netbsd")]
+        pub const O_DIRECTORY: c_int = 0x0020_0000;
+        #[cfg(not(target_os = "netbsd"))]
+        pub const O_DIRECTORY: c_int = 0x0002_0000;
+        pub const ELOOP: c_int = 62;
+        pub const ENOTDIR: c_int = 20;
+    }
+
+    unsafe extern "C" {
+        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn openat(dirfd: c_int, path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn mkdirat(dirfd: c_int, path: *const c_char, mode: ModeT) -> c_int;
+        fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int;
+        fn symlinkat(target: *const c_char, newdirfd: c_int, linkpath: *const c_char) -> c_int;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        fn syscall(num: c_long, ...) -> c_long;
+        #[cfg(target_os = "macos")]
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+
+    fn cstring_from_os(s: &OsStr, label: &str) -> io::Result<CString> {
+        CString::new(s.as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{label} contains NUL byte"),
+            )
+        })
+    }
+
+    fn strip_trailing_slashes(path: &Path) -> PathBuf {
+        let bytes = path.as_os_str().as_bytes();
+        let mut end = bytes.len();
+        while end > 1 && bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+        PathBuf::from(OsStr::from_bytes(&bytes[..end]))
+    }
+
+    fn map_dir_open_err(err: io::Error, path: &Path) -> io::Error {
+        if matches!(err.raw_os_error(), Some(code) if code == sys::ELOOP || code == sys::ENOTDIR) {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to traverse symlink or non-directory '{}'",
+                    path.display()
+                ),
+            )
+        } else {
+            err
+        }
+    }
+
+    /// Opens `dir` as a pinned directory fd (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`),
+    /// stripping trailing `/` so POSIX never dereferences a directory symlink.
+    pub(super) fn open_dir_nofollow(dir: &Path) -> io::Result<File> {
+        let clean = strip_trailing_slashes(dir);
+        let c_dir = cstring_from_os(clean.as_os_str(), "directory path")?;
+        let fd = unsafe {
+            open(
+                c_dir.as_ptr(),
+                sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW | sys::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(map_dir_open_err(io::Error::last_os_error(), dir));
+        }
+        // SAFETY: `fd` is a newly opened, owned file descriptor returned by `open`.
+        Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    fn collect_normal_comps<'a>(dest: &Path, path: &'a Path) -> io::Result<Vec<&'a OsStr>> {
+        let rel = path.strip_prefix(dest).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staging path escapes destination root",
+            )
+        })?;
+        let mut out = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => out.push(seg),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid staging path component",
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn split_staging_rel<'a>(
+        dest: &Path,
+        stage: &'a Path,
+    ) -> io::Result<(Vec<&'a OsStr>, &'a OsStr)> {
+        let mut comps = collect_normal_comps(dest, stage)?;
+        let Some(leaf) = comps.pop() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty staging path",
+            ));
+        };
+        Ok((comps, leaf))
+    }
+
+    fn create_staging_dirs_comps(dest: &Path, comps: &[&OsStr]) -> io::Result<File> {
+        let mut cur = open_dir_nofollow(dest)?;
+        let mut cur_path = dest.to_path_buf();
+        for seg in comps {
+            cur_path.push(seg);
+            let c_seg = cstring_from_os(seg, "directory component")?;
+            let rc = unsafe { mkdirat(cur.as_raw_fd(), c_seg.as_ptr(), 0o777 as ModeT) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(err);
+                }
+            }
+            let next_fd = unsafe {
+                openat(
+                    cur.as_raw_fd(),
+                    c_seg.as_ptr(),
+                    sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW | sys::O_CLOEXEC,
+                )
+            };
+            if next_fd < 0 {
+                return Err(map_dir_open_err(io::Error::last_os_error(), &cur_path));
+            }
+            // SAFETY: `next_fd` is a newly opened, owned file descriptor returned by `openat`.
+            cur = File::from(unsafe { OwnedFd::from_raw_fd(next_fd) });
+        }
+        Ok(cur)
+    }
+
+    fn open_staging_dir_existing_comps(dest: &Path, comps: &[&OsStr]) -> io::Result<Option<File>> {
+        let mut cur = match open_dir_nofollow(dest) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut cur_path = dest.to_path_buf();
+        for seg in comps {
+            cur_path.push(seg);
+            let c_seg = cstring_from_os(seg, "directory component")?;
+            let next_fd = unsafe {
+                openat(
+                    cur.as_raw_fd(),
+                    c_seg.as_ptr(),
+                    sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW | sys::O_CLOEXEC,
+                )
+            };
+            if next_fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                return Err(map_dir_open_err(err, &cur_path));
+            }
+            // SAFETY: `next_fd` is a newly opened, owned file descriptor returned by `openat`.
+            cur = File::from(unsafe { OwnedFd::from_raw_fd(next_fd) });
+        }
+        Ok(Some(cur))
+    }
+
+    /// Creates directories from `dest` down to `dir` step-by-step using `mkdirat` +
+    /// `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` and returns the pinned leaf
+    /// directory fd.
+    pub(super) fn create_staging_dirs_pinned(dest: &Path, dir: &Path) -> io::Result<File> {
+        let comps = collect_normal_comps(dest, dir)?;
+        create_staging_dirs_comps(dest, &comps)
+    }
+
+    /// Opens or creates a regular file `leaf` strictly inside an already-pinned `parent_fd` using
+    /// `openat(..., O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)` and verifies `fstat` reports a
+    /// plain regular file.
+    pub(super) fn open_regular_in_dirfd(
+        parent_fd: &File,
+        leaf: &OsStr,
+        create: bool,
+        read: bool,
+    ) -> io::Result<File> {
+        let c_leaf = cstring_from_os(leaf, "filename")?;
+        let access = if read { sys::O_RDWR } else { sys::O_WRONLY };
+        let mut flags = access | sys::O_NOFOLLOW | sys::O_NONBLOCK | sys::O_CLOEXEC;
+        if create {
+            flags |= sys::O_CREAT;
+        }
+        let fd = if create {
+            unsafe { openat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), flags, 0o600 as c_uint) }
+        } else {
+            unsafe { openat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), flags) }
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(sys::ELOOP) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to open symlink in staging path",
+                ));
+            }
+            return Err(err);
+        }
+        // SAFETY: `fd` is a newly opened, owned file descriptor returned by `openat`.
+        let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let meta = file.metadata()?;
+        if crate::trust::is_symlink_or_reparse_meta(&meta) || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to write non-regular file or symlink in staging path",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// Pins every intermediate directory from `dest` to `stage.parent()` via `mkdirat`/`openat`
+    /// (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`) and opens `stage`'s leaf via `openat` against the
+    /// pinned parent dirfd (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, mode `0o600`) + `fstat` check.
+    pub(super) fn open_staging_file_rw_pinned(
+        dest: &Path,
+        stage: &Path,
+        create: bool,
+        read: bool,
+    ) -> io::Result<File> {
+        let (parent_comps, leaf) = split_staging_rel(dest, stage)?;
+        let parent_fd = if create {
+            create_staging_dirs_comps(dest, &parent_comps)?
+        } else {
+            open_staging_dir_existing_comps(dest, &parent_comps)?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "staging parent directory missing")
+            })?
+        };
+        open_regular_in_dirfd(&parent_fd, leaf, create, read)
+    }
+
+    /// Reads the length of an existing staged regular file via pinned dirfd `openat` + `fstat`.
+    pub(super) fn staged_regular_len_pinned(dest: &Path, stage: &Path) -> io::Result<Option<u64>> {
+        let (parent_comps, leaf) = split_staging_rel(dest, stage)?;
+        let Some(parent_fd) = open_staging_dir_existing_comps(dest, &parent_comps)? else {
+            return Ok(None);
+        };
+        let c_leaf = cstring_from_os(leaf, "filename")?;
+        let flags = sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK | sys::O_CLOEXEC;
+        let fd = unsafe { openat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), flags) };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            if err.raw_os_error() == Some(sys::ELOOP) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing symlink at staging path",
+                ));
+            }
+            return Err(err);
+        }
+        // SAFETY: `fd` is a newly opened, owned file descriptor returned by `openat`.
+        let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let meta = file.metadata()?;
+        if crate::trust::is_symlink_or_reparse_meta(&meta) || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staging target is not a regular file",
+            ));
+        }
+        Ok(Some(meta.len()))
+    }
+
+    /// Unlinks a staged file via `unlinkat` strictly inside its pinned parent dirfd.
+    pub(super) fn unlink_staging_file_pinned(dest: &Path, stage: &Path) -> io::Result<()> {
+        let (parent_comps, leaf) = split_staging_rel(dest, stage)?;
+        let Some(parent_fd) = open_staging_dir_existing_comps(dest, &parent_comps)? else {
+            return Ok(());
+        };
+        let c_leaf = cstring_from_os(leaf, "filename")?;
+        let rc = unsafe { unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), 0) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Creates a symbolic link inside `dest` via pinned `mkdirat`/`openat` + `symlinkat`.
+    pub(super) fn symlink_staging_pinned(dest: &Path, target: &Path, to: &str) -> io::Result<()> {
+        let (parent_comps, leaf) = split_staging_rel(dest, target)?;
+        let parent_fd = create_staging_dirs_comps(dest, &parent_comps)?;
+        let c_to = cstring_from_os(OsStr::new(to), "symlink target")?;
+        let c_leaf = cstring_from_os(leaf, "symlink name")?;
+        let rc = unsafe { symlinkat(c_to.as_ptr(), parent_fd.as_raw_fd(), c_leaf.as_ptr()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Verifies that `stage` stays under `dest` and no existing component along the chain is a
+    /// symlink (or non-dir intermediate) via dirfd-pinned `openat(..., O_NOFOLLOW)`.
+    #[cfg(test)]
+    pub(super) fn verify_staging_chain_pinned(dest: &Path, stage: &Path) -> io::Result<()> {
+        let (parent_comps, leaf) = split_staging_rel(dest, stage)?;
+        let Some(parent_fd) = open_staging_dir_existing_comps(dest, &parent_comps)? else {
+            return Ok(());
+        };
+        let c_leaf = cstring_from_os(leaf, "filename")?;
+        let flags = sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK | sys::O_CLOEXEC;
+        let fd = unsafe { openat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), flags) };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(());
+            }
+            if err.raw_os_error() == Some(sys::ELOOP) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to traverse or overwrite symlink in staging path",
+                ));
+            }
+            return Err(err);
+        }
+        // SAFETY: `fd` is a newly opened, owned file descriptor returned by `openat`.
+        let _file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        Ok(())
+    }
+
+    /// Atomically renames `from` to `to` without replacing any existing file, directory, or
+    /// symlink (`SYS_renameat2(..., RENAME_NOREPLACE)` on Linux/Android, `renamex_np(...,
+    /// RENAME_EXCL)` on macOS). Never falls back to clobbering `rename`.
+    pub(super) fn rename_no_replace_sync(
+        from: &Path,
+        to: &Path,
+        is_regular: bool,
+    ) -> io::Result<()> {
+        let src = cstring_from_os(from.as_os_str(), "source path")?;
+        let dst = cstring_from_os(to.as_os_str(), "destination path")?;
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let rc = unsafe {
+                syscall(
+                    sys::SYS_RENAMEAT2,
+                    sys::AT_FDCWD as c_long,
+                    src.as_ptr(),
+                    sys::AT_FDCWD as c_long,
+                    dst.as_ptr(),
+                    sys::RENAME_NOREPLACE as c_long,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(code) if code == sys::ENOSYS || code == sys::EOPNOTSUPP
+            ) {
+                return super::rename_noreplace_fallback(from, to, is_regular);
+            }
+            return Err(err);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let rc = unsafe { renamex_np(src.as_ptr(), dst.as_ptr(), sys::RENAME_EXCL) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(code) if code == sys::ENOSYS || code == sys::ENOTSUP
+            ) {
+                return super::rename_noreplace_fallback(from, to, is_regular);
+            }
+            return Err(err);
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+        {
+            let _ = (src, dst);
+            super::rename_noreplace_fallback(from, to, is_regular)
+        }
+    }
+}
+
+/// Strictly non-clobbering fallback when `renameat2(RENAME_NOREPLACE)` / `renamex_np` returns
+/// `ENOSYS | EOPNOTSUPP`: uses atomic `hard_link` + `unlink` for regular files ONLY, and returns
+/// an explicit error for directories rather than ever falling back to clobbering `rename`.
+#[cfg(unix)]
+fn rename_noreplace_fallback(from: &Path, to: &Path, is_regular: bool) -> std::io::Result<()> {
+    if !is_regular {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "atomic non-replacing directory rename is not supported by this filesystem",
+        ));
+    }
+    std::fs::hard_link(from, to)?;
+    if let Err(e) = std::fs::remove_file(from) {
+        let _ = std::fs::remove_file(to);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn rename_no_replace_sync(from: &Path, to: &Path, is_regular: bool) -> std::io::Result<()> {
+    unix_fs::rename_no_replace_sync(from, to, is_regular)
+}
+
+#[cfg(windows)]
+fn rename_no_replace_sync(from: &Path, to: &Path, _is_regular: bool) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let encode = |p: &Path| -> std::io::Result<Vec<u16>> {
+        let mut wide: Vec<u16> = p.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path contains NUL",
+            ));
+        }
+        wide.push(0);
+        Ok(wide)
+    };
+    let src = encode(from)?;
+    let dst = encode(to)?;
+    // dwFlags = 0 (no MOVEFILE_REPLACE_EXISTING): never clobbers an existing file, dir, or reparse.
+    let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Non-replacing rename that retries transient Windows antivirus/indexer locks without ever
+/// falling back to a clobbering rename.
+async fn rename_no_replace_retrying(
+    from: &Path,
+    to: &Path,
+    is_regular: bool,
+) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match rename_no_replace_sync(from, to, is_regular) {
+            Err(e)
+                if cfg!(windows)
+                    && tries < 10
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(32)) =>
+            {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Verifies `stage` stays under `dest` and that no existing path component from `dest` down to
+/// `stage` (inclusive) is a symlink or reparse point, and no intermediate component is a non-dir.
+#[cfg(any(not(unix), test))]
+fn verify_staging_chain_nofollow(dest: &Path, stage: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        unix_fs::verify_staging_chain_pinned(dest, stage)
+    }
+    #[cfg(not(unix))]
+    {
+        let rel = stage.strip_prefix(dest).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "staging path escapes destination root",
+            )
+        })?;
+        let comps: Vec<_> = rel.components().collect();
+        if comps.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "empty staging path",
+            ));
+        }
+        let mut cur = dest.to_path_buf();
+        for (idx, comp) in comps.iter().enumerate() {
+            match comp {
+                std::path::Component::Normal(name) => cur.push(name),
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid staging path component",
+                    ));
+                }
+            }
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if crate::trust::is_symlink_or_reparse_meta(&meta) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "refusing to traverse or overwrite symlink in staging path",
+                        ));
+                    }
+                    if idx + 1 < comps.len() && !meta.is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "staging ancestor is not a directory",
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Creates directories from `dest` down to `dir` one component at a time, refusing to traverse
+/// any pre-existing symlink or reparse point along the way. On Unix, walks with pinned `mkdirat` /
+/// `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+fn create_staging_dirs_nofollow(dest: &Path, dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        unix_fs::create_staging_dirs_pinned(dest, dir).map(|_| ())
+    }
+    #[cfg(not(unix))]
+    {
+        if dir == dest {
+            return Ok(());
+        }
+        let rel = dir.strip_prefix(dest).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "directory escapes destination root",
+            )
+        })?;
+        let mut cur = dest.to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(name) => cur.push(name),
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid directory component",
+                    ));
+                }
+            }
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if crate::trust::is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "refusing to traverse symlink or non-directory in staging tree",
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match std::fs::create_dir(&cur) {
+                        Ok(()) => {}
+                        Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let meta = std::fs::symlink_metadata(&cur)?;
+                            if crate::trust::is_symlink_or_reparse_meta(&meta) || !meta.is_dir() {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    "refusing to traverse symlink created concurrently",
+                                ));
+                            }
+                        }
+                        Err(ce) => return Err(ce),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn open_staging_file_rw_pinned(
+    dest: &Path,
+    stage: &Path,
+    create: bool,
+    read: bool,
+) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        // `open_regular_rw_nofollow` is used on non-Unix targets and unit tests; keep it live for
+        // `-D warnings` without ever falling back to path-based opens on Unix.
+        let _ = crate::trust::open_regular_rw_nofollow
+            as fn(&Path, bool) -> std::io::Result<std::fs::File>;
+        unix_fs::open_staging_file_rw_pinned(dest, stage, create, read)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = read;
+        if create {
+            if let Some(dir) = stage.parent() {
+                create_staging_dirs_nofollow(dest, dir)?;
+            }
+        }
+        verify_staging_chain_nofollow(dest, stage)?;
+        crate::trust::open_regular_rw_nofollow(stage, create)
+    }
+}
+
+fn staged_regular_len_nofollow(dest: &Path, stage: &Path) -> std::io::Result<Option<u64>> {
+    #[cfg(unix)]
+    {
+        unix_fs::staged_regular_len_pinned(dest, stage)
+    }
+    #[cfg(not(unix))]
+    {
+        verify_staging_chain_nofollow(dest, stage)?;
+        match std::fs::symlink_metadata(stage) {
+            Ok(m) if !crate::trust::is_symlink_or_reparse_meta(&m) && m.is_file() => {
+                Ok(Some(m.len()))
+            }
+            Ok(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "staging target is not a regular file",
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn unlink_staging_file_pinned(dest: &Path, stage: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        unix_fs::unlink_staging_file_pinned(dest, stage)
+    }
+    #[cfg(not(unix))]
+    {
+        verify_staging_chain_nofollow(dest, stage)?;
+        std::fs::remove_file(stage)
+    }
+}
+
+/// Commits a staged top-level file or folder to a free name inside `dest` atomically without
+/// clobbering any existing file, directory, or dangling symlink (`SYS_renameat2(...,
+/// RENAME_NOREPLACE)` on Linux, `renamex_np(..., RENAME_EXCL)` on macOS, `MoveFileExW(..., 0)` on
+/// Windows — zero silent clobber fallback).
+async fn commit_staged_no_replace(
+    dest: &Path,
+    stage: &Path,
+    base_name: &str,
+) -> std::io::Result<PathBuf> {
+    let meta = std::fs::symlink_metadata(stage)?;
+    if crate::trust::is_symlink_or_reparse_meta(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to commit symlink at staging root",
+        ));
+    }
+    let is_regular = meta.is_file();
+    let (mut candidate_name, mut next_n) = next_free_name(dest, base_name);
+    for _ in 0..10_000u32 {
+        let to = dest.join(&candidate_name);
+        match rename_no_replace_retrying(stage, &to, is_regular).await {
+            Ok(()) => {
+                let _ = crate::trust::sync_parent_dir(&to);
+                return Ok(to);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                candidate_name = numbered(base_name, next_n);
+                next_n = next_n.saturating_add(1);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate free destination name",
+    ))
+}
+
 /// Where each item goes under `dest`, each name as this platform can store it ([`proto::local_name`]). A top-level name that is
 /// already taken there (by a finished file or folder, not by an unfinished `.ferrying`) gets " (2)", " (3)"... before its extension, and
 /// so does an item whose path differs from an earlier one only in letter case (they would be one file on NTFS and APFS).
@@ -748,12 +1639,16 @@ pub fn targets(dest: &Path, items: &[Item]) -> Vec<PathBuf> {
     items
         .iter()
         .map(|i| {
-            let parts: Vec<String> = proto::safe_parts(&i.path)
+            let parts: Vec<String> = safe_offer_parts(&i.path)
                 .unwrap_or_default()
                 .into_iter()
-                .map(proto::local_name)
+                .map(safe_local_name)
                 .collect();
-            let top = parts.first().cloned().unwrap_or_default();
+            let top = parts
+                .first()
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "_".to_string());
             let top_new = renamed
                 .entry(top.to_lowercase())
                 .or_insert_with(|| free_name(dest, &top))
@@ -771,7 +1666,7 @@ pub fn targets(dest: &Path, items: &[Item]) -> Vec<PathBuf> {
                 let parent = p.parent().map(Path::to_path_buf).unwrap_or_default();
                 for n in 2.. {
                     let candidate = parent.join(numbered(&name, n));
-                    if (parts.len() > 1 || !candidate.exists())
+                    if (parts.len() > 1 || std::fs::symlink_metadata(&candidate).is_err())
                         && taken.insert(candidate.to_string_lossy().to_lowercase())
                     {
                         p = candidate;
@@ -792,66 +1687,83 @@ fn numbered(name: &str, n: u32) -> String {
     format!("{stem} ({n}){ext}")
 }
 
-fn free_name(dest: &Path, name: &str) -> String {
-    if !dest.join(name).exists() {
-        return name.to_string();
+fn next_free_name(dest: &Path, name: &str) -> (String, u32) {
+    if std::fs::symlink_metadata(dest.join(name)).is_err() {
+        return (name.to_string(), 2);
     }
-    (2..)
-        .map(|n| numbered(name, n))
-        .find(|n| !dest.join(n).exists())
-        .unwrap_or_else(|| name.to_string())
+    for n in 2..u32::MAX {
+        let cand = numbered(name, n);
+        if std::fs::symlink_metadata(dest.join(&cand)).is_err() {
+            return (cand, n.saturating_add(1));
+        }
+    }
+    (name.to_string(), 2)
 }
 
-/// A received file keeps the sender's modification time and, on Unix, its permission bits. Failures are only logged.
-fn keep_attributes(target: &Path, item: &Item) {
-    if let Some(ms) = item.mtime
-        && let Ok(f) = std::fs::OpenOptions::new().write(true).open(target)
-    {
+fn free_name(dest: &Path, name: &str) -> String {
+    next_free_name(dest, name).0
+}
+
+fn apply_attributes(file: &std::fs::File, target: &Path, item: &Item) {
+    if let Some(ms) = item.mtime {
         let when = std::time::UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64);
-        if let Err(e) = f.set_modified(when) {
+        if let Err(e) = file.set_modified(when) {
             log::info!("nearby: cannot set the time of {}: {e}", target.display());
         }
     }
     #[cfg(unix)]
     if let Some(mode) = item.mode {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode & 0o7777));
+        // Strip SUID/SGID/sticky bits (0o7000) so a network peer can never plant privileged files.
+        let safe_mode = mode & 0o0777;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(safe_mode));
     }
+}
+
+/// A received file keeps the sender's modification time and, on Unix, its safe permission bits
+/// (SUID/SGID/sticky stripped, opened strictly via pinned dirfd `O_NOFOLLOW | O_NONBLOCK`).
+fn keep_attributes_pinned(dest: &Path, stage: &Path, item: &Item) {
+    let Ok(file) = open_staging_file_rw_pinned(dest, stage, false, true) else {
+        return;
+    };
+    apply_attributes(&file, stage, item);
+}
+
+#[cfg(test)]
+fn keep_attributes(target: &Path, item: &Item) {
+    let Ok(file) = crate::trust::open_regular_rw_nofollow(target, false) else {
+        return;
+    };
+    apply_attributes(&file, target, item);
 }
 
 /// Makes a received symbolic link, when its target stays inside the item it came with (a bundle's own links do); one that points
 /// elsewhere, or absolutely, is left out. On Windows links are left out (making one needs a privilege most users don't have).
-fn make_link(target: &Path, to: &str, rel: &str, links: &std::collections::HashSet<&str>) {
+fn make_link(
+    dest: &Path,
+    target: &Path,
+    to: &str,
+    rel: &str,
+    links: &std::collections::HashSet<&str>,
+) {
     if !link_stays_inside_of(rel, to, links) {
         log::warn!("nearby: the link {rel} -> {to} points outside what was sent; left out");
         return;
     }
     #[cfg(unix)]
     {
-        // (and on the disk: none of the folders the link is made in may be a link already, or it would be made wherever that
-        // one points; `link_stays_inside_of` refuses that by the paths, this is the same rule against what is really there)
-        let folders = rel.split('/').count().saturating_sub(1);
-        if target
-            .ancestors()
-            .skip(1)
-            .take(folders)
-            .any(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_symlink()))
-        {
-            log::warn!("nearby: the link {rel} would be made through another link; left out");
-            return;
-        }
-        if let Some(dir) = target.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Err(e) = std::os::unix::fs::symlink(to, target) {
+        if let Err(e) = unix_fs::symlink_staging_pinned(dest, target, to) {
             log::warn!("nearby: cannot make the link {}: {e}", target.display());
         }
     }
     #[cfg(not(unix))]
-    log::info!(
-        "nearby: the link {rel} -> {to} was left out (links are not made on this platform); target {}",
-        target.display()
-    );
+    {
+        let _ = dest;
+        log::info!(
+            "nearby: the link {rel} -> {to} was left out (links are not made on this platform); target {}",
+            target.display()
+        );
+    }
 }
 
 /// Whether a link at `rel` (a path of the offer) pointing at `to` lands inside the top-level item it came with. A link sent on its
@@ -868,22 +1780,37 @@ pub fn link_stays_inside(rel: &str, to: &str) -> bool {
 /// The link's own place counts the same way: a link whose folder runs through another link of the transfer would be made
 /// wherever that one points, and its target followed from there (a private security report; macOS only).
 pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashSet<&str>) -> bool {
-    if to.is_empty() || to.starts_with('/') || to.contains([':', '\\']) {
+    use unicode_normalization::UnicodeNormalization as _;
+    if to.is_empty()
+        || to.starts_with('/')
+        || to.contains([':', '\\'])
+        || to.chars().any(|c| c.is_control() || c == '\x7f')
+    {
         return false;
     }
-    let mut at: Vec<&str> = rel.split('/').collect();
+    let Some(rel_parts) = safe_offer_parts(rel) else {
+        return false;
+    };
+    let mut at: Vec<String> = rel_parts
+        .into_iter()
+        .map(|s| s.nfc().collect::<String>())
+        .collect();
     at.pop();
     if at.is_empty() {
         return false;
     }
-    let is_link = |path: &str| {
-        let path = path.to_lowercase();
-        links.iter().any(|l| l.to_lowercase() == path)
-    };
+    // Pre-normalize link paths to NFC + lowercase to defeat macOS APFS/HFS+ NFC/NFD & case mismatch.
+    let norm_links: std::collections::HashSet<String> = links
+        .iter()
+        .map(|l| l.nfc().collect::<String>().to_lowercase())
+        .collect();
+    let is_link = |path: &str| norm_links.contains(&path.nfc().collect::<String>().to_lowercase());
     if (1..=at.len()).any(|n| is_link(&at[..n].join("/"))) {
         return false;
     }
-    let parts: Vec<&str> = to
+    let to_nfc: String = to.nfc().collect();
+    let trailing_slash = to_nfc.ends_with('/');
+    let parts: Vec<&str> = to_nfc
         .split('/')
         .filter(|p| !p.is_empty() && *p != ".")
         .collect();
@@ -896,12 +1823,11 @@ pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashS
                 at.pop();
             }
             p => {
-                at.push(p);
-                // (a link on the way, not the last part: what lies after it is not where the text says;
-                // case-insensitive match for APFS/HFS+ on macOS)
-                if i + 1 < parts.len() {
-                    let joined = at.join("/").to_lowercase();
-                    if links.iter().any(|l| l.to_lowercase() == joined) {
+                at.push(p.to_string());
+                // A link on the way (or at the end with a trailing `/` forcing directory deref):
+                // what lies after it is not where the lexical path says.
+                if i + 1 < parts.len() || trailing_slash {
+                    if is_link(&at.join("/")) {
                         return false;
                     }
                 }
@@ -936,20 +1862,6 @@ fn top_of(dest: &Path, target: &Path) -> PathBuf {
     {
         Some(top) => dest.join(top),
         None => target.to_path_buf(),
-    }
-}
-
-/// A rename that tries again for a moment: on Windows a virus scanner or the indexer may still hold a just-written file.
-async fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut tries = 0;
-    loop {
-        match tokio::fs::rename(from, to).await {
-            Err(e) if tries < 10 && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                tries += 1;
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            r => return r,
-        }
     }
 }
 
@@ -1030,7 +1942,7 @@ async fn speed_client(
         .ok_or_else(|| anyhow!("the device showed no certificate"))?;
     let id = crate::identity::id_of(&fp);
     anyhow::ensure!(
-        peer_id.is_empty() || id == peer_id,
+        peer_id.is_empty() || crate::trust::ct_eq_bytes(id.as_bytes(), peer_id.as_bytes()),
         "another device answered at that address"
     );
     let (mut send, mut recv) = conn.open_bi().await?;
@@ -1213,7 +2125,7 @@ pub async fn pair_with(
         let conn = connect(&inner, &addrs, &peer_id).await?;
         let fp = crate::tls::peer_fingerprint(&conn).ok_or_else(|| anyhow!("no certificate"))?;
         anyhow::ensure!(
-            crate::identity::id_of(&fp) == peer_id,
+            crate::trust::ct_eq_bytes(crate::identity::id_of(&fp).as_bytes(), peer_id.as_bytes()),
             "another device answered at that address"
         );
         let (mut send, mut recv) = conn.open_bi().await?;
@@ -1416,5 +2328,313 @@ mod tests {
             !link_stays_inside_of("Top/X/L1/l2/l3", "a", &chain),
             "case-variant, deeper"
         );
+    }
+
+    #[test]
+    fn adversarial_offer_paths_and_symlink_escapes_rejected() {
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../escape",
+            "a/../../escape",
+            "a/./b",
+            "a//b",
+            r"..\escape",
+            r"a\..\b",
+            "C:evil.txt",
+            "a/file:ads",
+            "a\0b",
+            "a/\x7fb",
+            "evil.ferrying",
+            "evil.ferrying/x",
+        ] {
+            assert_eq!(safe_offer_parts(bad), None, "must reject {bad:?}");
+        }
+
+        // Symlink confinement adversarial cases:
+        // 1. Malformed `rel` containing `..` must never inflate depth `at.len()`.
+        assert!(!link_stays_inside("App.app/a/b/../../x", "../../../etc/passwd"));
+        assert!(!link_stays_inside("App.app/./x", "y"));
+        // 2. Control characters / NUL in target `to` must be rejected.
+        assert!(!link_stays_inside("App.app/x", "a\0/../../etc/passwd"));
+        assert!(!link_stays_inside("App.app/x", "a\nb"));
+        // 3. Unicode NFC vs NFD mismatch must not bypass intermediate link check (APFS/HFS+).
+        let nfc_links: std::collections::HashSet<&str> =
+            ["App.app/caf\u{00e9}"].into_iter().collect();
+        assert!(
+            !link_stays_inside_of("App.app/x", "cafe\u{0301}/../../etc/passwd", &nfc_links),
+            "NFD spelling of NFC link must still be caught"
+        );
+        // 4. Trailing slash forcing directory dereference through a link.
+        let links: std::collections::HashSet<&str> = ["App.app/a/l"].into_iter().collect();
+        assert!(!link_stays_inside_of("App.app/x", "a/l/", &links));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn adversarial_staging_symlink_escape_dangling_clobber_suid_and_fifo() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+
+        // 1. Pre-existing symlink inside `<folder>.ferrying` must be refused by staging helpers.
+        let stage_top = dir.path().join("Bundle.ferrying");
+        std::fs::create_dir(&stage_top).unwrap();
+        std::os::unix::fs::symlink(outside.path(), stage_top.join("sub")).unwrap();
+        let evil_stage = stage_top.join("sub").join("pwn.txt");
+        assert!(verify_staging_chain_nofollow(dir.path(), &evil_stage).is_err());
+        assert!(create_staging_dirs_nofollow(dir.path(), &stage_top.join("sub")).is_err());
+
+        // 2. Dangling symlink at destination must NOT be clobbered by free_name / commit_staged_no_replace.
+        let dangling = dir.path().join("report.txt");
+        std::os::unix::fs::symlink(outside.path().join("nonexistent_target"), &dangling).unwrap();
+        assert_eq!(free_name(dir.path(), "report.txt"), "report (2).txt");
+
+        let staged_file = dir.path().join("report.txt.ferrying");
+        std::fs::write(&staged_file, b"payload").unwrap();
+        let committed = commit_staged_no_replace(dir.path(), &staged_file, "report.txt")
+            .await
+            .unwrap();
+        assert_eq!(committed, dir.path().join("report (2).txt"));
+        assert!(
+            std::fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dangling symlink must not be clobbered"
+        );
+        assert!(!outside.path().join("nonexistent_target").exists());
+
+        // 3. keep_attributes must strip SUID/SGID/sticky bits (0o6755 -> 0o0755) and refuse symlinks.
+        let regular = dir.path().join("bin.sh");
+        std::fs::write(&regular, b"#!/bin/sh\n").unwrap();
+        let suid_item = Item {
+            path: "bin.sh".into(),
+            mode: Some(0o6755),
+            ..Default::default()
+        };
+        keep_attributes(&regular, &suid_item);
+        let actual_mode = std::fs::symlink_metadata(&regular)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(actual_mode, 0o0755, "SUID/SGID/sticky bits must be stripped");
+
+        let sym_target = dir.path().join("sym_to_victim");
+        std::os::unix::fs::symlink(&victim, &sym_target).unwrap();
+        let before_mode = std::fs::symlink_metadata(&victim)
+            .unwrap()
+            .permissions()
+            .mode();
+        keep_attributes(
+            &sym_target,
+            &Item {
+                path: "sym".into(),
+                mode: Some(0o0777),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&victim)
+                .unwrap()
+                .permissions()
+                .mode(),
+            before_mode,
+            "keep_attributes must never chmod through a symlink"
+        );
+
+        // 4. collect() must skip FIFOs so a transfer never blocks on a named pipe.
+        let fifo_dir = dir.path().join("with_fifo");
+        std::fs::create_dir(&fifo_dir).unwrap();
+        std::fs::write(fifo_dir.join("ok.txt"), b"hi").unwrap();
+        let fifo = fifo_dir.join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (collected_items, _) = collect(&[fifo_dir]).unwrap();
+        assert_eq!(collected_items.len(), 1);
+        assert_eq!(collected_items[0].path, "with_fifo/ok.txt");
+    }
+
+    #[test]
+    fn adversarial_ferrying_case_trailing_dot_space_and_windows_device_space_bypasses() {
+        for bypass in [
+            "docs.FERRYING",
+            "docs.FERRYING/evil.txt",
+            "docs.Ferrying/sub/evil.txt",
+            "docs.ferrying.",
+            "docs.ferrying./evil.txt",
+            "docs.ferrying /evil.txt",
+            "docs.FERRYING. . /evil.txt",
+            "docs.ferrying.../evil.txt",
+        ] {
+            assert_eq!(
+                safe_offer_parts(bypass),
+                None,
+                "safe_offer_parts must reject .ferrying collision variant {bypass:?}"
+            );
+        }
+        assert!(safe_offer_parts("docs.ferrying.txt").is_some());
+        assert!(safe_offer_parts("docs/inner.ferrying").is_some());
+
+        // Windows reserved device names with trailing spaces before `.` must be neutralized by
+        // both `proto::local_name_windows` and `safe_local_name_with`.
+        for evil in [
+            "CON .txt",
+            "NUL .bin",
+            "AUX .txt",
+            "PRN .doc",
+            "COM0 .log",
+            "COM1 .log",
+            "COM9 .dat",
+            "LPT0 .dat",
+            "LPT9 .dat",
+            "CONIN$ .txt",
+            "CONOUT$ .bin",
+            "COM¹ .txt",
+            "COM² .txt",
+            "COM³ .txt",
+            "LPT¹ .dat",
+            "LPT² .dat",
+            "LPT³ .dat",
+        ] {
+            let from_proto = safe_local_name_with(proto::local_name_windows(evil), true);
+            assert!(
+                from_proto.starts_with('_'),
+                "safe_local_name(proto::local_name_windows({evil:?})) must prefix '_', got {from_proto:?}"
+            );
+            // Even if passed directly without proto pre-sanitization, safe_local_name_with catches it.
+            let direct = safe_local_name_with(evil.to_string(), true);
+            assert!(
+                direct.starts_with('_'),
+                "safe_local_name_with({evil:?}, true) must prefix '_', got {direct:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn adversarial_dirfd_pinned_staging_and_atomic_directory_noreplace_commit() {
+        use std::ffi::OsStr;
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        // 1. Intermediate-dir symlink swap TOCTOU defeated by dirfd pinning:
+        //    pin `Bundle.ferrying/sub`, then swap `sub` -> symlink to `outside`, then open leaf
+        //    through the pinned dirfd. Bytes MUST stay inside the original dir inode, never `outside`.
+        let sub_dir = dir.path().join("Bundle.ferrying").join("sub");
+        let parent_fd = unix_fs::create_staging_dirs_pinned(dir.path(), &sub_dir).unwrap();
+
+        let sub_moved = dir.path().join("Bundle.ferrying").join("sub_orig");
+        std::fs::rename(&sub_dir, &sub_moved).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &sub_dir).unwrap();
+
+        let mut pinned_file =
+            unix_fs::open_regular_in_dirfd(&parent_fd, OsStr::new("pwn.txt"), true, false).unwrap();
+        pinned_file.write_all(b"confined").unwrap();
+        drop(pinned_file);
+
+        assert!(
+            !outside.path().join("pwn.txt").exists(),
+            "swapping intermediate dir to symlink must NEVER escape dest"
+        );
+        assert_eq!(std::fs::read(sub_moved.join("pwn.txt")).unwrap(), b"confined");
+        let mode = std::fs::symlink_metadata(sub_moved.join("pwn.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "newly staged files must be created with 0o600");
+
+        // Fresh pinned open through the now-symlinked `sub` must fail closed.
+        let err = open_staging_file_rw_pinned(dir.path(), &sub_dir.join("pwn2.txt"), true, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!outside.path().join("pwn2.txt").exists());
+
+        // Leaf FIFO and leaf symlink must both be rejected without blocking or following.
+        let leaf_fifo = dir.path().join("fifo.ferrying");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&leaf_fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(open_staging_file_rw_pinned(dir.path(), &leaf_fifo, true, false).is_err());
+        assert!(open_staging_file_rw_pinned(dir.path(), &leaf_fifo, true, true).is_err());
+
+        let leaf_sym = dir.path().join("sym.ferrying");
+        std::os::unix::fs::symlink(outside.path().join("escape.txt"), &leaf_sym).unwrap();
+        let sym_err =
+            open_staging_file_rw_pinned(dir.path(), &leaf_sym, true, false).unwrap_err();
+        assert_eq!(sym_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!outside.path().join("escape.txt").exists());
+
+        // 2. Atomic directory commit with RENAME_NOREPLACE (even against an EMPTY existing dir,
+        //    which plain rename(2) would silently clobber!) and dangling symlinks.
+        let empty_existing_dir = dir.path().join("Docs");
+        std::fs::create_dir(&empty_existing_dir).unwrap();
+        let staged_dir = dir.path().join("Docs.ferrying");
+        std::fs::create_dir(&staged_dir).unwrap();
+        std::fs::write(staged_dir.join("new.txt"), b"incoming").unwrap();
+
+        let direct_err = rename_no_replace_sync(&staged_dir, &empty_existing_dir, false)
+            .unwrap_err();
+        assert_eq!(
+            direct_err.kind(),
+            std::io::ErrorKind::AlreadyExists,
+            "renameat2(RENAME_NOREPLACE) must refuse overwriting even an empty directory"
+        );
+        assert!(
+            std::fs::read_dir(&empty_existing_dir)
+                .unwrap()
+                .next()
+                .is_none(),
+            "existing empty directory must remain untouched"
+        );
+
+        let committed_dir = commit_staged_no_replace(dir.path(), &staged_dir, "Docs")
+            .await
+            .unwrap();
+        assert_eq!(committed_dir, dir.path().join("Docs (2)"));
+        assert_eq!(std::fs::read(committed_dir.join("new.txt")).unwrap(), b"incoming");
+        assert!(empty_existing_dir.is_dir());
+
+        // 3. Fallback path (used on ENOSYS | EOPNOTSUPP): MUST error explicitly for directories
+        //    (zero clobber fallback!) and use atomic hard_link + unlink for regular files only.
+        let fb_dir_src = dir.path().join("FallbackDir.ferrying");
+        let fb_dir_dst = dir.path().join("FallbackDir");
+        std::fs::create_dir(&fb_dir_src).unwrap();
+        let fb_dir_err = rename_noreplace_fallback(&fb_dir_src, &fb_dir_dst, false).unwrap_err();
+        assert_eq!(fb_dir_err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(fb_dir_src.is_dir() && !fb_dir_dst.exists());
+
+        let fb_file_src = dir.path().join("fb.txt.ferrying");
+        let fb_file_existing = dir.path().join("fb_existing.txt");
+        let fb_file_free = dir.path().join("fb_free.txt");
+        std::fs::write(&fb_file_src, b"fb-data").unwrap();
+        std::fs::write(&fb_file_existing, b"keep-me").unwrap();
+        assert_eq!(
+            rename_noreplace_fallback(&fb_file_src, &fb_file_existing, true)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&fb_file_existing).unwrap(), b"keep-me");
+        rename_noreplace_fallback(&fb_file_src, &fb_file_free, true).unwrap();
+        assert!(!fb_file_src.exists());
+        assert_eq!(std::fs::read(&fb_file_free).unwrap(), b"fb-data");
     }
 }

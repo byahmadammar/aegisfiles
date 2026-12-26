@@ -7,6 +7,8 @@
 //! Afterwards ONLY what this run put in the bin is removed from it for good: the bin's `$I` files are read and an item goes only
 //! when its original path is inside that test folder. Nothing else in the bin is touched.
 
+#[cfg(windows)]
+mod win_example {
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -72,7 +74,7 @@ fn clean(root: &Path) -> usize {
     items.len()
 }
 
-fn main() {
+pub(super) fn main() {
     let n: usize = std::env::args()
         .nth(1)
         .and_then(|s| s.parse().ok())
@@ -117,3 +119,12 @@ fn main() {
     println!("this run's items removed from the bin: {}", clean(&root));
     let _ = std::fs::remove_dir_all(&root);
 }
+}
+
+#[cfg(windows)]
+fn main() {
+    win_example::main()
+}
+
+#[cfg(not(windows))]
+fn main() {}

@@ -62,27 +62,79 @@ pub fn dir() -> Option<PathBuf> {
     crate::settings::app_dir().map(|d| d.join("themes"))
 }
 
+const MAX_THEME_TOML_BYTES: u64 = 1024 * 1024;
+
+fn is_reserved_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn is_plain_dir_nofollow(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        && !rf_core::sec::is_symlink_or_reparse(path).unwrap_or(true)
+}
+
+fn is_plain_file_nofollow(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        && !rf_core::sec::is_symlink_or_reparse(path).unwrap_or(true)
+}
+
 /// The theme folders there, by name.
 pub fn list() -> Vec<String> {
     let Some(d) = dir() else { return Vec::new() };
+    if !is_plain_dir_nofollow(&d) {
+        return Vec::new();
+    }
     let mut v: Vec<String> = std::fs::read_dir(d)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| is_plain_dir_nofollow(&e.path()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| is_safe_theme_name(name))
         .collect();
     v.sort_by_key(|s| s.to_lowercase());
     v
 }
 
-/// Rejects UNC/SMB paths, URLs, separators, drive prefixes, and traversal tokens in theme names.
+/// Rejects UNC/SMB paths, URLs, separators, drive prefixes, NUL/control characters,
+/// reserved Windows device names, trailing dots/spaces, and traversal tokens in theme names.
 pub fn is_safe_theme_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     !name.is_empty()
+        && name.len() <= 128
+        && name == name.trim()
         && name != "."
         && name != ".."
-        && !name.contains(['/', '\\', ':'])
+        && !name.contains("..")
+        && !name.ends_with('.')
+        && !name.contains(['/', '\\', ':', '\0'])
+        && !name.chars().any(|c| c.is_control())
+        && !is_reserved_windows_name(name)
         && !lower.starts_with("file://")
         && !lower.starts_with(r"\\?\unc\")
 }
@@ -101,7 +153,9 @@ pub fn set(name: &str) {
     let theme = one_name
         .then(|| {
             dir()
+                .filter(|d| is_plain_dir_nofollow(d))
                 .map(|d| d.join(name))
+                .filter(|p| is_plain_dir_nofollow(p))
                 .filter(|p| rf_win::drives::validate_local_disk_path(&p.to_string_lossy()).is_ok())
                 .map(|p| load(&p, name))
         })
@@ -116,18 +170,25 @@ fn current() -> Option<Arc<Theme>> {
     CURRENT.read().ok()?.clone()
 }
 
-/// Reads a theme folder. Colours that cannot be read are left out and logged.
+/// Reads a theme folder safely without following symlinks/reparse points or blocking on FIFOs.
+/// Colours that cannot be read are left out and logged.
 pub fn load(folder: &Path, name: &str) -> Theme {
     let mut t = Theme {
         name: name.to_string(),
         ..Default::default()
     };
+    if !is_plain_dir_nofollow(folder) {
+        log::warn!("theme {name}: theme folder is missing, not a directory, or a symlink/reparse point; skipped");
+        return t;
+    }
     let file = folder.join("theme.toml");
-    if file.exists() && rf_win::drives::validate_local_disk_path(&file.to_string_lossy()).is_err() {
+    if std::fs::symlink_metadata(&file).is_ok()
+        && rf_win::drives::validate_local_disk_path(&file.to_string_lossy()).is_err()
+    {
         log::warn!("theme {name}: theme.toml failed local-disk validation; skipped");
         return t;
     }
-    match std::fs::read(&file) {
+    match rf_core::sec::read_regular_to_vec_nofollow(&file, Some(MAX_THEME_TOML_BYTES)) {
         Ok(bytes) => match toml_text(&bytes) {
             Some(text) => match parse_colors(&text) {
                 Ok((dark, light)) => (t.dark, t.light) = (dark, light),
@@ -142,14 +203,25 @@ pub fn load(folder: &Path, name: &str) -> Theme {
         Err(e) => log::warn!("theme {name}: theme.toml: {e}"),
     }
     let icons_dir = folder.join("icons");
-    if icons_dir.exists()
-        && rf_win::drives::validate_local_disk_path(&icons_dir.to_string_lossy()).is_err()
-    {
-        log::warn!("theme {name}: icons directory failed local-disk validation; skipped");
-        return t;
+    match std::fs::symlink_metadata(&icons_dir) {
+        Ok(_) => {
+            if !is_plain_dir_nofollow(&icons_dir) {
+                log::warn!("theme {name}: icons directory is a symlink/reparse point or not a directory; skipped");
+                return t;
+            }
+            if rf_win::drives::validate_local_disk_path(&icons_dir.to_string_lossy()).is_err() {
+                log::warn!("theme {name}: icons directory failed local-disk validation; skipped");
+                return t;
+            }
+        }
+        Err(_) => return t,
     }
     for e in std::fs::read_dir(icons_dir).into_iter().flatten().flatten() {
         let p = e.path();
+        if !is_plain_file_nofollow(&p) {
+            log::warn!("theme {name}: skipping symlink/non-regular icon '{}'", p.display());
+            continue;
+        }
         if rf_win::drives::validate_local_disk_path(&p.to_string_lossy()).is_err() {
             log::warn!("theme {name}: skipping non-local icon '{}'", p.display());
             continue;
@@ -405,8 +477,68 @@ accent = \"#4CC3FF\"
             "file://host/t",
             "C:\\theme",
             "a/b",
+            "CON",
+            "NUL.toml",
+            "com1",
+            "theme\0bad",
+            "theme\nbad",
+            " theme",
+            "theme ",
+            "theme.",
+            "a..b",
         ] {
             assert!(!is_safe_theme_name(bad), "must reject theme name {bad:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redteam_theme_load_refuses_symlinks_and_fifos() {
+        let base = std::env::temp_dir().join(format!("rf-theme-redteam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        let theme_dir = base.join("mytheme");
+        let icons_dir = theme_dir.join("icons");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&icons_dir).unwrap();
+
+        let outside_toml = outside.join("theme.toml");
+        std::fs::write(&outside_toml, "[dark]\naccent = \"#4CC3FF\"\n").unwrap();
+        let outside_icon = outside.join("pdf.svg");
+        std::fs::write(&outside_icon, b"<svg/>").unwrap();
+
+        // Symlinked theme.toml and symlinked icon must both be ignored.
+        std::os::unix::fs::symlink(&outside_toml, theme_dir.join("theme.toml")).unwrap();
+        std::os::unix::fs::symlink(&outside_icon, icons_dir.join("pdf.svg")).unwrap();
+        let loaded = load(&theme_dir, "mytheme");
+        assert!(loaded.dark.is_empty(), "must not follow symlinked theme.toml");
+        assert!(loaded.icons.is_empty(), "must not accept symlinked icon");
+
+        // Symlinked icons directory must be refused.
+        std::fs::remove_dir_all(&icons_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, &icons_dir).unwrap();
+        let loaded2 = load(&theme_dir, "mytheme");
+        assert!(loaded2.icons.is_empty(), "must not follow symlinked icons/");
+
+        // Symlinked theme folder itself must be refused.
+        let sym_folder = base.join("sym-theme");
+        std::os::unix::fs::symlink(&outside, &sym_folder).unwrap();
+        let loaded3 = load(&sym_folder, "sym-theme");
+        assert!(loaded3.dark.is_empty(), "must not follow symlinked theme folder");
+
+        // FIFO at theme.toml must not block.
+        std::fs::remove_file(theme_dir.join("theme.toml")).unwrap();
+        let fifo = theme_dir.join("theme.toml");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let loaded4 = load(&theme_dir, "mytheme");
+        assert!(loaded4.dark.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
