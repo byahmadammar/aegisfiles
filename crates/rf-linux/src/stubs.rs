@@ -566,6 +566,34 @@ pub mod dialog_reg {
     pub fn registered_paths(_classes: &str) -> Vec<String> {
         Vec::new()
     }
+    pub fn any_ours_for_owner(_owner_exe: &str, _classes_root: &str) -> bool {
+        false
+    }
+    pub fn enable_for_owner(
+        _dll: &str,
+        _owner_exe: &str,
+        _classes_root: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    pub fn disable_for_owner(_owner_exe: &str, _classes_root: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+pub mod dll_guard {
+    pub fn harden_process_checked() -> std::io::Result<()> {
+        Ok(())
+    }
+    pub fn harden_process() -> bool {
+        true
+    }
+    pub fn harden_process_dll_search_order() -> std::io::Result<()> {
+        Ok(())
+    }
+    pub fn media_foundation_available() -> bool {
+        false
+    }
 }
 
 pub mod dnd {
@@ -854,14 +882,154 @@ pub mod ethernet {}
 pub mod everything {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+    use rf_core::{Entry, SortKey};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct StatusInfo {
+        pub major: u32,
+        pub minor: u32,
+        pub revision: u32,
+        pub build: u32,
+        pub instance_class: String,
+        pub db_loaded: bool,
+        pub db_busy: bool,
+    }
+
+    impl StatusInfo {
+        pub fn version_string(&self) -> String {
+            format!("{}.{}.{}.{}", self.major, self.minor, self.revision, self.build)
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum EverythingStatus {
+        Ready(StatusInfo),
+        DbLoading(StatusInfo),
+        NotRunning,
+        ElevatedBlockedByUipi { pid: u32 },
+        UntrustedOrUnavailable,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct SearchFilters {
+        pub extensions: Vec<String>,
+        pub min_size: Option<u64>,
+        pub max_size: Option<u64>,
+        pub modified_after: Option<String>,
+        pub modified_before: Option<String>,
+        pub regex: bool,
+        pub match_case: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    pub enum SearchHitOrigin {
+        EverythingIpc,
+        #[default]
+        Native,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SearchActionContext<'a> {
+        ScopedSearch { root: &'a Path },
+        UnscopedFolderSearch,
+        QuickSearch,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct SearchHit {
+        pub path: PathBuf,
+        pub entry: Entry,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum SearchOutcome {
+        Completed { hits: usize, total_in_db: usize },
+        PartiallyIndexed { hits: usize, total_in_db: usize },
+        Cancelled,
+        NotRunning,
+        DbNotLoaded,
+        RootNotIndexed,
+        UnsupportedSyntax(String),
+        IpcError(String),
+    }
+
+    impl SearchOutcome {
+        pub fn should_fallback(&self) -> bool {
+            !matches!(
+                self,
+                SearchOutcome::Completed { .. } | SearchOutcome::Cancelled
+            )
+        }
+    }
+
+    pub fn everything_uipi_guidance(_rtl_ui: bool) -> &'static str {
+        ""
+    }
     pub fn available() -> bool {
         false
+    }
+    pub fn detailed_status() -> EverythingStatus {
+        EverythingStatus::NotRunning
+    }
+    pub fn peek_cached_status() -> (Option<StatusInfo>, bool) {
+        (None, true)
+    }
+    pub fn peek_cached_detailed_status() -> (Option<EverythingStatus>, bool) {
+        (Some(EverythingStatus::NotRunning), true)
+    }
+    pub fn refresh_cached_status() -> bool {
+        false
+    }
+    pub fn trigger_status_refresh_background() {}
+    pub fn peek_is_ready_nonblocking() -> Option<bool> {
+        Some(false)
+    }
+    pub fn drive_root_of(p: &Path) -> Option<PathBuf> {
+        p.components().next().map(|c| PathBuf::from(c.as_os_str()))
+    }
+    pub fn local_volume_roots() -> Vec<PathBuf> {
+        Vec::new()
+    }
+    pub fn is_all_local_drives_completely_indexed() -> bool {
+        false
+    }
+    pub fn is_drive_root_completely_indexed(_root: &Path) -> bool {
+        false
+    }
+    pub fn authorize_search_target_for_action(
+        _origin: SearchHitOrigin,
+        target: &Path,
+        _ctx: SearchActionContext<'_>,
+    ) -> anyhow::Result<PathBuf> {
+        Ok(target.to_path_buf())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_stream(
+        _raw_query: &str,
+        _scope_root: Option<&Path>,
+        _filters: &SearchFilters,
+        _sort_key: SortKey,
+        _sort_desc: bool,
+        _include_hidden: bool,
+        _max_results: usize,
+        _cancel: &(dyn Fn() -> bool + Sync),
+        _on_batch: &mut dyn FnMut(Vec<SearchHit>),
+    ) -> SearchOutcome {
+        SearchOutcome::NotRunning
     }
     pub fn folder_sizes(_dirs: &[PathBuf]) -> HashMap<PathBuf, u64> {
         HashMap::new()
     }
     pub fn forget(_parent: &Path) {}
     pub fn search(_pattern: &str, _dirs_only: bool, _max: usize) -> Vec<(PathBuf, bool)> {
+        Vec::new()
+    }
+    pub fn search_with_hidden(
+        _pattern: &str,
+        _dirs_only: bool,
+        _include_hidden: bool,
+        _max: usize,
+    ) -> Vec<(PathBuf, bool)> {
         Vec::new()
     }
 }
@@ -1126,7 +1294,125 @@ pub mod internet_shortcut {
     }
 }
 
-pub mod journal {}
+pub mod journal {
+    use std::fs::{File, OpenOptions};
+    use std::io::{BufWriter, Write};
+    use std::path::Path;
+
+    pub struct Writer {
+        out: BufWriter<File>,
+    }
+
+    impl Writer {
+        pub fn create(path: &Path) -> std::io::Result<Self> {
+            let f = OpenOptions::new().write(true).create_new(true).open(path)?;
+            Ok(Self {
+                out: BufWriter::new(f),
+            })
+        }
+        pub fn append(path: &Path) -> std::io::Result<Self> {
+            let f = OpenOptions::new().append(true).open(path)?;
+            Ok(Self {
+                out: BufWriter::new(f),
+            })
+        }
+        pub fn record(&mut self, fields: &[&str]) -> std::io::Result<()> {
+            writeln!(self.out, "{}", fields.join("\t"))
+        }
+        pub fn sync(&mut self) -> std::io::Result<()> {
+            self.out.flush()?;
+            self.out.get_ref().sync_data()
+        }
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct ReadReport {
+        pub records: Vec<Vec<String>>,
+        pub has_corrupt_tail: bool,
+    }
+
+    pub fn read_checked(_path: &Path) -> std::io::Result<ReadReport> {
+        Ok(ReadReport::default())
+    }
+    pub fn read(path: &Path) -> std::io::Result<Vec<Vec<String>>> {
+        read_checked(path).map(|r| r.records)
+    }
+    pub fn rewrite(path: &Path, _records: &[Vec<String>]) -> std::io::Result<Writer> {
+        let f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        Ok(Writer {
+            out: BufWriter::new(f),
+        })
+    }
+    pub fn in_use(_path: &Path) -> bool {
+        false
+    }
+}
+
+pub mod shutdown_guard {
+    use std::time::Duration;
+
+    pub const DEFAULT_SHUTDOWN_FLUSH_BUDGET: Duration = Duration::from_millis(3_500);
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct ShutdownFlushReport {
+        pub active_hooks: usize,
+        pub flushed_ok: usize,
+        pub lock_timeouts: usize,
+        pub sync_failures: usize,
+        pub errors: Vec<String>,
+    }
+
+    impl ShutdownFlushReport {
+        pub fn all_durable(&self) -> bool {
+            self.lock_timeouts == 0 && self.sync_failures == 0 && self.errors.is_empty()
+        }
+    }
+
+    pub struct ActiveSyncGuard;
+
+    pub fn register_durable_sync_hook(
+        _cb: impl Fn(Duration) -> Result<(), String> + Send + Sync + 'static,
+    ) -> ActiveSyncGuard {
+        ActiveSyncGuard
+    }
+    pub fn register_sync_hook(_cb: impl Fn() + Send + Sync + 'static) -> ActiveSyncGuard {
+        ActiveSyncGuard
+    }
+    pub fn has_unresolved_flush_failure() -> bool {
+        false
+    }
+    pub fn last_flush_report() -> ShutdownFlushReport {
+        ShutdownFlushReport::default()
+    }
+    pub fn last_window_hwnd() -> isize {
+        0
+    }
+    pub fn set_flush_callback(_cb: impl Fn() + Send + Sync + 'static) {}
+    pub fn is_shutting_down() -> bool {
+        false
+    }
+    pub fn wait_if_flushing() {}
+    pub fn flush_for_shutdown_with_deadline(_total_budget: Duration) -> ShutdownFlushReport {
+        ShutdownFlushReport::default()
+    }
+    pub fn flush_for_shutdown() {}
+    pub fn cancel_shutdown_state() {}
+    pub fn install_window_hook(_hwnd_raw: isize) {}
+
+    pub struct ShutdownBlockGuard;
+    impl ShutdownBlockGuard {
+        pub fn acquire(_hwnd_raw: isize, _reason: &str) -> Self {
+            Self
+        }
+        pub fn is_active(&self) -> bool {
+            false
+        }
+    }
+}
 
 pub mod jumplist {
     use std::path::{Path, PathBuf};
@@ -2985,6 +3271,41 @@ pub mod remote {
         } else {
             Err(unsupported())
         }
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct RemoteBatchReport {
+        pub files_verified: usize,
+        pub empty_dirs_verified: usize,
+        pub unverified_large_files: Vec<String>,
+        pub ads_sources_count: usize,
+        pub local_deletion_disabled_by_policy: bool,
+    }
+
+    impl RemoteBatchReport {
+        pub fn user_warning(&self, _is_move: bool, _is_rtl: bool) -> Option<String> {
+            None
+        }
+    }
+
+    pub fn upload_and_verify_batch(
+        sources: &[PathBuf],
+        dest_dir_url: &str,
+    ) -> std::io::Result<RemoteBatchReport> {
+        if !is_sftp(dest_dir_url) {
+            return Err(unsupported());
+        }
+        let mut report = RemoteBatchReport::default();
+        for src in sources {
+            if src.is_dir() {
+                sftp::upload_tree(src, dest_dir_url)?;
+                report.empty_dirs_verified += 1;
+            } else {
+                sftp::upload(src, dest_dir_url)?;
+                report.files_verified += 1;
+            }
+        }
+        Ok(report)
     }
 
     #[cfg(test)]

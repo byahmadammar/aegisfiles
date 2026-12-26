@@ -562,6 +562,7 @@ pub mod installer {
     use gpui_kit::*;
     pub const APP_ID: &str = "com.rustyfiles.linux";
     pub const CE_APP_VERSION: &str = "1.3.2";
+    pub const CE_RELEASES_PAGE_URL: &str = "https://github.com/byahmadammar/aegisfiles/releases";
     pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
     pub const DONATE: &str = "https://www.buymeacoffee.com/ozerguzel";
     pub const IMPORTANT_MARK: &str = "<!-- rustyfiles: important -->";
@@ -613,6 +614,7 @@ pub mod installer {
     pub async fn redraw_while_busy(_cx: &mut AsyncApp) {}
     pub fn spawn_checks(_cx: &mut App, _on_change: impl Fn(&mut App) + 'static) {}
     pub fn check(_download: bool) {}
+    pub fn run_manual_release_check() {}
     pub fn download_available() {}
     pub fn restart_to_update() {}
     pub fn restart_to_update_saving(_cx: &mut App) {}

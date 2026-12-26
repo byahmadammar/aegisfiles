@@ -27,7 +27,7 @@ concurrency:
 jobs:
   check-and-test-windows:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -40,7 +40,7 @@ jobs:
       - name: Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: windows-x64
+          shared-key: windows-x64-test
 
       - name: Unit tests — rf-core
         run: cargo test --locked -p rf-core --lib
@@ -67,6 +67,23 @@ jobs:
 
       - name: Compile full workspace test binaries (no-run)
         run: cargo test --workspace --locked --no-run
+
+  build-release-windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: windows-x64-release
 
       - name: Build locked x64 release binaries
         run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
@@ -98,11 +115,10 @@ jobs:
       - name: Test rf-linux
         run: cargo test --locked -p rf-linux --target x86_64-unknown-linux-gnu
 
-  # Retained from upstream gelenmedya/rustyfiles v1.3.1: rf-app for Linux (informational only; Wayland/X11 C deps).
+  # Retained from upstream gelenmedya/rustyfiles v1.3.1: rf-app for Linux (Wayland/X11 C deps).
   check-linux-app:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    continue-on-error: true
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 

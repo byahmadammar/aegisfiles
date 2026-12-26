@@ -1133,6 +1133,11 @@ pub mod dialogs {
     pub fn set_sign_in_task(_exe: &Path, _on: bool) -> std::io::Result<()> {
         Ok(())
     }
+    pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    pub const RUN_VALUE: &str = "RustyFilesCE";
+    pub fn confirm_warning_default_no(_title: &str, _body: &str) -> bool {
+        false
+    }
     pub fn set_start_with_windows_as(
         _name: &str,
         _exe: &Path,
@@ -1140,6 +1145,15 @@ pub mod dialogs {
         _on: bool,
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+    pub fn set_run_value_in_for_exe(
+        _run_key_path: &str,
+        _name: &str,
+        _exe: &Path,
+        _args: &[&str],
+        _on: bool,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
     }
 }
 
@@ -1398,6 +1412,17 @@ pub mod drives {
     pub fn label_and_fs_of(_root: &Path) -> Option<(String, String)> {
         None
     }
+    pub fn validate_local_disk_path(raw: &str) -> Result<PathBuf, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("path is empty".into());
+        }
+        let p = PathBuf::from(trimmed);
+        if !p.is_absolute() {
+            return Err(format!("path is not absolute: {trimmed}"));
+        }
+        Ok(p)
+    }
 }
 
 pub mod editors {
@@ -1539,18 +1564,74 @@ pub mod fastcopy {
         pub dest: PathBuf,
         pub files: usize,
         pub done: usize,
+        pub corrupt_or_incomplete: bool,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct DiscardOutcome {
+        pub already_gone: bool,
+        pub rolled_back: usize,
+        pub committed_via_rc: usize,
+        pub cleaned_partials: usize,
+        pub pruned_stage_dirs: usize,
+        pub has_corrupt_tail: bool,
+        pub missing_uncommitted_aside: Vec<PathBuf>,
+        pub preserved_conflicts: Vec<(PathBuf, PathBuf)>,
+        pub errors: Vec<String>,
+        pub journal_removed: bool,
     }
 
     pub fn on_wsl(_p: &Path) -> bool {
         false
     }
     pub fn set_journal_dir(_dir: PathBuf) {}
+    pub fn set_recovery_dirs(_primary: PathBuf, _legacy: Vec<PathBuf>) {}
+    pub fn journal_dir() -> Option<PathBuf> {
+        None
+    }
+    pub fn unresolved_recovery_count_strict(_dir: &Path) -> Result<usize, String> {
+        Ok(0)
+    }
+    pub fn total_unresolved_recovery_count_strict() -> Result<usize, String> {
+        Ok(0)
+    }
     pub fn interrupted() -> Vec<Interrupted> {
         Vec::new()
     }
     pub fn discard(_journal: &Path) {}
+    pub fn discard_safely(_journal: &Path) -> DiscardOutcome {
+        DiscardOutcome {
+            already_gone: true,
+            ..DiscardOutcome::default()
+        }
+    }
     pub fn resume(_journal: &Path, _tracker: Arc<Tracker>) -> anyhow::Result<bool> {
         Ok(false)
+    }
+    pub fn same_volume_paths(_a: &Path, _b: &Path) -> bool {
+        true
+    }
+    pub fn non_clobbering_tracker(main: &Arc<Tracker>) -> Arc<Tracker> {
+        let mut t = Tracker::new(Box::new(|_, _, _| {}), main.cancel.clone());
+        t.bytes = main.bytes.clone();
+        t.paused = main.paused.clone();
+        Arc::new(t)
+    }
+    pub fn finalize_undo_group(
+        _expected: &[(PathBuf, PathBuf)],
+        _pairs: &mut Vec<(PathBuf, PathBuf)>,
+        _transfer_res: &anyhow::Result<bool>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    pub fn transfer_with_volume_classifier(
+        kind: Transfer,
+        sources: &[PathBuf],
+        dest_dir: &Path,
+        tracker: Arc<Tracker>,
+        _is_same_vol: impl Fn(&Path, &Path) -> bool,
+    ) -> anyhow::Result<bool> {
+        crate::ops::transfer(kind, sources, dest_dir, &tracker)
     }
     pub fn set_disk_overrides(_list: Vec<(String, DiskKind)>) {}
     pub fn kind_for(_p: &Path) -> DiskKind {
@@ -1597,9 +1678,22 @@ pub mod fastcopy {
 
 pub mod fastdelete {
     use crate::fileops::Tracker;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
+    pub fn dir_identity(p: &Path) -> std::io::Result<(u32, u32, u32)> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(p)?;
+        if !m.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a directory",
+            ));
+        }
+        let dev = m.dev();
+        let ino = m.ino();
+        Ok(((dev ^ (dev >> 32)) as u32, (ino >> 32) as u32, ino as u32))
+    }
     pub fn delete_permanent(
         paths: &[PathBuf],
         tracker: Arc<Tracker>,
@@ -1626,6 +1720,34 @@ pub mod fastrecycle {
     use crate::fileops::Tracker;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct VerifiedCopyFileSpec {
+        pub dst: PathBuf,
+        pub volume_serial: u32,
+        pub file_index_high: u32,
+        pub file_index_low: u32,
+        pub byte_len: u64,
+        pub mtime_100ns: u64,
+        pub sha256: [u8; 32],
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum VerifiedRecycleOutcome {
+        Recycled {
+            original: PathBuf,
+            bin_path: PathBuf,
+        },
+        NotFound,
+        PreservedConflict {
+            path: PathBuf,
+            reason: String,
+        },
+        FailedNoFallback {
+            path: PathBuf,
+            reason: String,
+        },
+    }
 
     pub fn info_bytes(_size: u64, _deleted: u64, _original: &str) -> Vec<u8> {
         Vec::new()
@@ -2169,6 +2291,9 @@ pub mod fileops {
                 _ => crate::fastcopy::Verify::Off,
             }
         }
+        pub fn take_committed_copy_artifacts(&self) -> Vec<CommittedCopyArtifact> {
+            Vec::new()
+        }
         pub fn new(
             on_progress: Box<dyn Fn(u32, u32, Option<String>) + Send + Sync>,
             cancel: Arc<AtomicBool>,
@@ -2200,11 +2325,44 @@ pub mod fileops {
     pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<bool> {
         crate::ops::transfer(kind, sources, dest_dir, &quiet())
     }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum CommittedCopyArtifact {
+        File {
+            op_id: u64,
+            src: PathBuf,
+            dst: PathBuf,
+            volume_serial: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+            byte_len: u64,
+            mtime_100ns: u64,
+            sha256: Option<[u8; 32]>,
+            existed_before: bool,
+            overwrote_existing: bool,
+        },
+        CreatedDir {
+            op_id: u64,
+            dst: PathBuf,
+            volume_serial: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        },
+    }
+
     pub fn transfer_tracked(
         kind: Transfer,
         sources: &[PathBuf],
         dest_dir: &Path,
         tracker: Arc<Tracker>,
+    ) -> anyhow::Result<bool> {
+        crate::ops::transfer(kind, sources, dest_dir, &tracker)
+    }
+    pub fn transfer_tracked_opts(
+        kind: Transfer,
+        sources: &[PathBuf],
+        dest_dir: &Path,
+        tracker: Arc<Tracker>,
+        _rename_on_collision: bool,
     ) -> anyhow::Result<bool> {
         crate::ops::transfer(kind, sources, dest_dir, &tracker)
     }
@@ -6721,6 +6879,9 @@ pub mod single_instance {
         false
     }
     pub fn elevated_copy_runs() -> bool {
+        false
+    }
+    pub fn is_instance_running(_app: &str) -> bool {
         false
     }
     pub fn notice(_title: &str, _text: &str) {}
