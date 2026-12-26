@@ -931,7 +931,7 @@ fn fetch(conn: &Handle, path: &str, is_dir: bool, local: &Path, depth: u32) -> s
             conn,
             &join(path, &e.name),
             e.is_dir(),
-            &local.join(&e.name),
+            &local.join(&*e.name),
             depth + 1,
         )?;
     }
