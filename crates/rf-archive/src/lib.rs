@@ -8714,6 +8714,113 @@ mod tests {
             "unexpected error for encrypted rar4 fixture: {err:?}"
         );
     }
+
+    #[test]
+    fn tar_small_file_honors_taken_as_rename() {
+        let root = tmp("tar-taken-as");
+        let src = root.join("src");
+        let dest = root.join("dest");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(src.join("note.txt"), b"from-tar").unwrap();
+
+        let archive = root.join("bundle.tar");
+        compress(
+            &[src.join("note.txt")],
+            &archive,
+            Format::Tar,
+            0,
+            &mut |_| {},
+            &|| false,
+        )
+        .unwrap();
+
+        fs::write(dest.join("note.txt"), b"keep-existing").unwrap();
+        let mut opts = Options::default();
+        opts.taken.insert(
+            PathBuf::from("note.txt"),
+            Taken::As("renamed-note.txt".into()),
+        );
+        extract_with(&archive, &dest, &opts, &mut |_| {}, &|| false).unwrap();
+
+        assert_eq!(fs::read(dest.join("note.txt")).unwrap(), b"keep-existing");
+        assert_eq!(
+            fs::read(dest.join("renamed-note.txt")).unwrap(),
+            b"from-tar"
+        );
+        assert!(!dest.join("note (2).txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compress_with_preserves_raced_destination_and_cleans_part() {
+        let root = tmp("compress-race");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"alpha-payload").unwrap();
+
+        let target = root.join("out.zip");
+        let mut raced = false;
+        let stats = compress_with(
+            &[src.join("a.txt")],
+            &target,
+            Format::Zip,
+            1,
+            &CompressOptions::default(),
+            &mut |_| {
+                if !raced {
+                    raced = true;
+                    // Simulate another process creating `out.zip` while compression is in flight.
+                    fs::write(&target, b"PREEXISTING-SENTINEL").unwrap();
+                }
+            },
+            &|| false,
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"PREEXISTING-SENTINEL");
+        assert_ne!(stats.path, target);
+        assert!(stats.path.exists());
+        assert!(!root.join("out.zip.part").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_rewrite_preserves_unrelated_part_file_and_updates_archive() {
+        let root = tmp("edit-part");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"one").unwrap();
+        fs::write(src.join("b.txt"), b"two").unwrap();
+
+        let archive = root.join("work.zip");
+        compress(
+            &[src.join("a.txt"), src.join("b.txt")],
+            &archive,
+            Format::Zip,
+            1,
+            &mut |_| {},
+            &|| false,
+        )
+        .unwrap();
+
+        let unrelated_part = root.join("work.zip.part");
+        fs::write(&unrelated_part, b"keep-me").unwrap();
+
+        edit::delete(
+            &archive,
+            &["a.txt".into()],
+            &Options::default(),
+            &mut |_| {},
+            &|| false,
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(&unrelated_part).unwrap(), b"keep-me");
+        let names: Vec<String> = list(&archive).unwrap().into_iter().map(|e| e.path).collect();
+        assert_eq!(names, ["b.txt"]);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]

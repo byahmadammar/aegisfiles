@@ -348,28 +348,76 @@ pub struct TrustedDevice {
 pub struct TrustStore {
     path: PathBuf,
     devices: Vec<TrustedDevice>,
+    blocked: Option<String>,
 }
 
 impl TrustStore {
     pub fn load(dir: &Path) -> TrustStore {
         let path = dir.join(FILE);
-        let devices = open_regular_read_nofollow(&path)
-            .and_then(|file| {
-                let mut buf = Vec::new();
-                file.take(MAX_TRUST_STORE_BYTES.saturating_add(1))
-                    .read_to_end(&mut buf)?;
-                if buf.len() as u64 > MAX_TRUST_STORE_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "trust store exceeds maximum size",
-                    ));
+        match read_trust_store_bytes(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(devices) => TrustStore {
+                    path,
+                    devices,
+                    blocked: None,
+                },
+                Err(e) => match backup_corrupt_trust_file(&path) {
+                    Ok(aside) => {
+                        log::warn!(
+                            "nearby: corrupt {} moved aside to {}: {e}",
+                            path.display(),
+                            aside.display()
+                        );
+                        TrustStore {
+                            path,
+                            devices: Vec::new(),
+                            blocked: None,
+                        }
+                    }
+                    Err(backup_err) => {
+                        log::warn!(
+                            "nearby: corrupt {} could not be backed up ({backup_err}); writes blocked",
+                            path.display()
+                        );
+                        TrustStore {
+                            path,
+                            devices: Vec::new(),
+                            blocked: Some(format!(
+                                "corrupt trusted devices file could not be backed up: {backup_err}"
+                            )),
+                        }
+                    }
+                },
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => TrustStore {
+                path,
+                devices: Vec::new(),
+                blocked: None,
+            },
+            Err(e)
+                if e.kind() == io::ErrorKind::InvalidInput
+                    || is_symlink_or_reparse_path(&path) =>
+            {
+                // Keep the existing fail-closed load: never follow a symlink/FIFO, and let save
+                // refuse to clobber it. Pairings stay on disk untouched.
+                TrustStore {
+                    path,
+                    devices: Vec::new(),
+                    blocked: None,
                 }
-                Ok(buf)
-            })
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        TrustStore { path, devices }
+            }
+            Err(e) => {
+                log::warn!(
+                    "nearby: cannot read {} ({e}); writes blocked to preserve existing pairings",
+                    path.display()
+                );
+                TrustStore {
+                    path,
+                    devices: Vec::new(),
+                    blocked: Some(format!("cannot read trusted devices file: {e}")),
+                }
+            }
+        }
     }
 
     pub fn devices(&self) -> &[TrustedDevice] {
@@ -401,6 +449,7 @@ impl TrustStore {
 
     /// Adds (or renames) a device and writes the file.
     pub fn add(&mut self, device: TrustedDevice) -> std::io::Result<()> {
+        self.ensure_writable()?;
         self.devices
             .retain(|d| !ct_eq_fingerprint(&d.fingerprint, &device.fingerprint));
         self.devices.push(device);
@@ -409,6 +458,7 @@ impl TrustStore {
 
     /// Keeps the speed seen with a trusted device. Nothing for a device that is not trusted.
     pub fn set_speed(&mut self, id: &str, bps: u64, measured: bool) -> std::io::Result<()> {
+        self.ensure_writable()?;
         let Some(d) = self.devices.iter_mut().find(|d| d.id == id) else {
             return Ok(());
         };
@@ -419,6 +469,7 @@ impl TrustStore {
 
     /// Forgets a device by id. False when it was not there.
     pub fn remove(&mut self, id: &str) -> std::io::Result<bool> {
+        self.ensure_writable()?;
         let before = self.devices.len();
         self.devices.retain(|d| d.id != id);
         if self.devices.len() == before {
@@ -427,10 +478,72 @@ impl TrustStore {
         self.save().map(|_| true)
     }
 
+    fn ensure_writable(&self) -> std::io::Result<()> {
+        if let Some(reason) = &self.blocked {
+            return Err(std::io::Error::other(reason.clone()));
+        }
+        Ok(())
+    }
+
     fn save(&self) -> std::io::Result<()> {
+        self.ensure_writable()?;
         let bytes = serde_json::to_vec_pretty(&self.devices).map_err(io::Error::other)?;
         atomic_write_bytes_nofollow_private(&self.path, &bytes)
     }
+}
+
+fn read_trust_store_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let file = open_regular_read_nofollow(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_TRUST_STORE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_TRUST_STORE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trust store exceeds maximum size",
+        ));
+    }
+    Ok(buf)
+}
+
+fn is_symlink_or_reparse_path(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| is_symlink_or_reparse_meta(&meta))
+        .unwrap_or(false)
+}
+
+fn backup_corrupt_trust_file(path: &Path) -> io::Result<PathBuf> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from(FILE));
+    for attempt in 0..1024u32 {
+        let mut name = base.clone();
+        if attempt == 0 {
+            name.push(format!(".corrupt-{ms}-{}-{seq}", std::process::id()));
+        } else {
+            name.push(format!(
+                ".corrupt-{ms}-{}-{seq}-{attempt}",
+                std::process::id()
+            ));
+        }
+        let dest = path.with_file_name(name);
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            continue;
+        }
+        std::fs::rename(path, &dest)?;
+        return Ok(dest);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique corrupt trust backup path",
+    ))
 }
 
 #[cfg(test)]
@@ -562,5 +675,64 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn corrupt_trust_file_is_backed_up_before_new_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(&path, "{corrupt-trusted-json").unwrap();
+        let mut s = TrustStore::load(dir.path());
+        assert!(s.devices().is_empty());
+        assert!(!path.exists());
+        let backups: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("trusted.json.corrupt-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&backups[0]).unwrap(),
+            "{corrupt-trusted-json"
+        );
+        s.add(TrustedDevice {
+            id: "b2".into(),
+            name: "Laptop".into(),
+            fingerprint: "ee".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(TrustStore::load(dir.path()).trusts("ee"));
+        assert!(backups[0].exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_trust_file_blocks_saving() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            r#"[{"id":"a1","name":"Desk","fingerprint":"ff"}]"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut s = TrustStore::load(dir.path());
+        assert!(s.devices().is_empty());
+        let err = s.add(TrustedDevice {
+            id: "b2".into(),
+            name: "Other".into(),
+            fingerprint: "ee".into(),
+            ..Default::default()
+        });
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(err.is_err());
+        assert!(TrustStore::load(dir.path()).trusts("ff"));
     }
 }

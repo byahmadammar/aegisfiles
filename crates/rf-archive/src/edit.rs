@@ -396,8 +396,10 @@ fn ensure_editable(archive: &Path) -> Result<()> {
 }
 
 fn part_path(archive: &Path) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut s = archive.to_path_buf().into_os_string();
-    s.push(".part");
+    s.push(format!(".{}.{seq}.part", std::process::id()));
     PathBuf::from(s)
 }
 
@@ -427,7 +429,6 @@ fn rewrite(
 ) -> Result<Info> {
     let kind = kind_of(archive).context(crate::tr::tr("Desteklenmeyen arşiv türü"))?;
     let part = part_path(archive);
-    let _ = fs::remove_file(&part); // stale leftover of a crashed edit
     let new_total: u64 = items.iter().map(|i| i.size).sum();
     let mut ctx = CompressCtx {
         progress,
@@ -462,7 +463,12 @@ fn rewrite(
             })
         }
         Ok(n) => {
-            if let Err(e) = fs::rename(&part, archive) {
+            let commit = fs::OpenOptions::new()
+                .write(true)
+                .open(&part)
+                .and_then(|f| f.sync_all())
+                .and_then(|()| fs::rename(&part, archive));
+            if let Err(e) = commit {
                 let _ = fs::remove_file(&part);
                 return Err(anyhow::Error::new(e).context(
                     crate::tr::tr("Arşiv güncellenemedi: {path}")

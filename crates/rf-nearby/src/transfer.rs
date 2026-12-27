@@ -208,7 +208,7 @@ async fn send_inner(
     let started = std::time::Instant::now();
 
     let sem = Arc::new(tokio::sync::Semaphore::new(PARALLEL));
-    let mut tasks = Vec::new();
+    let mut tasks = TaskGroup::new();
     for (index, (item, source)) in items.iter().zip(&sources).enumerate() {
         let Some(source) = source.clone() else {
             continue;
@@ -231,13 +231,13 @@ async fn send_inner(
         .enumerate()
         .filter(|(_, s)| s.is_some())
         .map(|(i, _)| i);
-    for t in tasks {
+    while let Some(t) = tasks.pop_front() {
         let h = t.await??;
         if let Some(i) = file_i.next() {
             hashes[i] = h;
         }
     }
-    ticker.store(true, Ordering::Relaxed);
+    ticker.stop();
     proto::write_frame(&mut ctl_send, &Done { hashes }).await?;
     // (the other side checks every file before it answers: give it time for a big transfer)
     let outcome: Outcome =
@@ -336,13 +336,54 @@ fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize>
     Ok(n)
 }
 
-/// Reports `done / total` to the listener at most ten times a second while the transfer runs; stops once the flag it returns is set.
+/// Stops the progress ticker task automatically when dropped (including on early `?` or cancel).
+struct TickerGuard(Arc<AtomicBool>);
+
+impl TickerGuard {
+    fn stop(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for TickerGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Aborts all remaining spawned tasks when dropped so an error or cancellation never leaves
+/// detached file-writer tasks mutating `.ferrying` staging files in the background.
+struct TaskGroup<T>(std::collections::VecDeque<tokio::task::JoinHandle<T>>);
+
+impl<T> TaskGroup<T> {
+    fn new() -> Self {
+        Self(std::collections::VecDeque::new())
+    }
+
+    fn push(&mut self, handle: tokio::task::JoinHandle<T>) {
+        self.0.push_back(handle);
+    }
+
+    fn pop_front(&mut self) -> Option<tokio::task::JoinHandle<T>> {
+        self.0.pop_front()
+    }
+}
+
+impl<T> Drop for TaskGroup<T> {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+/// Reports `done / total` to the listener at most ten times a second while the transfer runs; stops once the guard is stopped or dropped.
 fn progress_ticker(
     inner: Arc<Inner>,
     tid: u64,
     done: Arc<AtomicU64>,
     total: u64,
-) -> Arc<AtomicBool> {
+) -> TickerGuard {
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     tokio::spawn(async move {
@@ -356,7 +397,7 @@ fn progress_ticker(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     });
-    stop
+    TickerGuard(stop)
 }
 
 fn result_of(inner: &Inner, tid: u64, r: anyhow::Result<Vec<String>>) -> TransferResult {
@@ -587,7 +628,7 @@ async fn receive(
     let sizes: Arc<Vec<u64>> = Arc::new(items.iter().map(|i| i.size).collect());
     let is_file: Arc<Vec<bool>> = Arc::new(items.iter().map(Item::is_file).collect());
     let resume = Arc::new(resume);
-    let mut tasks = Vec::new();
+    let mut tasks = TaskGroup::new();
     for _ in 0..files {
         let mut stream = conn.accept_uni().await?;
         let (dest_root, stages, sizes, is_file, resume, done) = (
@@ -666,14 +707,14 @@ async fn receive(
         }));
     }
     let mut got_hashes = std::collections::HashMap::new();
-    for t in tasks {
+    while let Some(t) = tasks.pop_front() {
         let (index, hash) = t.await??;
         anyhow::ensure!(
             got_hashes.insert(index, hash).is_none(),
             "duplicate file index {index}"
         );
     }
-    ticker.store(true, Ordering::Relaxed);
+    ticker.stop();
     let Done { hashes } = proto::read_frame(ctl_recv).await?;
     anyhow::ensure!(hashes.len() == items.len(), "hash count mismatch");
     // every file is checked; a damaged one is thrown away, so the next attempt sends it again instead of going on from its end
@@ -2636,5 +2677,15 @@ mod tests {
         rename_noreplace_fallback(&fb_file_src, &fb_file_free, true).unwrap();
         assert!(!fb_file_src.exists());
         assert_eq!(std::fs::read(&fb_file_free).unwrap(), b"fb-data");
+    }
+
+    #[test]
+    fn ticker_guard_sets_stop_flag_on_drop() {
+        let flag = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = TickerGuard(flag.clone());
+            assert!(!flag.load(Ordering::Relaxed));
+        }
+        assert!(flag.load(Ordering::Relaxed));
     }
 }

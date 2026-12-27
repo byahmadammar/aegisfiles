@@ -73,8 +73,9 @@ pub struct TextFile {
     path: PathBuf,
     /// Read at positions (no shared cursor): the indexer's big reads never hold up a line.
     file: File,
-    /// Lines read lately (a list asks for the same rows every frame while it scrolls).
-    cache: Mutex<std::collections::HashMap<usize, String>>,
+    /// Lines read lately (a list asks for the same rows every frame while it scrolls),
+    /// paired with total cached string bytes so huge lines cannot grow memory without bound.
+    cache: Mutex<(std::collections::HashMap<usize, String>, usize)>,
     enc: &'static Encoding,
     start: u64,
     len: u64,
@@ -83,6 +84,9 @@ pub struct TextFile {
     scanned: AtomicU64,
     done: AtomicBool,
 }
+
+/// Cap cached decoded line text at 16 MiB so 1024 long lines cannot hold ~1 GiB of RAM.
+const MAX_CACHE_BYTES: usize = 16 << 20;
 
 impl TextFile {
     pub fn open(path: &Path) -> std::io::Result<TextFile> {
@@ -94,7 +98,7 @@ impl TextFile {
         Ok(TextFile {
             path: path.to_path_buf(),
             file,
-            cache: Mutex::new(std::collections::HashMap::new()),
+            cache: Mutex::new((std::collections::HashMap::new(), 0)),
             enc,
             start: bom as u64,
             len,
@@ -154,7 +158,13 @@ impl TextFile {
                     let (lo, other) = if le {
                         (pos, i + 1)
                     } else {
-                        (pos - 1, i.wrapping_sub(1))
+                        // CHUNK and UTF-16 BOM are even, so `from` stays 2-byte aligned: a 0x0A
+                        // at `i == 0` is the high byte of U+0Axx, never a UTF-16BE `\n`, and
+                        // subtracting 1 would underflow `pos` or `lo - self.start`.
+                        if i == 0 || pos <= self.start {
+                            continue;
+                        }
+                        (pos - 1, i - 1)
                     };
                     if (lo - self.start) % 2 == 0 && buf.get(other) == Some(&0) {
                         found.push(lo + 2);
@@ -190,7 +200,7 @@ impl TextFile {
 
     /// `i`. satır (satır sonu olmadan); dizinlenmemişse None.
     pub fn line(&self, i: usize) -> Option<String> {
-        if let Some(s) = self.cache.lock().get(&i) {
+        if let Some(s) = self.cache.lock().0.get(&i) {
             return Some(s.clone());
         }
         let (a, b) = {
@@ -207,11 +217,15 @@ impl TextFile {
         read_at(&self.file, &mut buf, a).ok()?;
         let (s, _) = self.enc.decode_without_bom_handling(&buf);
         let line = s.trim_end_matches(['\n', '\r']).to_string();
-        let mut c = self.cache.lock();
-        if c.len() >= 1024 {
-            c.clear();
+        let mut guard = self.cache.lock();
+        if guard.0.len() >= 1024 || guard.1.saturating_add(line.len()) > MAX_CACHE_BYTES {
+            guard.0.clear();
+            guard.1 = 0;
         }
-        c.insert(i, line.clone());
+        if let Some(prev) = guard.0.insert(i, line.clone()) {
+            guard.1 = guard.1.saturating_sub(prev.len());
+        }
+        guard.1 = guard.1.saturating_add(line.len());
         Some(line)
     }
 }
@@ -220,9 +234,14 @@ impl TextFile {
 fn read_at(file: &File, mut buf: &mut [u8], mut pos: u64) -> std::io::Result<()> {
     while !buf.is_empty() {
         #[cfg(windows)]
-        let n = std::os::windows::fs::FileExt::seek_read(file, buf, pos)?;
+        let res = std::os::windows::fs::FileExt::seek_read(file, buf, pos);
         #[cfg(unix)]
-        let n = std::os::unix::fs::FileExt::read_at(file, buf, pos)?;
+        let res = std::os::unix::fs::FileExt::read_at(file, buf, pos);
+        let n = match res {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if n == 0 {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
@@ -290,6 +309,73 @@ mod tests {
         f.index_all();
         assert_eq!(f.line_count(), 3);
         assert_eq!(f.line(2).unwrap(), "üç");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn utf16be_leading_0a_does_not_underflow() {
+        // U+0A05 encodes as 0x0A 0x05 in UTF-16BE, putting 0x0A at byte offset 0 of the chunk.
+        let mut with_bom = vec![0xFE, 0xFF];
+        for u in "\u{0A05}first\nsecond".encode_utf16() {
+            with_bom.extend_from_slice(&u.to_be_bytes());
+        }
+        let path_bom = std::env::temp_dir().join(format!(
+            "rf-textload-be-bom-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path_bom, &with_bom).unwrap();
+        let f = TextFile::open(&path_bom).unwrap();
+        f.index_all();
+        assert_eq!(f.encoding_name(), "UTF-16BE");
+        assert_eq!(f.line_count(), 2);
+        assert_eq!(f.line(0).unwrap(), "\u{0A05}first");
+        assert_eq!(f.line(1).unwrap(), "second");
+        let _ = std::fs::remove_file(&path_bom);
+
+        // BOM-less UTF-16BE: leading 0x0A at file offset 0 (start == 0) must not underflow either.
+        let mut no_bom = Vec::new();
+        for u in "\u{0A05}aaaaaaaaaaaaaaaaaaaa\nsecond".encode_utf16() {
+            no_bom.extend_from_slice(&u.to_be_bytes());
+        }
+        let path_raw = std::env::temp_dir().join(format!(
+            "rf-textload-be-raw-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path_raw, &no_bom).unwrap();
+        let f2 = TextFile::open(&path_raw).unwrap();
+        f2.index_all();
+        assert_eq!(f2.encoding_name(), "UTF-16BE");
+        assert_eq!(f2.line_count(), 2);
+        assert_eq!(f2.line(0).unwrap(), "\u{0A05}aaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(f2.line(1).unwrap(), "second");
+        let _ = std::fs::remove_file(&path_raw);
+    }
+
+    #[test]
+    fn line_cache_stays_bounded_in_bytes() {
+        let path = std::env::temp_dir().join(format!(
+            "rf-textload-cache-cap-{}.txt",
+            std::process::id()
+        ));
+        // 24 lines of 1 MiB each (~24 MiB total, exceeding MAX_CACHE_BYTES = 16 MiB).
+        let big_line = "x".repeat(1 << 20);
+        let mut content = String::with_capacity(24 * ((1 << 20) + 1));
+        for _ in 0..24 {
+            content.push_str(&big_line);
+            content.push('\n');
+        }
+        std::fs::write(&path, content.as_bytes()).unwrap();
+        let f = TextFile::open(&path).unwrap();
+        f.index_all();
+        assert_eq!(f.line_count(), 24);
+        for i in 0..24 {
+            assert_eq!(f.line(i).unwrap().len(), 1 << 20);
+        }
+        let cached_bytes = f.cache.lock().1;
+        assert!(
+            cached_bytes <= MAX_CACHE_BYTES,
+            "cache bytes {cached_bytes} exceeded cap {MAX_CACHE_BYTES}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

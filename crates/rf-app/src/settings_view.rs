@@ -2652,6 +2652,7 @@ fn confirm_privacy_reset(window: &mut Window, cx: &mut App) {
     }
     let execute = |delete_backups: bool, window: &mut Window, cx: &mut App| {
         crate::folder_history::forget(None);
+        crate::quick_search::forget(None);
         crate::settings::update(cx, |s| {
             s.search_history.clear();
             s.recent_hidden.clear();

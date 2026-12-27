@@ -75,7 +75,7 @@ if ($zip) {
 } else {
     if (-not $NoBuild) {
         Push-Location $root
-        cargo build --release -p rf-app -p rf-dialog -p rf-shellguard
+        cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard
         if ($LASTEXITCODE -ne 0) { Pop-Location; throw "The build failed." }
         Pop-Location
     }

@@ -20,11 +20,81 @@ pub struct PrivacyResetOutcome {
 const HISTORY_FILES: &[&str] = &[
     "folder_history.json",
     "foldersizes.bin",
+    "hyperdownload-history.json",
     "hd_history.json",
+    "quicksearch.json",
+    "quicksearch-picks.json",
     "rustyfiles.log",
+    "rustyfiles.log.old",
+    "crash.log",
+    "network-last.txt",
+    "arrivals.json",
+    "dock-recents.json",
 ];
 
 const CACHE_DIRS: &[&str] = &["thumbs", "thumbcache", "cache", "index", "logs"];
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+fn is_reparse_point(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn is_calendar_cache_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "calendar.ics" || (lower.starts_with("calendar-") && lower.ends_with(".ics"))
+}
+
+fn remove_dir_contents_no_reparse(dir: &Path, recovery_dir: &Path, errors: &mut Vec<String>) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut all_removed = true;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p == recovery_dir {
+            all_removed = false;
+            continue;
+        }
+        if is_reparse_point(&p) {
+            errors.push(format!("Refused symlink/reparse point: {}", p.display()));
+            all_removed = false;
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.is_dir() {
+            if remove_dir_contents_no_reparse(&p, recovery_dir, errors) {
+                if let Err(e) = std::fs::remove_dir(&p) {
+                    errors.push(format!("{}: {e}", p.display()));
+                    all_removed = false;
+                }
+            } else {
+                all_removed = false;
+            }
+        } else if let Err(e) = std::fs::remove_file(&p) {
+            errors.push(format!("{}: {e}", p.display()));
+            all_removed = false;
+        }
+    }
+    all_removed
+}
 
 /// Runs a privacy reset strictly inside `app_dir` and `local_dir` (identical in Portable mode).
 /// Unresolved recovery records in `recovery_dir` are NEVER deleted.
@@ -51,13 +121,55 @@ pub fn reset_privacy_dirs_ex(
         }
     }
 
-    for base in [app_dir, local_dir] {
+    // Deduplicate when app_dir == local_dir (Portable Mode) and refuse symlinks/junctions.
+    let mut bases: Vec<&Path> = vec![app_dir];
+    if local_dir != app_dir {
+        bases.push(local_dir);
+    }
+
+    for base in bases {
+        if is_reparse_point(base) {
+            out.errors.push(format!(
+                "Refused symlink/reparse point base directory: {}",
+                base.display()
+            ));
+            continue;
+        }
         for name in HISTORY_FILES {
             let p = base.join(name);
-            if p.is_file() {
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if is_reparse_point(&p) {
+                out.errors.push(format!("Refused symlink/reparse point: {}", p.display()));
+                continue;
+            }
+            if meta.is_file() {
                 match std::fs::remove_file(&p) {
                     Ok(()) => out.cleared_files += 1,
                     Err(e) => out.errors.push(format!("{}: {e}", p.display())),
+                }
+            }
+        }
+        // Clear cached private calendar feeds (`calendar.ics`, `calendar-<hash>.ics`).
+        if let Ok(rd) = std::fs::read_dir(base) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if !is_calendar_cache_name(&name) {
+                    continue;
+                }
+                if is_reparse_point(&p) {
+                    out.errors.push(format!("Refused symlink/reparse point: {}", p.display()));
+                    continue;
+                }
+                if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+                    match std::fs::remove_file(&p) {
+                        Ok(()) => out.cleared_files += 1,
+                        Err(e) => out.errors.push(format!("{}: {e}", p.display())),
+                    }
                 }
             }
         }
@@ -66,10 +178,19 @@ pub fn reset_privacy_dirs_ex(
                 continue;
             }
             let d = base.join(name);
-            if d.is_dir() && d != recovery_dir {
-                match std::fs::remove_dir_all(&d) {
-                    Ok(()) => out.cleared_dirs += 1,
-                    Err(e) => out.errors.push(format!("{}: {e}", d.display())),
+            let Ok(meta) = std::fs::symlink_metadata(&d) else {
+                continue;
+            };
+            if is_reparse_point(&d) {
+                out.errors.push(format!("Refused symlink/reparse point: {}", d.display()));
+                continue;
+            }
+            if meta.is_dir() && d != recovery_dir {
+                if remove_dir_contents_no_reparse(&d, recovery_dir, &mut out.errors) {
+                    match std::fs::remove_dir(&d) {
+                        Ok(()) => out.cleared_dirs += 1,
+                        Err(e) => out.errors.push(format!("{}: {e}", d.display())),
+                    }
                 }
             }
         }
@@ -130,7 +251,11 @@ mod tests {
         std::fs::create_dir_all(&logs).unwrap();
         std::fs::write(root.join("settings.toml"), "theme = \"dark\"\n").unwrap();
         std::fs::write(root.join("folder_history.json"), "[]").unwrap();
+        std::fs::write(root.join("hyperdownload-history.json"), "[]").unwrap();
+        std::fs::write(root.join("quicksearch-picks.json"), "{}").unwrap();
+        std::fs::write(root.join("calendar.ics"), "BEGIN:VCALENDAR\nEND:VCALENDAR\n").unwrap();
         std::fs::write(root.join("rustyfiles.log"), "secret path").unwrap();
+        std::fs::write(root.join("rustyfiles.log.old"), "old log").unwrap();
         std::fs::write(thumbs.join("a.bin"), b"thumb").unwrap();
         std::fs::write(logs.join("old.log"), b"log").unwrap();
         let snap = crate::backups::snapshot_into(&root, &backups, "keep", 5)
@@ -152,7 +277,11 @@ mod tests {
         assert!(jrn.is_file());
         assert!(rnj.is_file());
         assert!(!root.join("folder_history.json").exists());
+        assert!(!root.join("hyperdownload-history.json").exists());
+        assert!(!root.join("quicksearch-picks.json").exists());
+        assert!(!root.join("calendar.ics").exists());
         assert!(!root.join("rustyfiles.log").exists());
+        assert!(!root.join("rustyfiles.log.old").exists());
         assert!(!thumbs.exists());
         assert!(!logs.exists());
 

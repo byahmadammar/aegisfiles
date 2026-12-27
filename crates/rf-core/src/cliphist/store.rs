@@ -66,14 +66,33 @@ impl Kept {
     fn wipe(&mut self) {
         match self {
             Kept::Text(s) => {
-                // Take the buffer out of the String and zero it before it is freed.
+                // Take the buffer out of the String and zero it with volatile writes so
+                // dead-store elimination cannot strip the wipe under release LTO.
                 let mut b = std::mem::take(s).into_bytes();
-                b.fill(0);
+                zero_bytes(&mut b);
             }
-            Kept::Files { paths, .. } => paths.clear(),
-            Kept::Image { png_or_dib, .. } => png_or_dib.fill(0),
+            Kept::Files { paths, .. } => {
+                for p in paths.drain(..) {
+                    let mut raw = p.into_os_string().into_encoded_bytes();
+                    zero_bytes(&mut raw);
+                }
+            }
+            Kept::Image { png_or_dib, .. } => {
+                zero_bytes(png_or_dib);
+                png_or_dib.clear();
+            }
         }
     }
+}
+
+/// Overwrites `buf` with zeros using volatile writes and a compiler fence so the
+/// optimizer cannot remove the wipe immediately before deallocation.
+fn zero_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, mutable reference to an initialized `u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 #[derive(Clone, Debug)]
@@ -225,6 +244,12 @@ impl Store {
 
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.clear(false);
     }
 }
 
@@ -439,5 +464,46 @@ mod tests {
         );
         assert_eq!(s.bytes(), 43);
         assert_eq!(s.get(1).map(|e| e.kept.size()), Some(3));
+    }
+
+    #[test]
+    fn wipe_zeroes_text_image_and_file_paths() {
+        let mut raw = b"SYNTHETIC_CLIPBOARD_SECRET_9999".to_vec();
+        zero_bytes(&mut raw);
+        assert!(raw.iter().all(|&b| b == 0));
+
+        let mut text = Kept::Text("SYNTHETIC_TOKEN_ABC123".into());
+        text.wipe();
+        assert_eq!(text, Kept::Text(String::new()));
+
+        let mut image = Kept::Image {
+            png_or_dib: vec![0xAB; 64],
+            is_png: true,
+        };
+        image.wipe();
+        assert_eq!(
+            image,
+            Kept::Image {
+                png_or_dib: Vec::new(),
+                is_png: true,
+            }
+        );
+
+        let mut files = Kept::Files {
+            paths: vec![PathBuf::from("C:\\Users\\synth_user\\secrets.txt")],
+            move_: false,
+        };
+        files.wipe();
+        assert_eq!(
+            files,
+            Kept::Files {
+                paths: Vec::new(),
+                move_: false,
+            }
+        );
+
+        let mut s = Store::new(Limits::default());
+        s.add(t("SYNTHETIC_DROP_CHECK"), 1);
+        drop(s);
     }
 }
