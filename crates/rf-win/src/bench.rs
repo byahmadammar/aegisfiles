@@ -1097,23 +1097,25 @@ pub fn render_card(
     fonts: &'static [&'static [u8]],
 ) -> anyhow::Result<Picture> {
     use resvg::{tiny_skia, usvg};
-    static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> =
-        std::sync::OnceLock::new();
+    static FONTS: std::sync::OnceLock<usvg::FontdbResolver> = std::sync::OnceLock::new();
     let opt = usvg::Options {
-        fontdb: FONTS
-            .get_or_init(|| {
+        font_family: "Segoe UI".into(),
+        ..Default::default()
+    };
+    let resolvers = usvg::Resolvers {
+        font: FONTS.get_or_init(|| {
+            usvg::FontdbResolver::new(move || {
                 let mut db = usvg::fontdb::Database::new();
                 db.load_system_fonts();
                 for f in fonts {
                     db.load_font_data(f.to_vec());
                 }
-                std::sync::Arc::new(db)
+                db
             })
-            .clone(),
-        font_family: "Segoe UI".into(),
+        }),
         ..Default::default()
     };
-    let tree = usvg::Tree::from_data(svg.as_bytes(), &opt)?;
+    let tree = usvg::Tree::from_data(svg.as_bytes(), &opt, &resolvers)?;
     let size = tree.size();
     let (w, h) = (
         (size.width() * scale).ceil() as u32,

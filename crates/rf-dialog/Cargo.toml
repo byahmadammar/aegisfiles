@@ -16,7 +16,7 @@ serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
-windows-core = "0.101"
+windows-core = "0.62"
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

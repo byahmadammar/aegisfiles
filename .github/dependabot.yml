@@ -21,3 +21,8 @@ updates:
       rust-dependencies:
         patterns:
           - "*"
+    ignore:
+      - dependency-name: "gpui-kit"
+      - dependency-name: "ureq"
+      - dependency-name: "symphonia"
+      - dependency-name: "windows*"

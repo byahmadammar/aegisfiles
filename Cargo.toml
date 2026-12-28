@@ -28,7 +28,7 @@ filmcraft-color = { git = "https://github.com/storytold/filmcraft", rev = "c2f65
 filmcraft-opus = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
 filmcraft-time = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
 # the GPUI kit on the official GPUI (every gpui crate is our fork, rf-gpui, patched in below)
-gpui-kit = "1.0.0"
+gpui-kit = "=1.0.0"
 anyhow = "1"
 thiserror = "2"
 log = "0.4"
@@ -62,7 +62,7 @@ hadris-io = "3.0.0-rc.3"
 hadris-udf = { version = "3.0.0-rc.3", default-features = false, features = ["std", "sync"] }
 hadris-storage = "3.0.0-rc.3"
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
-windows = { version = "0.101", features = [
+windows = { version = "0.62", features = [
     "Data_Pdf",
     # Windows.Media.Ocr: the text in a picture, read on this PC in the user's installed languages (rf-win ocr.rs)
     "Globalization",
@@ -181,9 +181,9 @@ windows = { version = "0.101", features = [
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
 ] }
-windows-core = "0.101"
+windows-core = "0.62"
 # IIterable / IVectorView for the window exclusion list of a capture session (windows-rs 0.62 does not ship them)
-windows-collections = "0.101"
+windows-collections = "0.3"
 
 [profile.dev]
 # Keep debug builds snappy: optimize deps, keep our code debuggable.
