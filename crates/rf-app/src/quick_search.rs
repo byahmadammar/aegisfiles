@@ -593,7 +593,10 @@ pub(crate) fn remember(item: &Item) {
         }
         serde_json::to_vec(m).ok()
     });
-    if let (Some(bytes), Some(path)) = (snapshot, usage_path()) {
+    // Portable Mode privacy: keep Quick Search usage in memory only (matches settings.toml).
+    if rf_win::portable::data_dir().is_none()
+        && let (Some(bytes), Some(path)) = (snapshot, usage_path())
+    {
         std::thread::spawn(move || {
             static WRITE: Mutex<()> = Mutex::new(());
             let _g = WRITE.lock().unwrap();
@@ -777,7 +780,10 @@ pub(crate) fn remember_pick(query: &str, target: &Target) {
             .then(|| serde_json::to_vec(&u.picks).ok())
             .flatten()
     });
-    if let (Some(bytes), Some(path)) = (snapshot, picks_path()) {
+    // Portable Mode privacy: keep typed-query picks in memory only (matches settings.toml).
+    if rf_win::portable::data_dir().is_none()
+        && let (Some(bytes), Some(path)) = (snapshot, picks_path())
+    {
         std::thread::spawn(move || {
             static WRITE: Mutex<()> = Mutex::new(());
             let _g = WRITE.lock().unwrap();
@@ -800,11 +806,19 @@ pub(crate) fn forget(key: Option<&str>) {
             serde_json::to_vec(&u.picks).ok(),
         )
     });
+    let remove_all = key.is_none();
+    if rf_win::portable::data_dir().is_some() && !remove_all {
+        return;
+    }
     for (bytes, path) in [(usage, usage_path()), (picks, picks_path())] {
         if let (Some(bytes), Some(path)) = (bytes, path) {
             std::thread::spawn(move || {
                 static WRITE: Mutex<()> = Mutex::new(());
                 let _g = WRITE.lock().unwrap();
+                if remove_all {
+                    let _ = std::fs::remove_file(&path);
+                    return;
+                }
                 let tmp = path.with_extension(format!("json.{}.forget.tmp", std::process::id()));
                 if std::fs::write(&tmp, bytes).is_ok() {
                     let _ = std::fs::rename(&tmp, &path);

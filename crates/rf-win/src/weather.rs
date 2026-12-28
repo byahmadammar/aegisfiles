@@ -259,8 +259,10 @@ pub fn http_get_limited(url: &str, timeout_ms: u32, max_body: usize) -> anyhow::
         WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
     };
     use windows::core::{PCWSTR, w};
-    let (host, path) =
-        split_https(url).ok_or_else(|| anyhow::anyhow!("not an https URL: {url}"))?;
+    // Never echo the raw URL in the error: callers such as private calendar feeds
+    // log fetch failures and rely on the URL staying out of logs.
+    let (host, path) = split_https(url)
+        .ok_or_else(|| anyhow::anyhow!("not a valid https URL with host and path"))?;
     let (host_w, path_w) = (crate::wide::wide(host), crate::wide::wide(path));
     let started = std::time::Instant::now();
     unsafe {

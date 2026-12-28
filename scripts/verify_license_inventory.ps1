@@ -11,7 +11,8 @@ param(
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path,
     [string]$ReleaseDir = "",
     [string]$CrateArchiveDir = "",
-    [string]$OutJson = ""
+    [string]$OutJson = "",
+    [string]$OutSbom = ""
 )
 
 Set-StrictMode -Version Latest
@@ -48,6 +49,7 @@ foreach ($b in $pkgBlocks) {
 $workspaceMplCrates = New-Object System.Collections.Generic.List[string]
 $win64RuntimeMplCrates = New-Object System.Collections.Generic.List[string]
 $mplLookup = @{}
+$metaPackages = @()
 $sourceMethod = "manifest-fallback"
 
 $cargoExe = (Get-Command cargo -ErrorAction SilentlyContinue)
@@ -66,6 +68,7 @@ if ($cargoExe) {
     $ErrorActionPreference = $prevEap
     if ($metaExit -eq 0 -and $rawMeta) {
         $meta = $rawMeta | ConvertFrom-Json
+        $metaPackages = @($meta.packages)
         $sourceMethod = "cargo-metadata+tree-x86_64-msvc"
         foreach ($pkg in $meta.packages) {
             if ($pkg.license -and ($pkg.license -match 'MPL-2\.0')) {
@@ -149,6 +152,47 @@ if ($ReleaseDir) {
             sha256 = $sha
         }
     }
+}
+
+if ($OutSbom) {
+    if ($metaPackages.Count -eq 0) {
+        throw "Cannot emit CycloneDX SBOM (-OutSbom): cargo metadata --locked --offline produced zero packages"
+    }
+    $cargoTomlRaw = [IO.File]::ReadAllText((Join-Path $RepoRoot "Cargo.toml"), [Text.UTF8Encoding]::new($false))
+    $verMatch = [regex]::Match($cargoTomlRaw, '(?m)^version\s*=\s*"([^"]+)"')
+    $appVersion = if ($verMatch.Success) { $verMatch.Groups[1].Value } else { "0.0.0" }
+    $sbomComponents = @()
+    foreach ($pkg in ($metaPackages | Sort-Object name, version)) {
+        $comp = [ordered]@{
+            type = "library"
+            name = [string]$pkg.name
+            version = [string]$pkg.version
+            purl = "pkg:cargo/$($pkg.name)@$($pkg.version)"
+        }
+        if ($pkg.license) {
+            $comp["licenses"] = @([ordered]@{ expression = [string]$pkg.license })
+        }
+        $sbomComponents += [pscustomobject]$comp
+    }
+    $sbom = [pscustomobject]@{
+        bomFormat = "CycloneDX"
+        specVersion = "1.5"
+        version = 1
+        metadata = [pscustomobject]@{
+            timestamp = (Get-Date).ToUniversalTime().ToString("o")
+            component = [pscustomobject]@{
+                type = "application"
+                name = "aegisfiles"
+                version = $appVersion
+            }
+        }
+        components = $sbomComponents
+    }
+    $sbomParent = Split-Path -Parent $OutSbom
+    if ($sbomParent -and -not (Test-Path -LiteralPath $sbomParent)) {
+        New-Item -ItemType Directory -Path $sbomParent -Force | Out-Null
+    }
+    [IO.File]::WriteAllText($OutSbom, (($sbom | ConvertTo-Json -Depth 6) + "`n"), [Text.UTF8Encoding]::new($false))
 }
 
 $report = [pscustomobject]@{

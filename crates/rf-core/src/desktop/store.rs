@@ -772,4 +772,24 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_corrupt_file_that_cannot_be_backed_up_blocks_saving() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("corrupt-blocked");
+        let path = dir.join("desktop-layout.json");
+        std::fs::write(&path, "{broken-json").unwrap();
+        // Make parent read-only so reading succeeds (corrupt JSON) but renaming aside fails.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (mut s, outcome) = Store::load(&path);
+        // Restore permissions before assertions so cleanup always succeeds.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(outcome, LoadOutcome::Recovered { aside: None, .. }));
+        assert!(matches!(s.blocked(), Some(Blocked::Unreadable(_))));
+        s.set_auto_arrange(true);
+        assert!(matches!(s.save(&path), Err(SaveError::Blocked(_))));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken-json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

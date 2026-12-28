@@ -72,15 +72,7 @@ impl Discovery {
             }
             return Ok(());
         };
-        let mut props = HashMap::new();
-        props.insert("id".to_string(), id.to_string());
-        props.insert("name".to_string(), name.to_string());
-        props.insert("os".to_string(), os.to_string());
-        props.insert("proto".to_string(), crate::proto::PROTOCOL.to_string());
-        props.insert("vis".to_string(), vis.to_string());
-        if let Some(link) = link {
-            props.insert("link".to_string(), link.to_string());
-        }
+        let props = build_txt_props(id, name, os, vis, link);
         let info = ServiceInfo::new(SERVICE, id, &format!("{id}.local."), "", port, props)?
             .enable_addr_auto();
         let full = info.get_fullname().to_string();
@@ -142,6 +134,32 @@ pub fn link_text(kind: LinkKind, mbps: u32) -> Option<String> {
     (mbps > 0).then(|| format!("{k}:{mbps}"))
 }
 
+/// Builds the mDNS TXT record properties for this device's advertisement.
+///
+/// In `"trusted"` mode, `name` (typically the local hostname) and `link` telemetry are
+/// omitted so passive LAN observers do not learn the machine name or link speed; paired
+/// devices resolve the friendly name from their local trust store by device `id`.
+pub(crate) fn build_txt_props(
+    id: &str,
+    name: &str,
+    os: &str,
+    vis: &str,
+    link: Option<&str>,
+) -> HashMap<String, String> {
+    let mut props = HashMap::new();
+    props.insert("id".to_string(), id.to_string());
+    props.insert("os".to_string(), os.to_string());
+    props.insert("proto".to_string(), crate::proto::PROTOCOL.to_string());
+    props.insert("vis".to_string(), vis.to_string());
+    if vis != "trusted" {
+        props.insert("name".to_string(), name.to_string());
+        if let Some(link) = link {
+            props.insert("link".to_string(), link.to_string());
+        }
+    }
+    props
+}
+
 fn parse(info: &ServiceInfo) -> Option<Seen> {
     let get = |k: &str| info.get_property_val_str(k).map(str::to_string);
     let id = get("id")?;
@@ -157,4 +175,40 @@ fn parse(info: &ServiceInfo) -> Option<Seen> {
         port: info.get_port(),
         id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusted_advertisement_omits_name_and_link() {
+        let props = build_txt_props(
+            "synth-device-01",
+            "SYNTH-HOST-PRIVATE",
+            "windows",
+            "trusted",
+            Some("wifi:866"),
+        );
+        assert_eq!(props.get("id").map(String::as_str), Some("synth-device-01"));
+        assert_eq!(props.get("vis").map(String::as_str), Some("trusted"));
+        assert!(!props.contains_key("name"));
+        assert!(!props.contains_key("link"));
+    }
+
+    #[test]
+    fn everyone_advertisement_keeps_name_and_link() {
+        let props = build_txt_props(
+            "synth-device-02",
+            "SYNTH-HOST-PUBLIC",
+            "windows",
+            "everyone",
+            Some("ethernet:1000"),
+        );
+        assert_eq!(
+            props.get("name").map(String::as_str),
+            Some("SYNTH-HOST-PUBLIC")
+        );
+        assert_eq!(props.get("link").map(String::as_str), Some("ethernet:1000"));
+    }
 }

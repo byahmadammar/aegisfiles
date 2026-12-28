@@ -87,18 +87,17 @@ impl RulesFile {
         match serde_json::from_value::<RulesFile>(value) {
             Ok(mut f) => {
                 f.version = VERSION;
-                // ids must be unique and below next_id, whatever the file says
+                // ids must be unique and positive without overflowing u32::MAX if a file has one
                 let mut seen = std::collections::HashSet::new();
                 let mut next = f.next_id.max(1);
                 for r in &mut f.rules {
                     if r.id == 0 || !seen.insert(r.id) {
-                        r.id = next;
-                        next += 1;
+                        r.id = next_free_id(next, &seen);
                         seen.insert(r.id);
                     }
-                    next = next.max(r.id + 1);
+                    next = next.max(r.id.saturating_add(1));
                 }
-                f.next_id = next;
+                f.next_id = next.max(1);
                 LoadOutcome::Loaded(f)
             }
             Err(e) => corrupt(path, e.to_string()),
@@ -119,10 +118,19 @@ impl RulesFile {
 
     /// Adds a rule with a fresh id; returns the id.
     pub fn add(&mut self, mut rule: Rule) -> u32 {
-        let id = self
+        let used: std::collections::HashSet<u32> = self.rules.iter().map(|r| r.id).collect();
+        let preferred = self
             .next_id
-            .max(self.rules.iter().map(|r| r.id + 1).max().unwrap_or(1));
-        self.next_id = id + 1;
+            .max(
+                self.rules
+                    .iter()
+                    .map(|r| r.id.saturating_add(1))
+                    .max()
+                    .unwrap_or(1),
+            )
+            .max(1);
+        let id = next_free_id(preferred, &used);
+        self.next_id = id.saturating_add(1);
         rule.id = id;
         self.rules.push(rule);
         id
@@ -186,6 +194,19 @@ fn read_rules_nofollow(path: &Path) -> std::io::Result<String> {
         }
     }
     Err(last.unwrap_or_else(|| std::io::Error::other("read failed")))
+}
+
+/// Picks the first unused positive id starting at `preferred`, wrapping back to 1 when `u32::MAX`
+/// is already occupied so loading or adding after a saturated id never panics.
+fn next_free_id(preferred: u32, used: &std::collections::HashSet<u32>) -> u32 {
+    let start = preferred.max(1);
+    if !used.contains(&start) {
+        return start;
+    }
+    if let Some(id) = (start..=u32::MAX).find(|cand| !used.contains(cand)) {
+        return id;
+    }
+    (1..start).find(|cand| !used.contains(cand)).unwrap_or(start)
 }
 
 /// Renames the broken file to `<name>.bozuk-<ms>-<pid>-<seq>-<rand>` without clobbering any
@@ -476,6 +497,39 @@ mod tests {
             LoadOutcome::Unreadable { .. }
         ));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_id_does_not_overflow_and_save_leaves_no_tmp() {
+        let dir = temp("max-id");
+        let path = dir.join("organizer.json");
+        let mut f = RulesFile::default();
+        f.next_id = u32::MAX;
+        f.rules.push(Rule {
+            id: u32::MAX,
+            name: "existing".into(),
+            ..Rule::default()
+        });
+        f.save(&path).unwrap();
+
+        let LoadOutcome::Loaded(mut loaded) = RulesFile::load(&path) else {
+            panic!("expected Loaded");
+        };
+        let fresh = loaded.add(Rule {
+            name: "added".into(),
+            ..Rule::default()
+        });
+        assert_ne!(fresh, 0);
+        assert_ne!(fresh, u32::MAX);
+        loaded.save(&path).unwrap();
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

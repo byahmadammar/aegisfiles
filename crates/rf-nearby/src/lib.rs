@@ -847,9 +847,21 @@ impl Inner {
             .map(|s| {
                 let (estimate_bps, estimate_source, rtt_ms) =
                     self.estimate(&s.id, (s.link_kind, s.link_mbps), &trust);
+                // When a peer advertises in trusted-only mode it omits its plaintext hostname
+                // from mDNS TXT records; resolve the friendly name from our local trust store.
+                let trusted_name = trust
+                    .devices()
+                    .iter()
+                    .find(|d| d.id == s.id && !d.name.is_empty())
+                    .map(|d| d.name.clone());
+                let name = if s.name.is_empty() || s.name == s.id {
+                    trusted_name.unwrap_or_else(|| s.name.clone())
+                } else {
+                    s.name.clone()
+                };
                 Peer {
                     id: s.id.clone(),
-                    name: s.name.clone(),
+                    name,
                     os: s.os.clone(),
                     trusted: trust.is_trusted_id(&s.id),
                     link_kind: s.link_kind,

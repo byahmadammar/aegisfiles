@@ -162,8 +162,9 @@ fn myers(
     }
     let max = (n + m) as usize;
     let limit = max.min(max_edits);
-    let off = max as isize + 1;
-    let mut v = vec![0i32; 2 * max + 3];
+    // d only walks diagonals -limit-1 ..= limit+1, so sizing v by max wastes megabytes on large files.
+    let off = limit as isize + 1;
+    let mut v = vec![0i32; 2 * limit + 3];
     // before step d, the diagonals d may read (-d-1 ..= d+1)
     let mut trace: Vec<Vec<i32>> = Vec::new();
     for d in 0..=limit as isize {
@@ -757,5 +758,27 @@ mod tests {
             text = copy(L, &text, block, Side::Left).unwrap();
         }
         assert_eq!(text, L);
+    }
+
+    #[test]
+    fn myers_bounded_buffer_handles_large_inputs_above_and_below_limit() {
+        // Large input (20,000 lines >> MAX_EDITS) with edits within limit: exact diff succeeds.
+        let n = 20_000usize;
+        let a: Vec<u32> = (0..n as u32).collect();
+        let mut b = a.clone();
+        b[5] = u32::MAX;
+        b[n - 6] = u32::MAX - 1;
+        let edits = myers(&a, &b, MAX_EDITS, &|| false)
+            .expect("not cancelled")
+            .expect("4 edits fits inside MAX_EDITS");
+        let changed = edits
+            .iter()
+            .filter(|e| !matches!(e, Edit::Same(_, _)))
+            .count();
+        assert_eq!(changed, 4);
+
+        // Input with more edits than a tight limit returns Some(None) without panicking or OOB.
+        let c: Vec<u32> = (100_000..(100_000 + 2_000)).collect();
+        assert_eq!(myers(&a[..2_000], &c, 16, &|| false), Some(None));
     }
 }

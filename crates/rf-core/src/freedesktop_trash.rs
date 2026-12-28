@@ -533,7 +533,10 @@ impl Trash {
     pub fn delete(&self, items: &[TrashItem]) -> std::io::Result<()> {
         let mut first_err: Option<std::io::Error> = None;
         for item in items {
-            let gone = if item.trashed_path.is_dir() {
+            let is_dir = std::fs::symlink_metadata(&item.trashed_path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            let gone = if is_dir {
                 std::fs::remove_dir_all(&item.trashed_path)
             } else {
                 std::fs::remove_file(&item.trashed_path)
@@ -621,11 +624,21 @@ fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
             let is_dir = std::fs::symlink_metadata(from)
                 .map(|m| m.is_dir())
                 .unwrap_or(false);
-            if is_dir {
+            let removed = if is_dir {
                 std::fs::remove_dir_all(from)
             } else {
                 std::fs::remove_file(from)
+            };
+            if let Err(e) = removed {
+                // Only roll back `to` for a file or symlink: `remove_file` is atomic so `from`
+                // is guaranteed intact. A failed `remove_dir_all` may already have deleted files
+                // inside `from`, so `to` must be kept rather than destroying the only copy.
+                if !is_dir {
+                    let _ = std::fs::remove_file(to);
+                }
+                return Err(e);
             }
+            Ok(())
         }
         Err(e) => Err(e),
     }
@@ -1223,5 +1236,26 @@ mod linux_tests {
         );
         assert_eq!(home_trash_dir_from(None, None), None);
         assert_eq!(home_trash_dir_from(Some(""), Some("")), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deleting_a_trashed_symlink_to_a_folder_removes_only_the_link() {
+        let (trash, root) = test_trash("delete-dir-link");
+        let target_dir = root.join("real-folder");
+        fs::create_dir_all(&target_dir).unwrap();
+        let target_file = target_dir.join("keep.txt");
+        write_file(&target_file, "important");
+        let link = root.join("link-to-folder");
+        std::os::unix::fs::symlink(&target_dir, &link).unwrap();
+
+        let trashed = trash.trash(&[link]);
+        assert!(trashed[0].1.is_ok(), "{trashed:?}");
+        let items = trash.list().unwrap();
+        assert_eq!(items.len(), 1);
+        trash.delete(&items).unwrap();
+        assert!(trash.list().unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&target_file).unwrap(), "important");
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -75,10 +75,23 @@ impl TagStore {
 
     /// Creates a tag; returns its id.
     pub fn add(&mut self, name: &str, color: u32) -> u32 {
-        let id = self
+        // Guard against a hand-edited or corrupt file holding u32::MAX so adding a tag never panics.
+        let mut id = self
             .next_id
-            .max(self.defs.iter().map(|d| d.id + 1).max().unwrap_or(1));
-        self.next_id = id + 1;
+            .max(
+                self.defs
+                    .iter()
+                    .map(|d| d.id.saturating_add(1))
+                    .max()
+                    .unwrap_or(1),
+            )
+            .max(1);
+        if self.defs.iter().any(|d| d.id == id) {
+            id = (1..=u32::MAX)
+                .find(|cand| !self.defs.iter().any(|d| d.id == *cand))
+                .unwrap_or(id);
+        }
+        self.next_id = id.saturating_add(1);
         self.defs.push(TagDef {
             id,
             name: name.trim().to_string(),
@@ -994,6 +1007,35 @@ mod tests {
         assert!(fifo_loaded.unreadable);
         assert!(store.save(&fifo).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_tag_id_does_not_overflow_and_save_cleans_up_tmp() {
+        let dir = std::env::temp_dir().join(format!("rf-tags-max-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tags.json");
+
+        let mut store = TagStore::default();
+        store.defs.push(TagDef {
+            id: u32::MAX,
+            name: "Saturated".into(),
+            color: 0x112233,
+        });
+        store.next_id = u32::MAX;
+        let fresh = store.add("AfterMax", 0x445566);
+        assert_ne!(fresh, 0);
+        assert_ne!(fresh, u32::MAX);
+        assert_eq!(store.def(fresh).unwrap().name, "AfterMax");
+
+        store.save(&file).unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
