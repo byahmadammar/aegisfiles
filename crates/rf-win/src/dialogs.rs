@@ -292,11 +292,37 @@ pub fn set_sign_in_task(exe: &Path, on: bool) -> std::io::Result<()> {
     for u in sign_in_task_xml(exe, &user).encode_utf16() {
         bytes.extend_from_slice(&u.to_le_bytes());
     }
-    let file = std::env::temp_dir().join(format!(
-        "rustyfiles-sign-in-task-{}.xml",
-        std::process::id()
-    ));
-    std::fs::write(&file, &bytes)?;
+    use std::io::Write as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_OPEN_REPARSE_POINT_RAW: u32 = 0x0020_0000;
+
+    let dir = crate::portable::ensure_safe_cache_subdir("tasks", &std::env::temp_dir())?;
+    let mut tries = 0u32;
+    let (mut tmp, file) = loop {
+        let rand = rf_core::sec::next_entropy_u64();
+        let cand = dir.join(format!(
+            "rustyfiles-sign-in-task-{}-{rand:016x}.xml",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT_RAW)
+            .open(&cand)
+        {
+            Ok(f) => break (f, cand),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 64 => {
+                tries += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let write_res = tmp.write_all(&bytes).and_then(|_| tmp.flush());
+    drop(tmp);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&file);
+        return Err(e);
+    }
     let out = std::process::Command::new(&schtasks)
         .args(["/Create", "/TN", &name, "/XML"])
         .arg(&file)

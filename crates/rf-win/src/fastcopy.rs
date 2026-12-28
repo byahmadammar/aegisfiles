@@ -5325,20 +5325,26 @@ fn write_undo_recovery_manifest(
     rename_issues: &[UndoRenameIssue],
     unrestored: &[UndoUnrestoredItem],
 ) -> Option<PathBuf> {
-    let dir = JOURNAL_DIR
-        .get()
-        .cloned()
-        .unwrap_or_else(std::env::temp_dir);
-    let _ = std::fs::create_dir_all(&dir);
+    use std::io::Write as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_OPEN_REPARSE_POINT_RAW: u32 = 0x0020_0000;
+
+    let dir = if let Some(jdir) = JOURNAL_DIR.get() {
+        if let Some(parent) = jdir.parent()
+            && !parent.as_os_str().is_empty()
+            && std::fs::symlink_metadata(parent).is_err()
+        {
+            std::fs::create_dir_all(parent).ok()?;
+        }
+        crate::portable::ensure_non_reparse_dir_step(jdir).ok()?;
+        jdir.clone()
+    } else {
+        crate::portable::ensure_safe_cache_subdir("undo-recovery", &std::env::temp_dir()).ok()?
+    };
     static UNDO_REC_N: AtomicUsize = AtomicUsize::new(0);
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let path = dir.join(format!(
-        "rf-undo-recovery-{}-{stamp}-{}.json",
-        std::process::id(),
-        UNDO_REC_N.fetch_add(1, Ordering::Relaxed)
-    ));
     let payload = serde_json::json!({
         "expected_total": expected_total,
         "cancelled": cancelled,
@@ -5347,13 +5353,33 @@ fn write_undo_recovery_manifest(
         "fallback_landed": rename_issues,
         "unrestored": unrestored,
     });
-    match serde_json::to_vec_pretty(&payload)
-        .ok()
-        .and_then(|bytes| std::fs::write(&path, bytes).ok())
-    {
-        Some(()) => Some(path),
-        None => None,
+    let bytes = serde_json::to_vec_pretty(&payload).ok()?;
+    for _ in 0..16 {
+        let rand = rf_core::sec::next_entropy_u64();
+        let path = dir.join(format!(
+            "rf-undo-recovery-{}-{stamp}-{}-{rand:016x}.json",
+            std::process::id(),
+            UNDO_REC_N.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT_RAW)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                if f.write_all(&bytes).and_then(|_| f.sync_all()).is_ok() {
+                    return Some(path);
+                }
+                drop(f);
+                let _ = std::fs::remove_file(&path);
+                return None;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
     }
+    None
 }
 
 #[cfg(test)]

@@ -17808,15 +17808,30 @@ pub(crate) fn open_in_background_sorted(
                 .file_name()
                 .map(|n| n.to_os_string())
                 .unwrap_or_default();
-            // (an SFTP server's name may be one Windows reads as a device, CON, or cuts short, `a.`: such a file is not opened)
-            if rf_win::sftp::is_sftp(&path) && !rf_win::sftp::local_name_ok(&name.to_string_lossy())
-            {
-                log::warn!("sftp open {path:?}: the name cannot be a file's name on Windows");
+            // Enforce local filename safety on BOTH `ftp://` and `sftp://` downloads (reject
+            // Windows reserved device names like `CON`/`NUL`, trailing dots/spaces, and traversal).
+            if !rf_win::sftp::local_name_ok(&name.to_string_lossy()) {
+                log::warn!("remote open {path:?}: the name cannot be a safe local file name");
                 return;
             }
-            let dir = std::env::temp_dir().join("rustyfiles-ftp");
-            let _ = std::fs::create_dir_all(&dir);
-            let local = dir.join(name);
+            let dir = match rf_win::portable::ensure_safe_cache_subdir(
+                "ftp",
+                &std::env::temp_dir().join("rustyfiles-ftp"),
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    log::warn!("remote open {path:?}: refusing/cannot prepare staging directory: {e}");
+                    return;
+                }
+            };
+            let local = dir.join(&name);
+            if crate::ce_doctor::is_reparse_point_fail_closed(&local) {
+                log::warn!(
+                    "remote open {path:?}: refusing symlink/reparse target {}",
+                    local.display()
+                );
+                return;
+            }
             if let Err(e) = rf_win::remote::download(&path.to_string_lossy(), &local) {
                 log::warn!("ftp download {path:?}: {e}");
                 return;

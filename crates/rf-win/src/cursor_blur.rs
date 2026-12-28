@@ -802,9 +802,11 @@ mod win {
     // pointers back if it finds one); every way out of the helper puts them back; and nothing is swapped before the blur has the current
     // shape's picture (from the invisible one it could not be taken).
 
-    /// The marker of a swap in place: in the user's temp folder, so it is per user and needs no settings.
+    /// The marker of a swap in place: under `<PortableRoot>\data\cache\` in Portable Mode, else in `%TEMP%`.
     fn marker() -> std::path::PathBuf {
-        std::env::temp_dir().join("rustyfiles-cursor-blur-hidden")
+        crate::portable::data_dir()
+            .map(|d| d.join("cache").join("rustyfiles-cursor-blur-hidden"))
+            .unwrap_or_else(|| std::env::temp_dir().join("rustyfiles-cursor-blur-hidden"))
     }
 
     /// Windows' pointers as the user's scheme has them (a reload of the scheme, which takes ~20 ms).
@@ -865,7 +867,18 @@ mod win {
             };
             if want {
                 // the marker first: if the process dies between the swap and the marker, nobody would know to put them back
-                if std::fs::write(marker(), b"1").is_err() {
+                let m = marker();
+                let dir_ok = m
+                    .parent()
+                    .is_none_or(|p| crate::portable::ensure_non_reparse_dir_step(p).is_ok());
+                let marker_safe = matches!(
+                    rf_core::sec::is_symlink_or_reparse(&m),
+                    Ok(false)
+                ) || matches!(
+                    rf_core::sec::is_symlink_or_reparse(&m),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                );
+                if !dir_ok || !marker_safe || std::fs::write(&m, b"1").is_err() {
                     // Nothing changed, so the wait above returns at once: without a pause this loop took a whole core for as
                     // long as the temp folder could not be written.
                     std::thread::sleep(std::time::Duration::from_millis(500));

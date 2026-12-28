@@ -361,7 +361,31 @@ pub fn trust(target: &str, fingerprint: &str) -> std::io::Result<()> {
         }
         pending.remove(target).ok_or_else(gone)?
     };
-    russh::keys::known_hosts::learn_known_hosts_path(&host, port, &key, known_hosts()?)
+    let kh = known_hosts()?;
+    if let Some(parent) = kh.parent() {
+        if let Some(pdata) = crate::portable::data_dir()
+            && kh.starts_with(pdata.join("cache"))
+        {
+            crate::portable::ensure_safe_cache_subdir_in(Some(&pdata), "ssh", parent)?;
+        } else {
+            if let Some(gp) = parent.parent()
+                && !gp.as_os_str().is_empty()
+                && std::fs::symlink_metadata(gp).is_err()
+            {
+                std::fs::create_dir_all(gp)?;
+            }
+            crate::portable::ensure_non_reparse_dir_step(parent)?;
+        }
+    }
+    if matches!(rf_core::sec::is_symlink_or_reparse(&kh), Ok(true))
+        || matches!(rf_core::sec::is_symlink_or_reparse(&kh), Err(e) if e.kind() != std::io::ErrorKind::NotFound)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symlink/reparse point known_hosts file",
+        ));
+    }
+    russh::keys::known_hosts::learn_known_hosts_path(&host, port, &key, kh)
         .map_err(std::io::Error::other)
 }
 
@@ -392,6 +416,19 @@ fn ssh_dir() -> std::io::Result<PathBuf> {
 }
 
 fn known_hosts() -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_SSH_DIR_OVERRIDE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap()
+        .clone()
+    {
+        return Ok(dir.join("known_hosts"));
+    }
+    // Portable Mode privacy: never write host-key entries into host `~/.ssh/known_hosts`.
+    if let Some(portable_data) = crate::portable::data_dir() {
+        return Ok(portable_data.join("cache").join("ssh").join("known_hosts"));
+    }
     Ok(ssh_dir()?.join("known_hosts"))
 }
 

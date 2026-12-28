@@ -1543,7 +1543,8 @@ pub fn main() {
         std::process::exit(shell::probe::run());
     }
     // CE Stable headless installer/uninstaller lifecycle hooks (no GUI, fail-closed per Codex A19/A20).
-    match std::env::args().nth(1).as_deref() {
+    let ce_arg = std::env::args().skip(1).find(|a| a.starts_with("--ce-"));
+    match ce_arg.as_deref() {
         Some("--ce-check-unresolved-recovery") => {
             if let Some(rec) = settings::recovery_dir() {
                 rf_win::fastcopy::set_recovery_dirs(rec, settings::legacy_ce_journal_dirs());

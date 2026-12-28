@@ -189,8 +189,174 @@ impl PortableHealthReport {
     }
 }
 
+/// Returns `true` if `path` is a symlink/reparse point OR if `symlink_metadata` fails with any
+/// error other than `NotFound` (fail-closed).
+pub(crate) fn is_reparse_point_fail_closed(path: &Path) -> bool {
+    match rf_core::sec::is_symlink_or_reparse(path) {
+        Ok(is_rep) => is_rep,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
 fn is_reparse_point(path: &Path) -> bool {
-    rf_core::sec::is_symlink_or_reparse(path).unwrap_or(false)
+    is_reparse_point_fail_closed(path)
+}
+
+/// Recognizes a legitimate Scoop `"persist": "data"` top-level junction/symlink at
+/// `<scoop>\apps\aegisfiles\<ver|current>\data` pointing to a real, non-reparse sibling
+/// directory `<scoop>\persist\aegisfiles\data` on a local volume.
+///
+/// Reparse points *inside* `data\` (`cache\`, `thumbs\`, `Recovery\`, config files) are NEVER
+/// allowed by this helper. Returns `Some(canonical_target)` only when every structural and
+/// local-volume invariant holds.
+pub(crate) fn verify_scoop_persist_data_junction(path: &Path) -> Option<PathBuf> {
+    if has_raw_parent_dir(path) {
+        return None;
+    }
+    let clean = rf_core::sec::strip_trailing_slashes_unix(path);
+    let clean = clean.as_ref();
+
+    // Must actually be a symlink / reparse point at `data`.
+    if !matches!(rf_core::sec::is_symlink_or_reparse(clean), Ok(true)) {
+        return None;
+    }
+
+    let leaf = clean.file_name()?.to_str()?;
+    if !leaf.eq_ignore_ascii_case("data") {
+        return None;
+    }
+
+    let ver_dir = clean.parent()?;
+    let ver_name = ver_dir.file_name()?.to_str()?;
+    if ver_name.is_empty() || ver_name == "." || ver_name == ".." {
+        return None;
+    }
+
+    let app_parent = ver_dir.parent()?;
+    let app_name = app_parent.file_name()?.to_str()?;
+    if !app_name.eq_ignore_ascii_case("aegisfiles") {
+        return None;
+    }
+
+    let apps_dir = app_parent.parent()?;
+    if !apps_dir
+        .file_name()?
+        .to_str()?
+        .eq_ignore_ascii_case("apps")
+    {
+        return None;
+    }
+
+    let scoop_root = apps_dir.parent()?;
+    if scoop_root.as_os_str().is_empty() {
+        return None;
+    }
+
+    let is_real_non_reparse_dir = |p: &Path| -> bool {
+        matches!(rf_core::sec::is_symlink_or_reparse(p), Ok(false))
+            && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+    };
+
+    if !is_real_non_reparse_dir(scoop_root)
+        || !is_real_non_reparse_dir(apps_dir)
+        || !is_real_non_reparse_dir(app_parent)
+    {
+        return None;
+    }
+
+    // `<ver>` must be a real non-reparse directory, OR `<scoop>\apps\aegisfiles\current`
+    // pointing to a direct real non-reparse child directory under `<scoop>\apps\aegisfiles`.
+    if is_reparse_point_fail_closed(ver_dir) {
+        if !ver_name.eq_ignore_ascii_case("current") {
+            return None;
+        }
+        let ver_canon =
+            rf_win::drives::validate_local_disk_path(&ver_dir.to_string_lossy()).ok()?;
+        let app_canon =
+            rf_win::drives::validate_local_disk_path(&app_parent.to_string_lossy()).ok()?;
+        if !is_real_non_reparse_dir(&ver_canon) {
+            return None;
+        }
+        let ver_parent = ver_canon.parent()?;
+        if normalize_path_cmp(ver_parent) != normalize_path_cmp(&app_canon) {
+            return None;
+        }
+    } else if !is_real_non_reparse_dir(ver_dir) {
+        return None;
+    }
+
+    let persist_dir = scoop_root.join("persist");
+    let persist_app = persist_dir.join(app_name);
+    let expected_target = persist_app.join("data");
+    if !is_real_non_reparse_dir(&persist_dir)
+        || !is_real_non_reparse_dir(&persist_app)
+        || !is_real_non_reparse_dir(&expected_target)
+    {
+        return None;
+    }
+
+    let actual_canon =
+        rf_win::drives::validate_local_disk_path(&clean.to_string_lossy()).ok()?;
+    let expected_canon =
+        rf_win::drives::validate_local_disk_path(&expected_target.to_string_lossy()).ok()?;
+    if !is_real_non_reparse_dir(&actual_canon) {
+        return None;
+    }
+    let actual_norm = normalize_path_cmp(&actual_canon);
+    let expected_norm = normalize_path_cmp(&expected_canon);
+    if actual_norm.is_empty() || actual_norm != expected_norm {
+        return None;
+    }
+
+    Some(actual_canon)
+}
+
+/// Resolves a top-level application/portable base directory safely:
+/// - Regular (or not-yet-created) non-reparse paths return `Ok(base.to_path_buf())`.
+/// - A verified Scoop `"persist": "data"` top-level junction resolves once to its canonical
+///   non-reparse `<scoop>\persist\aegisfiles\data` target.
+/// - Any other symlink/reparse point or non-`NotFound` metadata error fails closed.
+pub(crate) fn resolve_safe_base_dir(base: &Path) -> Result<PathBuf, String> {
+    if !is_reparse_point_fail_closed(base) {
+        return Ok(base.to_path_buf());
+    }
+    if let Some(resolved) = verify_scoop_persist_data_junction(base) {
+        return Ok(resolved);
+    }
+    Err(format!(
+        "Refused junction/reparse point base directory: {}",
+        base.display()
+    ))
+}
+
+/// If `path` lies lexically beneath `old_base` and `safe_base` is a distinct canonicalized base
+/// (e.g. a verified Scoop persist target), rebases `path`'s relative suffix onto `safe_base`.
+pub(crate) fn rebase_path_under_base(path: &Path, old_base: &Path, safe_base: &Path) -> PathBuf {
+    if normalize_path_cmp(old_base) == normalize_path_cmp(safe_base)
+        || !path_is_within(path, old_base)
+    {
+        return path.to_path_buf();
+    }
+    let Some((_, base_comps)) = normalize_lexical_components(old_base) else {
+        return path.to_path_buf();
+    };
+    let clean_path = rf_core::sec::strip_trailing_slashes_unix(path);
+    let raw_normals: Vec<&std::ffi::OsStr> = clean_path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    if raw_normals.len() < base_comps.len() {
+        return path.to_path_buf();
+    }
+    let mut rebased = safe_base.to_path_buf();
+    for seg in &raw_normals[base_comps.len()..] {
+        rebased.push(seg);
+    }
+    rebased
 }
 
 fn is_protected_dir_name(name: &str) -> bool {
@@ -356,6 +522,7 @@ fn find_symlink_escape_within(
     dir: &Path,
     root: &Path,
     canon_root: Option<&Path>,
+    allow_verified_root_junction: bool,
 ) -> Option<String> {
     let raw_dir = dir.to_string_lossy();
     if raw_dir.split(['/', '\\']).any(|seg| {
@@ -373,13 +540,16 @@ fn find_symlink_escape_within(
 
     // Walk every raw cumulative prefix from top to bottom, checking every prefix at or beneath `root`.
     let clean_dir = rf_core::sec::strip_trailing_slashes_unix(dir);
+    let root_norm = normalize_path_cmp(root);
     let mut prefix = PathBuf::new();
     for comp in clean_dir.components() {
         prefix.push(comp.as_os_str());
         if !path_is_within(&prefix, root) {
             continue;
         }
-        if is_reparse_point(&prefix) {
+        let at_verified_root =
+            allow_verified_root_junction && normalize_path_cmp(&prefix) == root_norm;
+        if !at_verified_root && is_reparse_point(&prefix) {
             return Some(format!(
                 "'{}' has symlink/reparse point component '{}' inside '{}'",
                 dir.display(),
@@ -407,9 +577,19 @@ fn check_isolation(
     local_dir: Option<&Path>,
     recovery_dir: Option<&Path>,
 ) -> (bool, Vec<String>) {
+    let config_override = std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some_and(|v| !v.is_empty());
+    check_isolation_with_override(portable_root, app_dir, local_dir, recovery_dir, config_override)
+}
+
+fn check_isolation_with_override(
+    portable_root: Option<&Path>,
+    app_dir: Option<&Path>,
+    local_dir: Option<&Path>,
+    recovery_dir: Option<&Path>,
+    config_override: bool,
+) -> (bool, Vec<String>) {
     let mut ok = true;
     let mut notes = Vec::new();
-    let config_override = std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some_and(|v| !v.is_empty());
 
     let (Some(app), Some(local), Some(rec)) = (app_dir, local_dir, recovery_dir) else {
         return (
@@ -422,33 +602,72 @@ fn check_isolation(
         if config_override {
             notes.push("RUSTYFILES_CONFIG_DIR override is active".to_string());
         }
-        if is_reparse_point(root) {
-            ok = false;
-            notes.push(format!(
-                "portable_root '{}' is a symlink/reparse point",
-                root.display()
-            ));
-        }
-        let canon_root = std::fs::canonicalize(root).ok();
+        let scoop_resolved_root = if is_reparse_point(root) {
+            match verify_scoop_persist_data_junction(root) {
+                Some(resolved) => {
+                    notes.push(format!(
+                        "Verified Scoop persist data junction '{}' -> '{}'",
+                        root.display(),
+                        resolved.display()
+                    ));
+                    Some(resolved)
+                }
+                None => {
+                    ok = false;
+                    notes.push(format!(
+                        "portable_root '{}' is a symlink/reparse point",
+                        root.display()
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let allow_root_scoop = scoop_resolved_root.is_some();
+        let canon_root = scoop_resolved_root
+            .clone()
+            .or_else(|| std::fs::canonicalize(root).ok());
         for (label, dir) in [
             ("app_dir", app),
             ("local_data_dir", local),
             ("recovery_dir", rec),
         ] {
-            if !config_override {
-                if !path_is_within(dir, root) {
-                    ok = false;
+            let within_root = path_is_within(dir, root);
+            let within_scoop_target = scoop_resolved_root
+                .as_deref()
+                .is_some_and(|sr| path_is_within(dir, sr));
+            if !within_root && !within_scoop_target {
+                ok = false;
+                if config_override {
+                    notes.push(format!(
+                        "RUSTYFILES_CONFIG_DIR redirects {label} '{}' outside portable data root '{}'",
+                        dir.display(),
+                        root.display()
+                    ));
+                } else {
                     notes.push(format!(
                         "{label} '{}' escapes portable data root '{}'",
                         dir.display(),
                         root.display()
                     ));
-                } else if let Some(msg) =
-                    find_symlink_escape_within(dir, root, canon_root.as_deref())
-                {
+                }
+            } else if within_root {
+                if let Some(msg) = find_symlink_escape_within(
+                    dir,
+                    root,
+                    canon_root.as_deref(),
+                    allow_root_scoop,
+                ) {
                     ok = false;
                     notes.push(format!("{label}: {msg}"));
                 }
+            } else if let Some(sr) = scoop_resolved_root.as_deref()
+                && let Some(msg) =
+                    find_symlink_escape_within(dir, sr, canon_root.as_deref(), false)
+            {
+                ok = false;
+                notes.push(format!("{label}: {msg}"));
             }
         }
     } else if !config_override {
@@ -470,6 +689,11 @@ fn check_isolation(
         }
     }
 
+    let local_scoop_resolved = if is_reparse_point(local) {
+        verify_scoop_persist_data_junction(local)
+    } else {
+        None
+    };
     if !path_is_within(rec, local) {
         ok = false;
         notes.push(format!(
@@ -478,8 +702,15 @@ fn check_isolation(
             local.display()
         ));
     } else {
-        let canon_local = std::fs::canonicalize(local).ok();
-        if let Some(msg) = find_symlink_escape_within(rec, local, canon_local.as_deref()) {
+        let canon_local = local_scoop_resolved
+            .clone()
+            .or_else(|| std::fs::canonicalize(local).ok());
+        if let Some(msg) = find_symlink_escape_within(
+            rec,
+            local,
+            canon_local.as_deref(),
+            local_scoop_resolved.is_some(),
+        ) {
             ok = false;
             notes.push(format!("recovery_dir: {msg}"));
         }
@@ -617,12 +848,21 @@ pub fn inspect_recovery_dir(recovery_dir: &Path) -> RecoveryHealth {
 }
 
 fn inspect_config_file(base_dir: &Path, name: &str) -> ConfigFileStatus {
-    let path = base_dir.join(name);
+    let raw_path = base_dir.join(name);
     let mut status = ConfigFileStatus {
         name: name.to_string(),
-        path: path.display().to_string(),
+        path: raw_path.display().to_string(),
         ..Default::default()
     };
+
+    let safe_base = match resolve_safe_base_dir(base_dir) {
+        Ok(b) => b,
+        Err(e) => {
+            status.note = Some(e);
+            return status;
+        }
+    };
+    let path = safe_base.join(name);
 
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(m) => m,
@@ -835,10 +1075,22 @@ fn scan_or_trim_rotated_logs(
         ));
         return;
     }
-    let Ok(rd) = std::fs::read_dir(base) else {
-        return;
+    let rd = match std::fs::read_dir(base) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            errors.push(format!("{}: {e}", base.display()));
+            return;
+        }
     };
-    for entry in rd.flatten() {
+    for entry in rd {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(format!("{}: {e}", base.display()));
+                continue;
+            }
+        };
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if !is_rotated_log_file(&name) || is_protected_file_name(&name) {
@@ -912,10 +1164,22 @@ fn snapshot_recovery_files(recovery_dir: &Path) -> (Vec<PathBuf>, bool) {
 
 fn snapshot_config_files(app_dir: &Path, local_dir: &Path) -> (Vec<PathBuf>, bool) {
     let mut files = Vec::new();
+    let mut seen_bases = HashSet::new();
     let mut ok = true;
     for base in unique_bases(app_dir, local_dir) {
-        match std::fs::symlink_metadata(&base) {
-            Ok(_) if is_reparse_point(&base) => {
+        let safe_base = match resolve_safe_base_dir(&base) {
+            Ok(b) => b,
+            Err(_) => {
+                ok = false;
+                continue;
+            }
+        };
+        let key = normalize_path_cmp(&safe_base);
+        if key.is_empty() || !seen_bases.insert(key) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&safe_base) {
+            Ok(_) if is_reparse_point(&safe_base) => {
                 ok = false;
                 continue;
             }
@@ -927,7 +1191,7 @@ fn snapshot_config_files(app_dir: &Path, local_dir: &Path) -> (Vec<PathBuf>, boo
             }
         }
         for name in CONFIG_FILE_NAMES {
-            let p = base.join(name);
+            let p = safe_base.join(name);
             match std::fs::symlink_metadata(&p) {
                 Ok(m) if !is_reparse_point(&p) && m.is_file() => files.push(p),
                 Ok(_) => ok = false,
@@ -966,21 +1230,27 @@ pub fn measure_transient_caches_in(
     let mut bytes = 0u64;
     let mut files = 0usize;
     let mut errors = Vec::new();
+    let mut seen_bases = HashSet::new();
     for base in unique_bases(app_dir, local_dir) {
-        if is_reparse_point(&base) {
-            errors.push(format!(
-                "Refused junction/reparse point base directory: {}",
-                base.display()
-            ));
+        let safe_base = match resolve_safe_base_dir(&base) {
+            Ok(b) => b,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
+        let key = normalize_path_cmp(&safe_base);
+        if key.is_empty() || !seen_bases.insert(key) {
             continue;
         }
+        let eff_recovery = rebase_path_under_base(recovery_dir, &base, &safe_base);
         for sub in CACHE_DIR_NAMES {
-            let dir = base.join(sub);
+            let dir = safe_base.join(sub);
             match std::fs::symlink_metadata(&dir) {
                 Ok(_) => {
                     walk_cache_dir(
                         &dir,
-                        recovery_dir,
+                        &eff_recovery,
                         false,
                         &mut bytes,
                         &mut files,
@@ -991,7 +1261,7 @@ pub fn measure_transient_caches_in(
                 Err(e) => errors.push(format!("{}: {e}", dir.display())),
             }
         }
-        scan_or_trim_rotated_logs(&base, false, &mut bytes, &mut files, &mut errors);
+        scan_or_trim_rotated_logs(&safe_base, false, &mut bytes, &mut files, &mut errors);
     }
     (bytes, files, errors)
 }
@@ -1004,24 +1274,36 @@ pub fn trim_transient_caches_in(
     local_dir: &Path,
     recovery_dir: &Path,
 ) -> CacheTrimReport {
-    let (rec_before, rec_snap_ok) = snapshot_recovery_files(recovery_dir);
+    let (rec_before, rec_snap_ok) = match resolve_safe_base_dir(local_dir) {
+        Ok(safe_local) => {
+            let safe_rec = rebase_path_under_base(recovery_dir, local_dir, &safe_local);
+            snapshot_recovery_files(&safe_rec)
+        }
+        Err(_) => (Vec::new(), false),
+    };
     let (cfg_before, cfg_snap_ok) = snapshot_config_files(app_dir, local_dir);
     let (before_bytes, before_files, mut measure_errors) =
         measure_transient_caches_in(app_dir, local_dir, recovery_dir);
     let mut freed_bytes = 0u64;
     let mut removed_files = 0usize;
     let mut errors = Vec::new();
+    let mut seen_bases = HashSet::new();
 
     for base in unique_bases(app_dir, local_dir) {
-        if is_reparse_point(&base) {
-            errors.push(format!(
-                "Refused junction/reparse point base directory: {}",
-                base.display()
-            ));
+        let safe_base = match resolve_safe_base_dir(&base) {
+            Ok(b) => b,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
+        let key = normalize_path_cmp(&safe_base);
+        if key.is_empty() || !seen_bases.insert(key) {
             continue;
         }
+        let eff_recovery = rebase_path_under_base(recovery_dir, &base, &safe_base);
         for sub in CACHE_DIR_NAMES {
-            let dir = base.join(sub);
+            let dir = safe_base.join(sub);
             match std::fs::symlink_metadata(&dir) {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -1037,13 +1319,13 @@ pub fn trim_transient_caches_in(
                 ));
                 continue;
             }
-            if path_is_within(&dir, recovery_dir) {
+            if path_is_within(&dir, &eff_recovery) {
                 errors.push(format!("Refused Recovery path: {}", dir.display()));
                 continue;
             }
             walk_cache_dir(
                 &dir,
-                recovery_dir,
+                &eff_recovery,
                 true,
                 &mut freed_bytes,
                 &mut removed_files,
@@ -1052,7 +1334,7 @@ pub fn trim_transient_caches_in(
             let _ = std::fs::remove_dir(&dir);
         }
         scan_or_trim_rotated_logs(
-            &base,
+            &safe_base,
             true,
             &mut freed_bytes,
             &mut removed_files,
@@ -1096,24 +1378,65 @@ fn build_health_report(
         recovery_dir.as_deref(),
     );
 
-    let recovery = recovery_dir
-        .as_deref()
-        .map(inspect_recovery_dir)
-        .unwrap_or_else(|| RecoveryHealth {
+    let safe_portable_root = portable_root.as_deref().map(resolve_safe_base_dir);
+    let safe_app_dir = app_dir.as_deref().map(resolve_safe_base_dir);
+    let safe_local_dir = local_dir.as_deref().map(resolve_safe_base_dir);
+    let portable_root_err = safe_portable_root.as_ref().and_then(|r| r.as_ref().err()).cloned();
+
+    let recovery = match (recovery_dir.as_deref(), local_dir.as_deref(), &safe_local_dir) {
+        (None, _, _) => RecoveryHealth {
             inspection_ok: false,
             error: Some("recovery_dir could not be resolved".to_string()),
             ..Default::default()
-        });
+        },
+        (Some(_), _, _) if portable_root_err.is_some() => RecoveryHealth {
+            inspection_ok: false,
+            total_unresolved: 1,
+            error: portable_root_err.clone(),
+            ..Default::default()
+        },
+        (Some(_), _, Some(Err(e))) => RecoveryHealth {
+            inspection_ok: false,
+            total_unresolved: 1,
+            error: Some(e.clone()),
+            ..Default::default()
+        },
+        (Some(rec), Some(raw_local), Some(Ok(safe_local))) => {
+            let safe_rec = rebase_path_under_base(rec, raw_local, safe_local);
+            inspect_recovery_dir(&safe_rec)
+        }
+        (Some(rec), _, _) => inspect_recovery_dir(rec),
+    };
 
-    let configs: Vec<ConfigFileStatus> = app_dir
-        .as_deref()
-        .map(|base| {
-            CONFIG_FILE_NAMES
-                .iter()
-                .map(|name| inspect_config_file(base, name))
-                .collect()
-        })
-        .unwrap_or_default();
+    let configs: Vec<ConfigFileStatus> = match (app_dir.as_deref(), &safe_app_dir) {
+        (Some(base), _) if portable_root_err.is_some() => CONFIG_FILE_NAMES
+            .iter()
+            .map(|name| ConfigFileStatus {
+                name: (*name).to_string(),
+                path: base.join(name).display().to_string(),
+                note: portable_root_err.clone(),
+                ..Default::default()
+            })
+            .collect(),
+        (Some(base), Some(Err(e))) => CONFIG_FILE_NAMES
+            .iter()
+            .map(|name| ConfigFileStatus {
+                name: (*name).to_string(),
+                path: base.join(name).display().to_string(),
+                note: Some(e.clone()),
+                ..Default::default()
+            })
+            .collect(),
+        (Some(base), Some(Ok(safe_app))) => CONFIG_FILE_NAMES
+            .iter()
+            .map(|name| {
+                let mut st = inspect_config_file(safe_app, name);
+                st.path = base.join(name).display().to_string();
+                st
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
 
     let everything_ipc = probe_everything_ipc();
     let media_foundation = probe_media_foundation();
@@ -1127,7 +1450,13 @@ fn build_health_report(
             trim_transient_caches_in(app, local, rec)
         }
         (Some(app), Some(local), Some(rec)) => {
-            let (_, rec_snap_ok) = snapshot_recovery_files(rec);
+            let (_, rec_snap_ok) = match (&portable_root_err, &safe_local_dir) {
+                (None, Some(Ok(safe_local))) => {
+                    let safe_rec = rebase_path_under_base(rec, local, safe_local);
+                    snapshot_recovery_files(&safe_rec)
+                }
+                _ => (Vec::new(), false),
+            };
             let (_, cfg_snap_ok) = snapshot_config_files(app, local);
             let (before_bytes, before_files, errors) = measure_transient_caches_in(app, local, rec);
             CacheTrimReport {
@@ -1649,6 +1978,247 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn portable_config_dir_override_outside_root_fails_isolation() {
+        let root = Path::new(r"C:\Portable\AegisFiles\data");
+        let rec = root.join("Recovery");
+        let escaped = Path::new(r"C:\Temp\EscapedProfile");
+        let escaped_rec = escaped.join("Recovery");
+
+        let (ok, notes) = check_isolation_with_override(
+            Some(root),
+            Some(escaped),
+            Some(escaped),
+            Some(&escaped_rec),
+            true,
+        );
+        assert!(
+            !ok,
+            "RUSTYFILES_CONFIG_DIR escaping portable_root must fail isolation_ok: {notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("RUSTYFILES_CONFIG_DIR") && n.contains("outside")),
+            "expected explicit RUSTYFILES_CONFIG_DIR escape diagnostic: {notes:?}"
+        );
+
+        let (ok_inside, notes_inside) =
+            check_isolation_with_override(Some(root), Some(root), Some(root), Some(&rec), true);
+        assert!(
+            ok_inside,
+            "RUSTYFILES_CONFIG_DIR pointing within portable_root should remain isolated: {notes_inside:?}"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn scoop_persist_data_junction_allowed_while_inner_and_spoofed_reparse_rejected() {
+        fn make_dir_link(link: &Path, target: &Path) {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args([
+                        "/c",
+                        "mklink",
+                        "/J",
+                        &link.to_string_lossy(),
+                        &target.to_string_lossy(),
+                    ])
+                    .status()
+                    .expect("spawn cmd mklink /J");
+                assert!(status.success(), "mklink /J failed");
+            }
+        }
+        fn remove_dir_link(link: &Path) {
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(link);
+            }
+            #[cfg(windows)]
+            {
+                let _ = std::fs::remove_dir(link);
+            }
+        }
+
+        let scoop = temp_root("scoop-layout");
+        let outside = temp_root("scoop-outside");
+        let victim = outside.join("must_survive.bin");
+        std::fs::write(&victim, b"precious").unwrap();
+
+        let ver_dir = scoop.join("apps").join("aegisfiles").join("1.3.2");
+        let current_link = scoop.join("apps").join("aegisfiles").join("current");
+        let persist_data = scoop.join("persist").join("aegisfiles").join("data");
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        std::fs::create_dir_all(persist_data.join("cache")).unwrap();
+        std::fs::create_dir_all(persist_data.join("Recovery")).unwrap();
+        std::fs::write(ver_dir.join(".portable"), b"").unwrap();
+        std::fs::write(persist_data.join("settings.toml"), "auto_update = false\n").unwrap();
+        std::fs::write(persist_data.join("cache").join("c1.bin"), vec![b'a'; 64]).unwrap();
+        std::fs::write(persist_data.join("rustyfiles.log.old"), vec![b'b'; 32]).unwrap();
+        std::fs::write(
+            persist_data.join("Recovery").join("pending.jrn"),
+            b"B\tc\t0\t0\ta\tb\n",
+        )
+        .unwrap();
+
+        let data_link = ver_dir.join("data");
+        make_dir_link(&data_link, &persist_data);
+        make_dir_link(&current_link, &ver_dir);
+        let current_data = current_link.join("data");
+
+        // 1. Both `<scoop>/apps/aegisfiles/<ver>/data` and `.../current/data` pass isolation & trim.
+        for candidate in [&data_link, &current_data] {
+            let rec = candidate.join("Recovery");
+            let (iso_ok, notes) = check_isolation_with_override(
+                Some(candidate),
+                Some(candidate),
+                Some(candidate),
+                Some(&rec),
+                false,
+            );
+            assert!(
+                iso_ok,
+                "legitimate Scoop persist junction '{}' must pass isolation: {notes:?}",
+                candidate.display()
+            );
+            assert!(verify_scoop_persist_data_junction(candidate).is_some());
+        }
+
+        let rec_via_current = current_data.join("Recovery");
+        let full_scoop_rep = build_health_report(
+            Some(current_data.clone()),
+            Some(current_data.clone()),
+            Some(current_data.clone()),
+            Some(rec_via_current.clone()),
+            false,
+        );
+        assert!(
+            full_scoop_rep.isolation_ok,
+            "legitimate Scoop build_health_report must pass isolation: {:?}",
+            full_scoop_rep.isolation_notes
+        );
+        assert!(full_scoop_rep.recovery.inspection_ok);
+        assert_eq!(full_scoop_rep.recovery.pending_jrn, 1);
+        assert!(
+            full_scoop_rep
+                .configs
+                .iter()
+                .any(|c| c.name == "settings.toml" && c.exists && c.readable && c.looks_valid_syntax),
+            "legitimate Scoop settings.toml must be inspected cleanly: {:?}",
+            full_scoop_rep.configs
+        );
+
+        let (m_bytes, m_files, m_errors) =
+            measure_transient_caches_in(&current_data, &current_data, &rec_via_current);
+        assert!(m_errors.is_empty(), "unexpected measure errors: {m_errors:?}");
+        assert_eq!(m_bytes, 96);
+        assert_eq!(m_files, 2);
+
+        let rep = trim_transient_caches_in(&current_data, &current_data, &rec_via_current);
+        assert!(rep.errors.is_empty(), "unexpected trim errors: {:?}", rep.errors);
+        assert_eq!(rep.removed_files, 2);
+        assert_eq!(rep.freed_bytes, 96);
+        assert!(rep.preserved_recovery);
+        assert!(rep.preserved_configs);
+        assert!(persist_data.join("settings.toml").is_file());
+        assert!(persist_data.join("Recovery").join("pending.jrn").is_file());
+
+        // 2. Inner symlink/junction inside Scoop persist `data/` MUST still be rejected!
+        let evil_cache = persist_data.join("cache");
+        let _ = std::fs::remove_dir_all(&evil_cache);
+        make_dir_link(&evil_cache, &outside);
+        let rep_inner = trim_transient_caches_in(&current_data, &current_data, &rec_via_current);
+        assert!(victim.is_file(), "inner junction target must NEVER be deleted");
+        assert!(
+            !rep_inner.errors.is_empty(),
+            "inner junction inside Scoop data\\ must be rejected"
+        );
+        remove_dir_link(&evil_cache);
+
+        // 3. Inner symlink/junction at `Recovery` inside Scoop persist `data/` fails isolation!
+        let _ = std::fs::remove_dir_all(persist_data.join("Recovery"));
+        make_dir_link(&persist_data.join("Recovery"), &outside);
+        let (iso_inner_rec, _) = check_isolation_with_override(
+            Some(&current_data),
+            Some(&current_data),
+            Some(&current_data),
+            Some(&rec_via_current),
+            false,
+        );
+        assert!(
+            !iso_inner_rec,
+            "reparse Recovery inside Scoop persist data\\ must fail isolation"
+        );
+        remove_dir_link(&persist_data.join("Recovery"));
+
+        // 4. Spoofed Scoop `data` junction pointing outside `persist\aegisfiles\data` MUST fail
+        // closed without reading `<outside>/settings.toml` or traversing `<outside>/Recovery`!
+        std::fs::write(outside.join("settings.toml"), "broken = [invalid\n").unwrap();
+        std::fs::create_dir_all(outside.join("Recovery")).unwrap();
+        std::fs::write(
+            outside.join("Recovery").join("secret.jrn"),
+            b"B\tc\t0\t0\ta\tb\n",
+        )
+        .unwrap();
+        remove_dir_link(&data_link);
+        make_dir_link(&data_link, &outside);
+        assert!(
+            verify_scoop_persist_data_junction(&data_link).is_none(),
+            "spoofed Scoop data junction pointing outside persist\\aegisfiles\\data must be rejected"
+        );
+        let (iso_spoof, _) = check_isolation_with_override(
+            Some(&data_link),
+            Some(&data_link),
+            Some(&data_link),
+            Some(&data_link.join("Recovery")),
+            false,
+        );
+        assert!(!iso_spoof, "spoofed Scoop junction must fail isolation");
+
+        let spoof_rep = build_health_report(
+            Some(data_link.clone()),
+            Some(data_link.clone()),
+            Some(data_link.clone()),
+            Some(data_link.join("Recovery")),
+            false,
+        );
+        assert!(!spoof_rep.overall_healthy);
+        assert!(!spoof_rep.isolation_ok);
+        assert!(!spoof_rep.recovery.inspection_ok);
+        assert_eq!(spoof_rep.recovery.total_unresolved, 1);
+        assert_eq!(
+            spoof_rep.recovery.pending_jrn, 0,
+            "spoofed base junction must NOT traverse outside/Recovery"
+        );
+        assert!(
+            spoof_rep.configs.iter().all(|c| !c.exists
+                && !c.readable
+                && c.note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Refused junction/reparse point"))),
+            "spoofed base junction must NOT read outside/settings.toml: {:?}",
+            spoof_rep.configs
+        );
+        let direct_cfg = inspect_config_file(&data_link, "settings.toml");
+        assert!(!direct_cfg.exists && !direct_cfg.readable);
+        assert!(
+            direct_cfg
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("Refused junction/reparse point"))
+        );
+
+        remove_dir_link(&data_link);
+        remove_dir_link(&current_link);
+        let _ = std::fs::remove_dir_all(&scoop);
         let _ = std::fs::remove_dir_all(&outside);
     }
 }

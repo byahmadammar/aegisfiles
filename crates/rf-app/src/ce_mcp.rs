@@ -33,6 +33,12 @@ const HARD_MAX_RESULTS: usize = 200;
 /// Maximum number of extension filters accepted by `search_everything`.
 const MAX_EXTENSION_FILTERS: usize = 64;
 
+/// Maximum manifest entries verified in a single MCP `verify_sha256` call (anti-DoS cap).
+const MCP_VERIFY_MAX_ENTRIES: usize = 1_000;
+
+/// Maximum cumulative bytes hashed in a single MCP `verify_sha256` call (2 GiB anti-DoS cap).
+const MCP_VERIFY_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// MCP protocol versions supported by this server, ordered oldest to newest.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
@@ -407,6 +413,229 @@ struct ParsedSearchArgs {
     max_results: usize,
 }
 
+fn is_allowed_mcp_everything_operator(ident: &str) -> bool {
+    matches!(
+        ident,
+        "ext"
+            | "size"
+            | "dm"
+            | "dc"
+            | "da"
+            | "attrib"
+            | "attribs"
+            | "attributes"
+            | "file"
+            | "files"
+            | "folder"
+            | "folders"
+            | "len"
+            | "startwith"
+            | "endwith"
+            | "wholeword"
+            | "ww"
+            | "case"
+            | "nocase"
+            | "diacritics"
+            | "nodiacritics"
+            | "exact"
+            | "wholefilename"
+            | "wfn"
+            | "stem"
+    )
+}
+
+fn is_blocked_mcp_everything_operator(ident: &str) -> bool {
+    matches!(
+        ident,
+        "content"
+            | "contents"
+            | "ansicontent"
+            | "utf8content"
+            | "utf16content"
+            | "utf16becontent"
+            | "textplain"
+            | "binarycontent"
+            | "hexcontent"
+            | "ifilter"
+            | "aqs"
+            | "filelist"
+            | "filelistfilename"
+            | "includefilelist"
+            | "efu"
+            | "parent"
+            | "infolder"
+            | "ancestor"
+            | "child"
+            | "descendant"
+            | "root"
+            | "path"
+            | "fullpath"
+            | "nopath"
+            | "dupe"
+            | "sha1"
+            | "sha256"
+            | "sha384"
+            | "sha512"
+            | "md5"
+            | "crc"
+            | "crc32"
+            | "crc64"
+            | "eval"
+            | "fromdisk"
+            | "read-from-disk"
+            | "shell"
+            | "knownfolder"
+            | "ini"
+            | "exif"
+            | "tag"
+            | "colon"
+            | "vert"
+            | "bar"
+            | "lt"
+            | "gt"
+            | "quot"
+    ) || ident.ends_with("content")
+        || ident.ends_with("contents")
+        || ident.starts_with("system.")
+        || ident.starts_with("filelist")
+        || ident.starts_with("child")
+        || ident.starts_with("descendant")
+        || ident.ends_with("dupe")
+}
+
+/// Detects Everything character entities (`&colon:`, `&colon;`, `&bar:`, `&#58:`, `&#x3a:`, `&#58;`)
+/// and Everything 1.5 `#` preprocessor invocations (`#colon:`, `#eval:`, `#:`, `#[...]`) while
+/// preserving benign filenames such as `"R&D_report"` and `"issue-#12"`.
+fn has_everything_entity_or_preprocessor(bytes: &[u8]) -> bool {
+    let n = bytes.len();
+    for i in 0..n {
+        match bytes[i] {
+            b'&' => {
+                let j = i + 1;
+                if j >= n {
+                    continue;
+                }
+                if bytes[j] == b'#' {
+                    // Numeric character entity: `&#58:`, `&#58;`, `&#x3a:`, `&#124`, etc.
+                    let mut k = j + 1;
+                    if k < n && matches!(bytes[k], b'x' | b'X') {
+                        k += 1;
+                    }
+                    let digits_start = k;
+                    while k < n && bytes[k].is_ascii_hexdigit() {
+                        k += 1;
+                    }
+                    if k > digits_start {
+                        return true;
+                    }
+                } else {
+                    // Named character entity: `&name:` or `&name;`
+                    let mut k = j;
+                    while k < n
+                        && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'_' | b'-' | b'.'))
+                    {
+                        k += 1;
+                    }
+                    if k > j && matches!(bytes.get(k), Some(b':' | b';')) {
+                        return true;
+                    }
+                }
+            }
+            b'#' => {
+                let j = i + 1;
+                if j >= n {
+                    continue;
+                }
+                if matches!(bytes[j], b':' | b'[') {
+                    return true;
+                }
+                let mut k = j;
+                while k < n
+                    && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'_' | b'-' | b'.'))
+                {
+                    k += 1;
+                }
+                if k > j && matches!(bytes.get(k), Some(b':' | b'[')) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Rejects Everything character entities, `#` preprocessors, content-reading, filelist, hash,
+/// ADS, bare-drive, and scope-escape operators in MCP queries so a read-only MCP caller cannot
+/// read arbitrary file contents or escape `scope_root`.
+fn validate_mcp_search_query(query: &str, regex: bool) -> Result<(), String> {
+    if !regex && query.chars().any(|c| matches!(c, '|' | '<' | '>')) {
+        return Err(
+            "argument 'query' must not contain Everything scope-escape operators ('|', '<', '>')"
+                .to_string(),
+        );
+    }
+    let lower = query.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if has_everything_entity_or_preprocessor(bytes) {
+        return Err(
+            "argument 'query' must not contain Everything character entities or '#' preprocessor syntax"
+                .to_string(),
+        );
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b':' {
+            continue;
+        }
+        let mut start = idx;
+        while start > 0 {
+            let prev = bytes[start - 1];
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-' | b'.') {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        let ident = &lower[start..idx];
+        if !regex {
+            if ident.is_empty() {
+                return Err(
+                    "bare ':' (such as ADS ':Zone.Identifier') is forbidden in MCP search queries"
+                        .to_string(),
+                );
+            }
+            if ident.len() == 1 && ident.as_bytes()[0].is_ascii_alphabetic() {
+                return Err(
+                    "drive-letter path prefixes are forbidden in 'query'; use 'scope_root' instead"
+                        .to_string(),
+                );
+            }
+            if ident == "regex" {
+                return Err(
+                    "Everything operator 'regex:' is forbidden in 'query'; set boolean 'regex': true instead"
+                        .to_string(),
+                );
+            }
+            if start > 0 && bytes[start - 1] == b'[' {
+                return Err(
+                    "Everything preprocessor bracket syntax '[...:]' is forbidden in MCP search queries"
+                        .to_string(),
+                );
+            }
+            if !is_allowed_mcp_everything_operator(ident) {
+                return Err(format!(
+                    "Everything operator '{ident}:' is forbidden in MCP search queries"
+                ));
+            }
+        } else if !ident.is_empty() && is_blocked_mcp_everything_operator(ident) {
+            return Err(format!(
+                "Everything operator '{ident}:' is forbidden in MCP search queries"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_search_args(args: &Map<String, Value>) -> Result<ParsedSearchArgs, (i64, String)> {
     const ALLOWED_KEYS: &[&str] = &[
         "query",
@@ -435,10 +664,10 @@ fn parse_search_args(args: &Map<String, Value>) -> Result<ParsedSearchArgs, (i64
     if trimmed.is_empty() {
         return Err((-32602, "argument 'query' must not be empty".to_string()));
     }
-    if raw_query.contains('\0') {
+    if raw_query.contains('\0') || raw_query.chars().any(|c| c.is_control()) {
         return Err((
             -32602,
-            "argument 'query' must not contain NUL bytes".to_string(),
+            "argument 'query' must not contain NUL or control characters".to_string(),
         ));
     }
     if raw_query.chars().count() > MAX_QUERY_CHARS {
@@ -468,7 +697,9 @@ fn parse_search_args(args: &Map<String, Value>) -> Result<ParsedSearchArgs, (i64
                             .to_string(),
                     ));
                 }
-                Some(PathBuf::from(st))
+                let validated = rf_win::drives::validate_local_disk_path(st)
+                    .map_err(|e| (-32602, format!("invalid local 'scope_root': {e}")))?;
+                Some(validated)
             }
         }
         Some(_) => {
@@ -555,6 +786,8 @@ fn parse_search_args(args: &Map<String, Value>) -> Result<ParsedSearchArgs, (i64
     let match_case = parse_opt_bool("match_case")?;
     let include_hidden = parse_opt_bool("include_hidden")?;
 
+    validate_mcp_search_query(trimmed, regex).map_err(|msg| (-32602, msg))?;
+
     let max_results = match args.get("max_results") {
         None | Some(Value::Null) => DEFAULT_MAX_RESULTS,
         Some(v) => {
@@ -638,14 +871,17 @@ fn tool_search_everything(args: &Map<String, Value>) -> Result<Value, (i64, Stri
             })
             .collect();
 
+        // Never return Everything's raw unfiltered MFT `total_in_db` count, which would create a
+        // cross-ACL / hidden-file / scope-escape existence oracle. Report only the verified
+        // post-filter count (`results.len()`).
         let (status, available, total_in_db, message, is_error) = match outcome {
-            rf_win::everything::SearchOutcome::Completed { total_in_db, .. } => {
-                ("completed", true, Some(total_in_db), None, false)
+            rf_win::everything::SearchOutcome::Completed { .. } => {
+                ("completed", true, Some(results.len()), None, false)
             }
-            rf_win::everything::SearchOutcome::PartiallyIndexed { total_in_db, .. } => (
+            rf_win::everything::SearchOutcome::PartiallyIndexed { .. } => (
                 "partially_indexed",
                 true,
-                Some(total_in_db),
+                Some(results.len()),
                 Some("Everything only partially indexes the requested scope".to_string()),
                 false,
             ),
@@ -770,7 +1006,7 @@ fn tool_verify_sha256(args: &Map<String, Value>) -> Result<Value, (i64, String)>
         return Err((-32602, format!("invalid local 'sidecar_path': {e}")));
     }
     let sidecar = Path::new(trimmed);
-    if rf_core::sec::is_symlink_or_reparse(sidecar).unwrap_or(false) {
+    if crate::ce_doctor::is_reparse_point_fail_closed(sidecar) {
         let payload = json!({
             "sidecar_path": trimmed,
             "error": "refusing symlink/reparse point sidecar file",
@@ -778,7 +1014,12 @@ fn tool_verify_sha256(args: &Map<String, Value>) -> Result<Value, (i64, String)>
         return Ok(mcp_tool_result(payload, true));
     }
 
-    match rf_archive::checksum::verify_sha256_sidecar_file(sidecar, &|| false) {
+    let limits = rf_archive::checksum::VerifyLimits {
+        max_entries: Some(MCP_VERIFY_MAX_ENTRIES),
+        max_total_bytes: Some(MCP_VERIFY_MAX_TOTAL_BYTES),
+    };
+    match rf_archive::checksum::verify_sha256_sidecar_file_with_limits(sidecar, &limits, &|| false)
+    {
         Ok(report) => {
             let entries: Vec<Value> = report
                 .entries
@@ -1509,5 +1750,138 @@ mod tests {
             assert_eq!(resp["result"]["isError"], true);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn mcp_search_blocks_content_read_scope_escape_and_control_chars_and_bounds_verify_entries() {
+        for bad_query in [
+            "content:BEGIN PRIVATE KEY",
+            "ansicontent:secret",
+            "utf8content:sk-live-123",
+            "utf16content:token",
+            "utf16becontent:token",
+            "textplain:secret",
+            "binarycontent:deadbeef",
+            "hexcontent:deadbeef",
+            "nocontent:x",
+            "!UTF8CONTENT:secret",
+            "filelist:a.txt|b.txt",
+            "filelistfilename:list.efu",
+            "includefilelist:list.efu",
+            "parent:C:\\Windows",
+            "infolder:C:\\Users",
+            "child:secret.txt",
+            "descendant:secret.txt",
+            "root:C:\\",
+            "path:Windows",
+            "dupe:report",
+            "sizedupe:100",
+            "sha1:abc",
+            "eval:1",
+            "fromdisk:secret",
+            "content&colon:secret",
+            "content&#58:BEGIN PRIVATE KEY",
+            "content&#x3a:BEGIN PRIVATE KEY",
+            "report &#124: C&#58:\\Windows",
+            "report &#x7c: other",
+            "content&colon;secret",
+            "content&#58;secret",
+            "report &vert; other",
+            "report &bar: other",
+            "#colon:secret",
+            "#eval:1",
+            "[content:secret]",
+            "#[eval:1]",
+            "[len:5]",
+            "C:win.ini",
+            "d:",
+            "ancestor:C:\\Windows",
+            "shell:Startup",
+            "knownfolder:Desktop",
+            "ini:foo",
+            "exif:camera",
+            "tag:secret",
+            ":Zone.Identifier",
+            "report | C:\\Windows\\System32",
+            "<report|other>",
+            "C:\\Windows\\win.ini",
+            "regex:^secret",
+            "foo\r\nbar",
+            "foo\nbar",
+            "foo\tbar",
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 70,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_everything",
+                    "arguments": { "query": bad_query }
+                }
+            })
+            .to_string();
+            let resp = parse_resp(handle_jsonrpc_message(&req));
+            assert_eq!(
+                resp["error"]["code"], -32602,
+                "MCP search_everything must reject dangerous query {bad_query:?}"
+            );
+        }
+
+        // Benign queries (including `&`, `#`, allowlisted filename operators, and regex mode) pass.
+        for ok_query in ["R&D_report", "issue-#12", "ext:pdf report", "!ext:tmp notes"] {
+            let args = json!({ "query": ok_query });
+            assert!(
+                parse_search_args(args.as_object().unwrap()).is_ok(),
+                "benign MCP query {ok_query:?} must remain allowed"
+            );
+        }
+
+        // Valid regex query with alternation & non-capturing group must still pass argument parsing.
+        let regex_ok = json!({ "query": "(?:report|summary)_\\d+\\.pdf", "regex": true });
+        assert!(parse_search_args(regex_ok.as_object().unwrap()).is_ok());
+
+        // Relative `scope_root` must be rejected by `validate_local_disk_path`.
+        let rel_scope = json!({
+            "jsonrpc": "2.0",
+            "id": 71,
+            "method": "tools/call",
+            "params": {
+                "name": "search_everything",
+                "arguments": { "query": "report", "scope_root": "relative/sub" }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_resp(handle_jsonrpc_message(&rel_scope))["error"]["code"],
+            -32602
+        );
+
+        // `verify_sha256` rejects manifests exceeding `MCP_VERIFY_MAX_ENTRIES` (1,000) immediately.
+        let dir = temp_dir("verify-entry-cap");
+        let huge_sidecar = dir.join("many.sha256");
+        let zero = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let mut content = String::new();
+        for i in 0..=MCP_VERIFY_MAX_ENTRIES {
+            content.push_str(&format!("{zero}  file_{i}.bin\n"));
+        }
+        std::fs::write(&huge_sidecar, &content).unwrap();
+        let req_many = json!({
+            "jsonrpc": "2.0",
+            "id": 72,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_sha256",
+                "arguments": { "sidecar_path": huge_sidecar.display().to_string() }
+            }
+        })
+        .to_string();
+        let resp_many = parse_resp(handle_jsonrpc_message(&req_many));
+        assert_eq!(resp_many["result"]["isError"], true);
+        let text = resp_many["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("exceeding maximum allowed limit"),
+            "expected entry-cap rejection error, got: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

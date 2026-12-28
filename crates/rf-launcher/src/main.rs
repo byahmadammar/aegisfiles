@@ -27,31 +27,76 @@ unsafe extern "system" {
     fn SetDllDirectoryW(path_name: *const u16) -> i32;
 }
 
-/// Whether the first argument requests a headless AegisFiles `--ce-*` CLI command
+/// Whether a single argument requests a headless AegisFiles `--ce-*` CLI command
 /// (e.g. `--ce-doctor`, `--ce-mcp`, `--ce-verify-sha256=...`, `--ce-version`) that must run
 /// synchronously with inherited stdio and forward its exit code.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn is_ce_headless_arg(first: Option<&OsStr>) -> bool {
-    first
-        .and_then(OsStr::to_str)
+fn is_ce_headless_arg(arg: Option<&OsStr>) -> bool {
+    arg.and_then(OsStr::to_str)
         .is_some_and(|s| s.starts_with("--ce-"))
+}
+
+/// Whether ANY argument in `args` requests a headless AegisFiles `--ce-*` CLI command
+/// (handles e.g. `--json --ce-doctor` and `--trim-cache --ce-doctor` in addition to `--ce-doctor --json`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn has_ce_headless_arg<S: AsRef<OsStr>>(args: &[S]) -> bool {
+    args.iter().any(|a| is_ce_headless_arg(Some(a.as_ref())))
+}
+
+/// Returns `true` iff `path` exists as a plain regular file and is NOT a symlink or Windows reparse point.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_regular_non_reparse_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    meta.is_file()
+}
+
+/// Returns `true` iff `path` exists as a plain directory and is NOT a symlink or Windows reparse point.
+#[cfg(windows)]
+fn is_non_reparse_dir(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        && meta.is_dir()
 }
 
 /// Resolves the direct target executable for portable / Inno Setup layouts and synchronous
 /// `--ce-*` CLI pass-through: prefers `<root>\current\rustyfiles.exe`, then
-/// `<root>\current\<same-name>`, then sibling `rustyfiles.exe` (never self-exec).
+/// `<root>\current\<same-name>`, then sibling `rustyfiles.exe` (never self-exec, never reparse).
 #[cfg(windows)]
 fn resolve_direct_target(me: &Path) -> Option<PathBuf> {
-    let current_dir = me.parent().map(|d| d.join("current"));
+    let current_dir = me
+        .parent()
+        .map(|d| d.join("current"))
+        .filter(|d| is_non_reparse_dir(d));
     let current_rusty = current_dir.as_ref().map(|d| d.join("rustyfiles.exe"));
     let current_same = current_dir
         .as_ref()
         .and_then(|d| me.file_name().map(|n| d.join(n)));
     let sibling_rusty = me.with_file_name("rustyfiles.exe");
     current_rusty
-        .filter(|p| p.is_file() && p != me)
-        .or_else(|| current_same.filter(|p| p.is_file() && p != me))
-        .or_else(|| (sibling_rusty.is_file() && sibling_rusty != me).then_some(sibling_rusty))
+        .filter(|p| is_regular_non_reparse_file(p) && p != me)
+        .or_else(|| current_same.filter(|p| is_regular_non_reparse_file(p) && p != me))
+        .or_else(|| {
+            (is_regular_non_reparse_file(&sibling_rusty) && sibling_rusty != me)
+                .then_some(sibling_rusty)
+        })
 }
 
 #[cfg(windows)]
@@ -69,7 +114,7 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
 
     // Headless `--ce-*` CLI commands run synchronously with inherited stdio and forward exit code.
-    if is_ce_headless_arg(args.first().map(|a| a.as_os_str())) {
+    if has_ce_headless_arg(&args) {
         let Some(target) = resolve_direct_target(&me) else {
             return ExitCode::FAILURE;
         };
@@ -88,7 +133,7 @@ fn main() -> ExitCode {
     let update = me.with_file_name("Update.exe");
     // (no console window for Update.exe: it is a console program)
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let child = if update.is_file() {
+    let child = if is_regular_non_reparse_file(&update) {
         Command::new(&update)
             .arg("start")
             .arg("--")
@@ -118,11 +163,11 @@ fn main() {}
 
 #[cfg(test)]
 mod tests {
-    use super::is_ce_headless_arg;
+    use super::{has_ce_headless_arg, is_ce_headless_arg, is_regular_non_reparse_file};
     use std::ffi::OsStr;
 
     #[test]
-    fn recognizes_ce_headless_flags_only() {
+    fn recognizes_ce_headless_flags_in_any_position() {
         assert!(is_ce_headless_arg(Some(OsStr::new("--ce-doctor"))));
         assert!(is_ce_headless_arg(Some(OsStr::new("--ce-mcp"))));
         assert!(is_ce_headless_arg(Some(OsStr::new(
@@ -132,5 +177,34 @@ mod tests {
         assert!(!is_ce_headless_arg(None));
         assert!(!is_ce_headless_arg(Some(OsStr::new("--pick"))));
         assert!(!is_ce_headless_arg(Some(OsStr::new(r"C:\Users"))));
+
+        // Non-first position `--ce-*` flags must still trigger headless pass-through.
+        assert!(has_ce_headless_arg(&["--json", "--ce-doctor"]));
+        assert!(has_ce_headless_arg(&["--trim-cache", "--ce-doctor"]));
+        assert!(has_ce_headless_arg(&["--ce-doctor", "--json"]));
+        assert!(!has_ce_headless_arg(&["--pick", r"C:\Users"]));
+        assert!(!has_ce_headless_arg::<&str>(&[]));
+    }
+
+    #[test]
+    fn rejects_non_regular_and_symlink_targets_in_non_reparse_check() {
+        let dir = std::env::temp_dir().join(format!("rf-launcher-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("rustyfiles.exe");
+        std::fs::write(&real, b"bin").unwrap();
+
+        assert!(is_regular_non_reparse_file(&real));
+        assert!(!is_regular_non_reparse_file(&dir));
+        assert!(!is_regular_non_reparse_file(&dir.join("missing.exe")));
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.exe");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(!is_regular_non_reparse_file(&link));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

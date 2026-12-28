@@ -982,7 +982,7 @@ pub mod everything {
         if rtl_ui {
             "يعمل برنامج Everything بصلاحيات المسؤول (UIPI)، لذا لا يمكن التواصل معه بأمان من وضع المستخدم العادي. يرجى تشغيل Everything كمستخدم عادي مع تفعيل خدمة Everything Service. تم التبديل تلقائياً إلى البحث المحلي."
         } else {
-            "Everything is running elevated (blocked by Windows UIPI). Please run Everything as a standard user with Everything Service enabled. RustyFiles CE switched automatically to Native Search."
+            "Everything is running elevated (blocked by Windows UIPI). Please run Everything as a standard user with Everything Service enabled. AegisFiles switched automatically to Native Search."
         }
     }
 
