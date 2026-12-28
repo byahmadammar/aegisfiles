@@ -657,27 +657,110 @@ pub fn paste_clipboard_with(
 /// The folder the drag that is over a window now will be written into: named at its first ask, made at its drop.
 static DROP_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
+fn is_reparse_fail_closed(path: &Path) -> bool {
+    match rf_core::sec::is_symlink_or_reparse(path) {
+        Ok(is_rep) => is_rep,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+fn remove_dir_tree_no_reparse(path: &Path) {
+    if is_reparse_fail_closed(path) {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_dir() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return;
+    };
+    let mut all_ok = true;
+    for entry in rd {
+        let Ok(entry) = entry else {
+            all_ok = false;
+            continue;
+        };
+        let child = entry.path();
+        if is_reparse_fail_closed(&child) {
+            all_ok = false;
+            continue;
+        }
+        let Ok(cmeta) = std::fs::symlink_metadata(&child) else {
+            continue;
+        };
+        if cmeta.is_dir() {
+            remove_dir_tree_no_reparse(&child);
+        } else if std::fs::remove_file(&child).is_err() {
+            all_ok = false;
+        }
+    }
+    if all_ok && !is_reparse_fail_closed(path) {
+        let _ = std::fs::remove_dir(path);
+    }
+}
+
 /// Where dropped virtual files are written, a folder per drop.
 pub fn drops_root() -> PathBuf {
-    std::env::temp_dir().join("rustyfiles-drop")
+    crate::portable::data_dir()
+        .map(|d| d.join("cache").join("rustyfiles-drop"))
+        .unwrap_or_else(|| std::env::temp_dir().join("rustyfiles-drop"))
 }
 
 /// A drop's folder that has been there this long is removed at a later drop (a copy out of it has long finished).
 const DROP_KEEP: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
+fn ensure_safe_drop_root(root: &Path) -> Option<()> {
+    if let Some(pdata) = crate::portable::data_dir() {
+        let cache_root = pdata.join("cache");
+        if root.starts_with(&cache_root) {
+            crate::portable::ensure_safe_cache_subdir_in(Some(&pdata), "rustyfiles-drop", root)
+                .ok()?;
+        }
+    }
+    if let Some(parent) = root.parent()
+        && !parent.as_os_str().is_empty()
+        && std::fs::symlink_metadata(parent).is_err()
+    {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    crate::portable::ensure_non_reparse_dir_step(root).ok()
+}
+
+fn ensure_safe_drop_dir(root: &Path, dir: &Path) -> Option<()> {
+    ensure_safe_drop_root(root)?;
+    crate::portable::ensure_non_reparse_dir_step(dir).ok()
+}
+
 fn sweep_old_drops(root: &Path, keep: std::time::Duration) {
+    if let Some(pdata) = crate::portable::data_dir() {
+        let cache_root = pdata.join("cache");
+        if root.starts_with(&cache_root) && is_reparse_fail_closed(&cache_root) {
+            return;
+        }
+    }
+    if is_reparse_fail_closed(root) {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(root) else {
         return;
     };
     for e in rd.flatten() {
-        let old = e
-            .metadata()
+        let p = e.path();
+        if is_reparse_fail_closed(&p) {
+            continue;
+        }
+        let old = std::fs::symlink_metadata(&p)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age > keep);
         if old {
-            let _ = std::fs::remove_dir_all(e.path());
+            remove_dir_tree_no_reparse(&p);
         }
     }
 }
@@ -717,7 +800,7 @@ pub fn drag_paths_under(data: &IDataObject, fetch: bool, root: &Path) -> Option<
     let dir = slot.take().unwrap_or_else(|| new_drop_dir(root));
     drop(slot);
     sweep_old_drops(root, DROP_KEEP);
-    std::fs::create_dir_all(&dir).ok()?;
+    ensure_safe_drop_dir(root, &dir)?;
     let pasted = write_all(data, &dir, &mut |_| {}, &AtomicBool::new(false));
     match pasted {
         Ok(p) => {
@@ -772,7 +855,7 @@ fn keep_under(paths: Vec<PathBuf>, temp: &Path, root: &Path) -> Vec<PathBuf> {
         return paths;
     }
     let dir = new_drop_dir(root);
-    if std::fs::create_dir_all(&dir).is_err() {
+    if ensure_safe_drop_dir(root, &dir).is_none() {
         return paths;
     }
     sweep_old_drops(root, DROP_KEEP);
@@ -788,7 +871,7 @@ fn keep_under(paths: Vec<PathBuf>, temp: &Path, root: &Path) -> Vec<PathBuf> {
                 Ok(()) => to,
                 Err(e) => {
                     log::info!("drop: {} is dropped as it is ({e})", p.display());
-                    let _ = std::fs::remove_dir_all(&to);
+                    remove_dir_tree_no_reparse(&to);
                     let _ = std::fs::remove_file(&to);
                     p
                 }

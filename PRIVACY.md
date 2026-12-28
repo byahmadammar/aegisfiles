@@ -1,7 +1,7 @@
 # Privacy Policy (`AegisFiles`)
 
 > **Important Scope & Upstream Attribution Notice**  
-> This document applies to **AegisFiles `v1.3.1`** (`byahmadammar/aegisfiles`), an independent, unofficial MIT-licensed crash-hardened Portable distribution built on [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) (`v1.3.1`, Copyright (c) 2026 Özer Güzel; Copyright (c) 2026 Ahmed Ammar `@byahmadammar`).
+> This document applies to **AegisFiles `v1.3.2`** (`byahmadammar/aegisfiles`), an independent, unofficial MIT-licensed crash-hardened Portable distribution built on [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) (`v1.3.1`, Copyright (c) 2026 Özer Güzel; Copyright (c) 2026 Ahmed Ammar `@byahmadammar`).
 
 ---
 

@@ -237,7 +237,9 @@ pub fn set_video_thumbnail(f: fn(&Path, u32) -> Option<Bgra>) {
 
 /// The folder of [`stand_in`]s.
 fn stand_in_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join("rustyfiles-icon-types")
+    crate::portable::data_dir()
+        .map(|d| d.join("cache").join("rustyfiles-icon-types"))
+        .unwrap_or_else(|| std::env::temp_dir().join("rustyfiles-icon-types"))
 }
 
 /// A local stand-in whose icon is a type's, for an item the shell cannot be asked about: one on an SFTP server, whose
@@ -258,13 +260,30 @@ pub fn stand_in(is_dir: bool, ext: &str) -> std::path::PathBuf {
 }
 
 pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
-    if path.starts_with(stand_in_dir()) && !path.exists() {
-        let _ = std::fs::create_dir_all(stand_in_dir());
-        let _ = if path.file_name().is_some_and(|n| n == "folder") {
-            std::fs::create_dir(path)
-        } else {
-            std::fs::write(path, b"")
-        };
+    let sid = stand_in_dir();
+    if path.starts_with(&sid) && std::fs::symlink_metadata(path).is_err() {
+        let dir_ok = crate::portable::ensure_safe_cache_subdir(
+            "rustyfiles-icon-types",
+            &std::env::temp_dir().join("rustyfiles-icon-types"),
+        )
+        .is_ok_and(|d| d == sid);
+        let path_ok = matches!(
+            rf_core::sec::is_symlink_or_reparse(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        if dir_ok && path_ok {
+            if path.file_name().is_some_and(|n| n == "folder") {
+                let _ = std::fs::create_dir(path);
+            } else {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                const FILE_FLAG_OPEN_REPARSE_POINT_RAW: u32 = 0x0020_0000;
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT_RAW)
+                    .open(path);
+            }
+        }
     }
     if matches!(kind, Kind::Thumbnail) {
         if let Some(b) = design_thumbnail(path, size) {

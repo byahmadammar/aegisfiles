@@ -45,6 +45,105 @@ pub fn data_dir() -> Option<PathBuf> {
     .clone()
 }
 
+fn is_reparse_fail_closed(path: &Path) -> bool {
+    match rf_core::sec::is_symlink_or_reparse(path) {
+        Ok(is_rep) => is_rep,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+/// Ensures `dir` exists as a plain non-reparse directory, checking BEFORE and AFTER creation so
+/// an existing symlink/junction is never traversed by directory creation or child writes.
+pub(crate) fn ensure_non_reparse_dir_step(dir: &Path) -> std::io::Result<()> {
+    if is_reparse_fail_closed(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing symlink/reparse point directory: {}", dir.display()),
+        ));
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("expected directory, found non-directory: {}", dir.display()),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::create_dir(dir) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(ce) => return Err(ce),
+            }
+            if !matches!(rf_core::sec::is_symlink_or_reparse(dir), Ok(false))
+                || !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing symlink/reparse point directory: {}", dir.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Ensures `<portable_data>\cache\<subdir>` (when `portable_data` is `Some`) or `fallback` exists
+/// with BOTH `cache` and `<subdir>` verified non-reparse BEFORE and AFTER creation. Prevents an
+/// interior `<PortableRoot>\data\cache` junction from redirecting writes outside `<PortableRoot>`.
+pub fn ensure_safe_cache_subdir_in(
+    portable_data: Option<&Path>,
+    subdir: &str,
+    fallback: &Path,
+) -> std::io::Result<PathBuf> {
+    if subdir.is_empty()
+        || subdir == "."
+        || subdir == ".."
+        || subdir.contains(['/', '\\', '\0'])
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid cache subdir name: {subdir:?}"),
+        ));
+    }
+    if let Some(pdata) = portable_data {
+        match std::fs::symlink_metadata(pdata) {
+            Ok(_) => {
+                if !pdata.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("portable data root is not a directory: {}", pdata.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(pdata)?;
+            }
+            Err(e) => return Err(e),
+        }
+        let cache_root = pdata.join("cache");
+        ensure_non_reparse_dir_step(&cache_root)?;
+        let sub = cache_root.join(subdir);
+        ensure_non_reparse_dir_step(&sub)?;
+        Ok(sub)
+    } else {
+        if let Some(parent) = fallback.parent()
+            && !parent.as_os_str().is_empty()
+            && std::fs::symlink_metadata(parent).is_err()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        ensure_non_reparse_dir_step(fallback)?;
+        Ok(fallback.to_path_buf())
+    }
+}
+
+/// Portable-aware cache staging helper: creates and verifies `<PortableRoot>\data\cache\<subdir>`
+/// when Portable Mode is active, else creates and verifies `fallback`.
+pub fn ensure_safe_cache_subdir(subdir: &str, fallback: &Path) -> std::io::Result<PathBuf> {
+    ensure_safe_cache_subdir_in(data_dir().as_deref(), subdir, fallback)
+}
+
 /// The portable copy's own launcher: prefers `<root>\rustyfiles.exe` (Velopack stub) and falls
 /// back to `<root>\current\rustyfiles-launcher.exe` (CE Portable Beta layout with
 /// `Launch_RustyFiles_Portable.cmd`). `None` for an installed copy.
@@ -92,7 +191,7 @@ pub fn mark_window(hwnd: isize, app_id: &str) {
             )?;
             store.SetValue(
                 &PKEY_AppUserModel_RelaunchDisplayNameResource,
-                &PROPVARIANT::from("RustyFiles CE"),
+                &PROPVARIANT::from("AegisFiles"),
             )?;
             store.SetValue(
                 &PKEY_AppUserModel_RelaunchIconResource,
@@ -238,5 +337,45 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn ensure_safe_cache_subdir_rejects_interior_cache_junction_without_creating_child() {
+        let base = std::env::temp_dir().join(format!("rf-win-portable-cache-{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("rf-win-portable-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let cache_link = base.join("cache");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &cache_link.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .expect("spawn cmd mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let err = ensure_safe_cache_subdir_in(Some(&base), "ftp", &outside.join("fb"))
+            .expect_err("interior cache junction must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            !outside.join("ftp").exists(),
+            "subdir must NOT be created inside junction target"
+        );
+
+        let _ = std::fs::remove_dir(&cache_link);
+        let ok = ensure_safe_cache_subdir_in(Some(&base), "ftp", &outside.join("fb")).unwrap();
+        assert_eq!(ok, base.join("cache").join("ftp"));
+        assert!(ok.is_dir());
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

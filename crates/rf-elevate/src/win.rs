@@ -105,12 +105,32 @@ pub fn is_elevated() -> bool {
     }
 }
 
-/// `C:\Program Files` (the native one: ProgramW6432 is set for every process on a 64-bit Windows, ProgramFiles otherwise).
+/// `C:\Program Files`, resolved via `SHGetKnownFolderPath(FOLDERID_ProgramFiles)` rather than
+/// untrusted process environment variables.
 fn program_files() -> PathBuf {
-    std::env::var_os("ProgramW6432")
-        .or_else(|| std::env::var_os("ProgramFiles"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+    if let Ok(p) = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) } {
+        let s = unsafe { p.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
+        if let Some(s) = s.filter(|s| !s.is_empty()) {
+            return PathBuf::from(s);
+        }
+    }
+    PathBuf::from(r"C:\Program Files")
+}
+
+fn is_reparse_point_win(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT_RAW: u32 = 0x0400;
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => Ok(
+            m.file_type().is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_RAW) != 0,
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Where the task's copy of the helper lies.
@@ -190,7 +210,20 @@ pub fn install(sid: &str) -> u32 {
         if same_file(&src, &target) {
             return Ok(());
         }
-        std::fs::create_dir_all(target.parent().expect("a folder"))?;
+        let parent = target.parent().expect("a folder");
+        if is_reparse_point_win(parent)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing reparse point install directory",
+            ));
+        }
+        std::fs::create_dir_all(parent)?;
+        if is_reparse_point_win(parent)? || is_reparse_point_win(&target)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing reparse point install target",
+            ));
+        }
         // A copy that is running (serving) can't be overwritten but can be renamed: the old one goes aside and is removed at the
         // next start of Windows.
         if target.exists() && std::fs::remove_file(&target).is_err() {

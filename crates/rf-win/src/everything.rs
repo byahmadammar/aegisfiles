@@ -152,7 +152,7 @@ pub fn everything_uipi_guidance(rtl_ui: bool) -> &'static str {
     if rtl_ui {
         "يعمل برنامج Everything بصلاحيات المسؤول (UIPI)، لذا لا يمكن التواصل معه بأمان من وضع المستخدم العادي. يرجى تشغيل Everything كمستخدم عادي مع تفعيل خدمة Everything Service. تم التبديل تلقائياً إلى البحث المحلي."
     } else {
-        "Everything is running elevated (blocked by Windows UIPI). Please run Everything as a standard user with Everything Service enabled. RustyFiles CE switched automatically to Native Search."
+        "Everything is running elevated (blocked by Windows UIPI). Please run Everything as a standard user with Everything Service enabled. AegisFiles switched automatically to Native Search."
     }
 }
 
@@ -728,7 +728,7 @@ pub fn refresh_cached_status() -> bool {
 /// when the cache is cold or stale, returning immediately without blocking the caller (`B02-09`).
 pub fn trigger_status_refresh_background() {
     if !STATUS_REFRESH_INFLIGHT.swap(true, Ordering::AcqRel) {
-        let _ = std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("rf-ev-status".into())
             .spawn(|| {
                 struct ResetInflight;
@@ -741,6 +741,9 @@ pub fn trigger_status_refresh_background() {
                 let _ = refresh_cached_status();
             });
         // If thread spawn ever fails under extreme resource pressure, clear the flag immediately.
+        if spawn_res.is_err() {
+            STATUS_REFRESH_INFLIGHT.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -3837,6 +3840,22 @@ fn expand_token_with_grouping(token: &str) -> Result<(String, bool), ()> {
     }
 }
 
+/// Outcome of expanding Arabic terms in a formatted Everything IPC query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArabicIpcExpandOutcome {
+    /// Arabic tokens were expanded into safe Everything PCRE `regex:"..."` expressions.
+    Expanded(String),
+    /// No Arabic expansion applied (ASCII-only, explicit regex, or pure tatweel/diacritics).
+    Unchanged(String),
+    /// Arabic regex expansion exceeded safety caps (`>48` elements, `>1` interior `*`, `>4` `?`,
+    /// `>8` expanded tokens, or `>4 KiB` output). Callers in `Automatic` mode MUST fall back to
+    /// Native Search instead of issuing un-normalized Arabic with `MATCHDIACRITICS` (0 hits).
+    FallbackRequired(&'static str),
+}
+
+const ARABIC_FALLBACK_REASON: &str =
+    "Arabic query exceeds safe Everything regex limits; falling back to Native Search";
+
 /// Expands plain Arabic tokens, grouped `(a|b)` / `<a|b>` expressions, quoted Arabic phrases, and
 /// `path:`/`folder:`/`file:`/`stem:`/`startwith:`/`endwith:`/`exact:`/`nopath:` Arabic terms
 /// inside a formatted Everything query into PCRE `regex:"..."` character-class expressions
@@ -3845,19 +3864,17 @@ fn expand_token_with_grouping(token: &str) -> Result<(String, bool), ()> {
 /// Presentation Forms, tatweel, diacritics, and bidi marks).
 ///
 /// Enforces strict wildcard collapsing and size caps to prevent PCRE ReDoS and IPC bloat.
-/// Returns `(expanded_query, arabic_expanded)`. Leaves `filters.regex`, explicit `regex:` queries
-/// (including `(regex:...)`, `<regex:...>`, and `content:regex:...`), quoted scope paths, and
-/// other Everything operators (`ext:`, `size:`, `dm:`, empty `folder:`/`file:`, etc.) untouched.
-pub fn expand_arabic_query_for_everything_ipc(
+/// Returns [`ArabicIpcExpandOutcome::FallbackRequired`] whenever any safety limit is exceeded.
+pub fn expand_arabic_query_for_everything_ipc_checked(
     formatted_query: &str,
     filters: &SearchFilters,
-) -> (String, bool) {
+) -> ArabicIpcExpandOutcome {
     if filters.regex || !has_arabic_codepoint(formatted_query) {
-        return (formatted_query.to_string(), false);
+        return ArabicIpcExpandOutcome::Unchanged(formatted_query.to_string());
     }
     let tokens = split_query_tokens(formatted_query);
     if tokens.iter().any(|t| token_has_explicit_regex(t)) {
-        return (formatted_query.to_string(), false);
+        return ArabicIpcExpandOutcome::Unchanged(formatted_query.to_string());
     }
     let mut expanded_any = false;
     let mut expanded_count = 0usize;
@@ -3895,7 +3912,9 @@ pub fn expand_arabic_query_for_everything_ipc(
                             if expanded_count > MAX_ARABIC_EXPANDED_TOKENS
                                 || total_bytes > MAX_ARABIC_EXPANDED_QUERY_BYTES
                             {
-                                return (formatted_query.to_string(), false);
+                                return ArabicIpcExpandOutcome::FallbackRequired(
+                                    ARABIC_FALLBACK_REASON,
+                                );
                             }
                             out_tokens.push(combined);
                             expanded_any = true;
@@ -3903,7 +3922,9 @@ pub fn expand_arabic_query_for_everything_ipc(
                         }
                         ArabicExpandResult::NotApplicable => {}
                         ArabicExpandResult::LimitExceeded => {
-                            return (formatted_query.to_string(), false);
+                            return ArabicIpcExpandOutcome::FallbackRequired(
+                                ARABIC_FALLBACK_REASON,
+                            );
                         }
                     }
                 }
@@ -3918,7 +3939,7 @@ pub fn expand_arabic_query_for_everything_ipc(
             continue;
         }
         let Ok((expanded, exp)) = expand_token_with_grouping(token) else {
-            return (formatted_query.to_string(), false);
+            return ArabicIpcExpandOutcome::FallbackRequired(ARABIC_FALLBACK_REASON);
         };
         if exp {
             expanded_count += 1;
@@ -3927,15 +3948,29 @@ pub fn expand_arabic_query_for_everything_ipc(
         if expanded_count > MAX_ARABIC_EXPANDED_TOKENS
             || total_bytes > MAX_ARABIC_EXPANDED_QUERY_BYTES
         {
-            return (formatted_query.to_string(), false);
+            return ArabicIpcExpandOutcome::FallbackRequired(ARABIC_FALLBACK_REASON);
         }
         out_tokens.push(expanded);
         expanded_any |= exp;
     }
     if expanded_any {
-        (out_tokens.join(" "), true)
+        ArabicIpcExpandOutcome::Expanded(out_tokens.join(" "))
     } else {
-        (formatted_query.to_string(), false)
+        ArabicIpcExpandOutcome::Unchanged(formatted_query.to_string())
+    }
+}
+
+/// Compatibility wrapper around [`expand_arabic_query_for_everything_ipc_checked`] returning
+/// `(expanded_query, arabic_expanded)`. Leaves `filters.regex`, explicit `regex:` queries,
+/// quoted scope paths, and other Everything operators untouched.
+pub fn expand_arabic_query_for_everything_ipc(
+    formatted_query: &str,
+    filters: &SearchFilters,
+) -> (String, bool) {
+    match expand_arabic_query_for_everything_ipc_checked(formatted_query, filters) {
+        ArabicIpcExpandOutcome::Expanded(q) => (q, true),
+        ArabicIpcExpandOutcome::Unchanged(q) => (q, false),
+        ArabicIpcExpandOutcome::FallbackRequired(_) => (formatted_query.to_string(), false),
     }
 }
 
@@ -3998,7 +4033,14 @@ fn search_stream_with_extra_flags(
         return SearchOutcome::RootNotIndexed;
     }
     let formatted = build_query(raw_query, scope_root, filters);
-    let (formatted, arabic_expanded) = expand_arabic_query_for_everything_ipc(&formatted, filters);
+    let (formatted, arabic_expanded) =
+        match expand_arabic_query_for_everything_ipc_checked(&formatted, filters) {
+            ArabicIpcExpandOutcome::Expanded(q) => (q, true),
+            ArabicIpcExpandOutcome::Unchanged(q) => (q, false),
+            ArabicIpcExpandOutcome::FallbackRequired(reason) => {
+                return SearchOutcome::UnsupportedSyntax(reason.to_string());
+            }
+        };
     let mut search_flags = (if arabic_expanded { 0 } else { MATCHDIACRITICS }) | extra_flags;
     if filters.match_case {
         search_flags |= MATCHCASE;
@@ -6236,6 +6278,8 @@ mod tests {
         assert!(classify_uipi_or_ipc_error(true, false, 0, true));
         assert!(!classify_uipi_or_ipc_error(true, false, 1460, false));
         assert!(everything_uipi_guidance(false).contains("UIPI"));
+        assert!(everything_uipi_guidance(false).contains("AegisFiles"));
+        assert!(!everything_uipi_guidance(false).contains("RustyFiles CE"));
         assert!(everything_uipi_guidance(true).contains("UIPI"));
         assert!(should_skip_root_scan(true, ScopeCoverage::Complete));
         assert!(!should_skip_root_scan(false, ScopeCoverage::Complete));
@@ -7044,6 +7088,13 @@ mod tests {
                 !exp_stars && q_stars == redos_pat,
                 "ReDoS pattern ({redos_pat}) must bail out safely instead of emitting backtracking regex"
             );
+            assert!(
+                matches!(
+                    expand_arabic_query_for_everything_ipc_checked(redos_pat, &defaults),
+                    ArabicIpcExpandOutcome::FallbackRequired(_)
+                ),
+                "ReDoS pattern ({redos_pat}) must signal FallbackRequired so Automatic mode falls back to Native Search"
+            );
         }
 
         let (q_phrase, exp_phrase) =
@@ -7055,6 +7106,13 @@ mod tests {
         assert!(
             !exp_huge && q_huge == huge_arabic,
             "oversized Arabic token must bail out cleanly instead of exploding PCRE size"
+        );
+        assert!(
+            matches!(
+                expand_arabic_query_for_everything_ipc_checked(&huge_arabic, &defaults),
+                ArabicIpcExpandOutcome::FallbackRequired(_)
+            ),
+            "oversized Arabic token (>48 chars) must signal FallbackRequired for Native Search fallback"
         );
 
         // Allah ligature `U+FDF2` (`ﷲ`) expands to `الله` classes matching `rf-core`.
