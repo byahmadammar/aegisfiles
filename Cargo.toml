@@ -32,21 +32,21 @@ gpui-kit = "1.0.0"
 anyhow = "1"
 thiserror = "2"
 log = "0.4"
-parking_lot = "0.12"
+parking_lot = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.9"
+toml = "1.2"
 crossbeam-channel = "0.5"
 futures = "0.3"
-notify = "8"
+notify = "9"
 raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false }
 rayon = "1"
-dirs = "6"
+dirs = "7"
 chrono = "0.4"
-md-5 = "0.10"
-sha1 = "0.10"
-sha2 = "0.10"
+md-5 = "0.11"
+sha1 = "0.11"
+sha2 = "0.11"
 crc32fast = "1"
 regex = "1"
 rf-archive = { path = "crates/rf-archive" }
@@ -55,14 +55,14 @@ tar = { version = "0.4", default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 zstd = { version = "0.14", default-features = false, features = ["zstdmt"] }
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "aes-crypto"] }
-sevenz-rust2 = { version = "0.24", default-features = false, features = ["compress", "aes256"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress", "aes256"] }
 hadris-iso = { version = "3.0.0-rc.3", default-features = false, features = ["std", "sync"] }
 hadris-fs = "3.0.0-rc.3"
 hadris-io = "3.0.0-rc.3"
 hadris-udf = { version = "3.0.0-rc.3", default-features = false, features = ["std", "sync"] }
 hadris-storage = "3.0.0-rc.3"
-lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz", "encoder"] }
-windows = { version = "0.62", features = [
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
+windows = { version = "0.101", features = [
     "Data_Pdf",
     # Windows.Media.Ocr: the text in a picture, read on this PC in the user's installed languages (rf-win ocr.rs)
     "Globalization",
@@ -181,9 +181,9 @@ windows = { version = "0.62", features = [
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
 ] }
-windows-core = "0.62"
+windows-core = "0.101"
 # IIterable / IVectorView for the window exclusion list of a capture session (windows-rs 0.62 does not ship them)
-windows-collections = "0.3"
+windows-collections = "0.101"
 
 [profile.dev]
 # Keep debug builds snappy: optimize deps, keep our code debuggable.

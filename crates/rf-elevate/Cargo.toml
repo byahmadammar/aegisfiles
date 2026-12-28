@@ -23,7 +23,7 @@ embed-resource = "3"
 # many other dependencies (pictures, fonts, archives) end up in the elevated program).
 [target.'cfg(windows)'.dependencies]
 rayon.workspace = true
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Globalization",

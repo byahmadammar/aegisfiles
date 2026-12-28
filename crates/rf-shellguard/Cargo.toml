@@ -20,7 +20,7 @@ embed-resource = "3"
 
 # Tiny on purpose: std and the windows crate, nothing else (no GPUI, no rf-app, no serde, no logging crate).
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
