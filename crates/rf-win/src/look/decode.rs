@@ -280,7 +280,7 @@ fn svg(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
 /// (`data:`). usvg's default opens whatever path the href names, so showing a folder with an SVG in it made rustyfiles read
 /// any local file, or connect to another computer's share and offer the user's sign-in there (reported privately). Icon packs
 /// were already drawn this way (`icon_theme.rs`).
-pub(crate) fn svg_options<'a>() -> resvg::usvg::Options<'a> {
+pub(crate) fn svg_options() -> resvg::usvg::Options {
     resvg::usvg::Options::default()
 }
 
