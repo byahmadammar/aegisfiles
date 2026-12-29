@@ -401,11 +401,13 @@ impl ConflictView {
             .gap_1()
             .px_4();
         for (i, c) in self.list.iter().take(SHOWN).enumerate() {
-            let name = c
+            let raw_name = c
                 .src
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let has_bidi_spoof = crate::rtl::has_bidi_override_spoof(&raw_name);
+            let name = crate::rtl::display_filename(&raw_name);
             let (src_newer, dst_newer) = newer_flags(c);
             let options: Vec<Resolve> = if c.mismatched() {
                 vec![Resolve::KeepBoth, Resolve::Skip]
@@ -433,12 +435,31 @@ impl ConflictView {
                             .min_w_0()
                             .gap(px(2.))
                             .child(
-                                div()
-                                    .text_sm()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(name),
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(name),
+                                    )
+                                    .when(has_bidi_spoof, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1()
+                                                .rounded(px(3.))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.danger)
+                                                .child("[!BiDi]"),
+                                        )
+                                    }),
                             )
                             .child(side(
                                 p,
@@ -530,7 +551,7 @@ impl Render for ConflictView {
         let n = self.list.len();
         let place = |c: Option<&Conflict>, dst: bool| {
             c.and_then(|c| if dst { c.dst.parent() } else { c.src.parent() })
-                .map(rf_core::history::display_name)
+                .map(|d| crate::rtl::display_filename(&rf_core::history::display_name(d)))
                 .unwrap_or_default()
         };
         let route = format!(
@@ -548,11 +569,13 @@ impl Render for ConflictView {
         let single = (n == 1).then(|| {
             let c = &self.list[0];
             let (src_newer, dst_newer) = newer_flags(c);
-            let name = c
+            let raw_name = c
                 .src
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let has_bidi_spoof = crate::rtl::has_bidi_override_spoof(&raw_name);
+            let name = crate::rtl::display_filename(&raw_name);
             h_flex()
                 .mx_6()
                 .mb_3()
@@ -573,12 +596,31 @@ impl Render for ConflictView {
                         .min_w_0()
                         .gap(px(2.))
                         .child(
-                            div()
-                                .text_sm()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(name),
+                            h_flex()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(name),
+                                )
+                                .when(has_bidi_spoof, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1()
+                                            .rounded(px(3.))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.danger)
+                                            .child("[!BiDi]"),
+                                    )
+                                }),
                         )
                         .child(side(
                             &p,

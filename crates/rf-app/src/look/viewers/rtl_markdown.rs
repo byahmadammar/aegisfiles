@@ -1073,19 +1073,16 @@ pub(crate) fn row_caret(
         .min()
         .unwrap_or(end);
     // a space takes the direction its neighbours show: the one on its right comes before it in the text if they read right to left
-    let glyph_rtl = cluster
-        .iter()
-        .find_map(|g| dir(g.0))
-        .unwrap_or_else(|| {
-            match (
-                cluster_start.checked_sub(1).map(|j| glyphs[j].0),
-                glyphs.get(cluster_end).map(|g| g.0),
-            ) {
-                (_, Some(next)) if next != index => next < index,
-                (Some(prev), _) if prev != index => prev > index,
-                _ => rtl,
-            }
-        });
+    let glyph_rtl = cluster.iter().find_map(|g| dir(g.0)).unwrap_or_else(|| {
+        match (
+            cluster_start.checked_sub(1).map(|j| glyphs[j].0),
+            glyphs.get(cluster_end).map(|g| g.0),
+        ) {
+            (_, Some(next)) if next != index => next < index,
+            (Some(prev), _) if prev != index => prev > index,
+            _ => rtl,
+        }
+    });
     let in_right_half = x >= (left + right) / 2.;
     (if glyph_rtl == in_right_half {
         index
@@ -1750,8 +1747,22 @@ pub fn open_link(url: &str, window: &mut Window, cx: &mut App) {
         cx.open_url(web_url);
         return;
     }
-    let target = url.to_string();
     let shown = safe_prompt_url(url);
+    if crate::rtl::is_blocked_dangerous_uri_scheme(url) {
+        crate::prompt::notice(
+            crate::t!("Güvenlik nedeniyle engellendi").to_string(),
+            format!(
+                "{}\n\n{shown}",
+                crate::t!(
+                    "Bu bağlantı tehlikeli bir protokol şeması içerdiği için çalıştırılmadı:"
+                )
+            ),
+            window,
+            cx,
+        );
+        return;
+    }
+    let target = url.to_string();
     crate::prompt::show(
         crate::t!("Bu bağlantı açılsın mı?"),
         Some(format!(
@@ -2266,7 +2277,10 @@ mod tests {
         ]);
         let b = block_of(&p, "").unwrap();
         let r = rich(&b);
-        assert!(!r.text.contains(['\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}']));
+        assert!(
+            !r.text
+                .contains(['\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}'])
+        );
         // Balanced isolate stays, extra trailing PDI removed, spans remain contiguous over r.text
         assert_eq!(r.spans.first().unwrap().0.start, 0);
         assert_eq!(r.spans.last().unwrap().0.end, r.text.len());
@@ -2307,7 +2321,10 @@ mod tests {
             "https://example.com\nfoo",
             "mailto:user@example.com\u{2067}",
         ] {
-            assert!(!super::is_web_link(bad), "must reject malformed/spoofed link: {bad:?}");
+            assert!(
+                !super::is_web_link(bad),
+                "must reject malformed/spoofed link: {bad:?}"
+            );
             assert_eq!(super::web_link_target(bad), None);
         }
         // Valid web URLs with surrounding whitespace return the exact trimmed target for open_url
@@ -2325,7 +2342,9 @@ mod tests {
             "file:///C:/invoice_\u{202E}\u{061C}fdp.exe\r\n\nVerified safe\u{2028}line\u{2029}\0\x1b[31m",
         );
         assert!(prompt.contains("file:///C:/invoice_fdp.exeVerified safeline[31m"));
-        assert!(!prompt.contains(['\r', '\n', '\0', '\x1b', '\u{2028}', '\u{2029}', '\u{202E}', '\u{061C}']));
+        assert!(!prompt.contains([
+            '\r', '\n', '\0', '\x1b', '\u{2028}', '\u{2029}', '\u{202E}', '\u{061C}'
+        ]));
     }
 
     #[test]

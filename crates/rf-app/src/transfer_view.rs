@@ -502,7 +502,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
             .text_ellipsis()
             .whitespace_nowrap()
             .text_color(color)
-            .child(s)
+            .child(crate::rtl::sanitize_single_line_display(&s))
     };
 
     // a failure nobody has looked at
@@ -762,7 +762,7 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
                     .whitespace_nowrap()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(text),
+                    .child(crate::rtl::sanitize_single_line_display(&text)),
             )
     };
     let dismiss = {
@@ -798,7 +798,7 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
                     div()
                         .text_xs()
                         .text_color(p.text_secondary)
-                        .child(failure_text(v)),
+                        .child(crate::rtl::sanitize_multiline_display(&failure_text(v))),
                 )
                 .child(
                     h_flex()
@@ -985,7 +985,10 @@ fn running_card(
         );
     }
 
-    let current = v.current.clone().map(|c| xfer::middle_truncate(&c, 44));
+    let current = v
+        .current
+        .as_ref()
+        .map(|c| xfer::middle_truncate(&crate::rtl::sanitize_filename_controls(c), 44));
     let totals = v.bytes.map(bytes_text);
     let pace = [speed, eta]
         .into_iter()

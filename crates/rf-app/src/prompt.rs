@@ -959,7 +959,7 @@ impl DialogView {
                             .min_w_0()
                             .truncate()
                             .text_sm()
-                            .child(c.label.clone()),
+                            .child(crate::rtl::display_filename(&c.label)),
                     )
                     .child(
                         div()
@@ -1209,16 +1209,16 @@ impl Render for DialogView {
                                 .p_6()
                                 .gap_3()
                                 .child(
+                                    div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
+                                        crate::rtl::sanitize_single_line_display(&self.title),
+                                    ),
+                                )
+                                .children(self.message.as_ref().map(|m| {
                                     div()
-                                        .text_lg()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(self.title.clone()),
-                                )
-                                .children(
-                                    self.message.clone().map(|m| {
-                                        div().text_sm().text_color(p.text_secondary).child(m)
-                                    }),
-                                )
+                                        .text_sm()
+                                        .text_color(p.text_secondary)
+                                        .child(crate::rtl::sanitize_multiline_display(m))
+                                }))
                                 .children(self.input.as_ref().map(|i| {
                                     text_box(
                                         i,
@@ -1244,11 +1244,12 @@ impl Render for DialogView {
                                     )
                                 }))
                                 .children(self.body.as_ref().map(|b| b.view.clone()))
-                                .children(
-                                    self.error
-                                        .clone()
-                                        .map(|e| div().text_xs().text_color(p.danger).child(e)),
-                                )
+                                .children(self.error.as_ref().map(|e| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.danger)
+                                        .child(crate::rtl::sanitize_multiline_display(e))
+                                }))
                                 .children(choice_rows)
                                 .when(!self.checks.is_empty(), |d| {
                                     d.child(self.check_list(&p, cx))
@@ -1454,7 +1455,7 @@ fn rich_body(
                     div()
                         .text_lg()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(title.clone()),
+                        .child(crate::rtl::sanitize_single_line_display(title)),
                 )
                 .child(
                     h_flex()
@@ -1480,7 +1481,7 @@ fn rich_body(
                                         .text_ellipsis()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
-                                        .child(name),
+                                        .child(crate::rtl::display_filename(&name)),
                                 )
                                 .children(place.map(|pl| {
                                     div()
@@ -1489,11 +1490,16 @@ fn rich_body(
                                         .text_ellipsis()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
-                                        .child(pl)
+                                        .child(crate::rtl::sanitize_single_line_display(&pl))
                                 })),
                         ),
                 )
-                .children(message.map(|m| div().text_sm().text_color(p.text_secondary).child(m)))
+                .children(message.map(|m| {
+                    div()
+                        .text_sm()
+                        .text_color(p.text_secondary)
+                        .child(crate::rtl::sanitize_multiline_display(&m))
+                }))
                 .children(r.list.clone().map(|(heading, rows)| {
                     v_flex()
                         .gap_1()

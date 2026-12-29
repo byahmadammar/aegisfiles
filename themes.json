@@ -1,6 +1,25 @@
 {
   "themes": [
     {
+      "id": "aegis-native",
+      "name": "Windows 11 Light",
+      "author": "rustyfiles",
+      "by": "rustyfiles",
+      "version": "1.0.0",
+      "appearance": "light",
+      "description": "Crisp Windows 11 Fluent Light (#F6F8FB / #FFFFFF / #0067C0) paired with Aegis Graphite Dark (#111318 / #181B22 / #3B82F6).",
+      "colors": [
+        "#F6F8FB",
+        "#FFFFFF",
+        "#0067C0"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/aegis-native/theme.toml",
+        "sha256": "e0daf891a8d72e394bf7a1bfbb8711d02c315d93527b2d41f020653112a9757c",
+        "size": 1304
+      }
+    },
+    {
       "id": "deep-tide",
       "name": "Deep Tide",
       "author": "rustyfiles",
@@ -14,7 +33,8 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/deep-tide/theme.toml",
-        "sha256": "cfb942b4a168edb0cbfc036bca29f06f41dfc6aaf639a2bf76ac9cf9559f2aa0"
+        "sha256": "cfb942b4a168edb0cbfc036bca29f06f41dfc6aaf639a2bf76ac9cf9559f2aa0",
+        "size": 1258
       },
       "appearance": "dark"
     },
@@ -32,7 +52,8 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/glacier/theme.toml",
-        "sha256": "75916997db600da2e0ce5c39e6835c6cf6eeac145f4e2616741f7b2102aa95f5"
+        "sha256": "75916997db600da2e0ce5c39e6835c6cf6eeac145f4e2616741f7b2102aa95f5",
+        "size": 1249
       },
       "appearance": "light"
     },
@@ -50,7 +71,8 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/charcoal/theme.toml",
-        "sha256": "bb583a74c463ffc0902d0182bb514adc4a6c67212a6f70127d50c66dfefb29ff"
+        "sha256": "f254f9b599b8d3b08be7a1e9740719f2d258ca14b07c8ea26db24ba2e488a5ac",
+        "size": 1281
       },
       "appearance": "dark"
     },
@@ -68,7 +90,8 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/ink/theme.toml",
-        "sha256": "394e31763e9a0142c1babd958d8165f0a341a5fc1e19b9a10317a4edd2823808"
+        "sha256": "fcd5b72328fa90d89c5fcfa0ea02bcc922046cf9293766e1cb9a04b31b80538f",
+        "size": 1280
       },
       "appearance": "dark"
     },
@@ -86,7 +109,8 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/vampire/theme.toml",
-        "sha256": "b0afbc395d10000ae35fba062d9f49162fcd21961f9fb56759eb859ce01d5647"
+        "sha256": "06773a444997bfbec51ec91dabcf43b60201cefd3a361d626783bfa085f6e7ed",
+        "size": 1246
       },
       "appearance": "dark"
     },
@@ -104,7 +128,8 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/fjord/theme.toml",
-        "sha256": "d7592986f27bf99ce6b2014b0d9c4a16ac9c67706235b1f0b9ea9b34dd14a01a"
+        "sha256": "60a2ed74ec12ed424899c00811c067f7c879551e9d0b6fd804780f97093d8936",
+        "size": 1267
       },
       "appearance": "dark"
     },
@@ -122,7 +147,8 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/paper/theme.toml",
-        "sha256": "7afbf878a47cc6f3c729f5721d627117876bd18876641b96f5ec837680beffc5"
+        "sha256": "6c639d66ff0575d7fd79abaaabb470e297ce8bf805c0f0e097808eee95fc612a",
+        "size": 1251
       },
       "appearance": "light"
     },
@@ -140,25 +166,27 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/sage/theme.toml",
-        "sha256": "fd5e6c6ee66625ca77529f899d61bae2162eded72545b803727b4a13d092d290"
+        "sha256": "55a7826d5e215cfd1ed6fe29d33aef01e37164e85bb3fa7303d9559fb46ca52a",
+        "size": 1263
       },
       "appearance": "light"
     },
     {
       "id": "graphite",
-      "name": "Graphite",
+      "name": "Aegis Graphite Dark",
       "author": "rustyfiles",
       "by": "rustyfiles",
       "version": "1.0.0",
-      "description": "A cool graphite grey a step darker than the default, with a calm sea-green accent; its light side is pale grey.",
+      "description": "Crisp Aegis Graphite Dark (#111318 / #181B22 / #3B82F6) paired with Windows 11 Light (#F6F8FB / #FFFFFF / #0067C0).",
       "colors": [
-        "#202226",
-        "#2A2C31",
-        "#7CC4B8"
+        "#111318",
+        "#181B22",
+        "#3B82F6"
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/graphite/theme.toml",
-        "sha256": "f1cc426d8865a665c2f2a5f33d78b63293c88e2b41121ab22ba430ab637b8953"
+        "sha256": "64ffb1ff45215ce1f3a1a2a1633813091cbe517e63e5c380f37835944872a376",
+        "size": 1295
       },
       "appearance": "dark"
     },
@@ -176,7 +204,8 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/onyx/theme.toml",
-        "sha256": "2a4ecbe1890c1a3c8b302925e59bca107ba98189b0c986dfde2e473963e34795"
+        "sha256": "226f0d17bcb843bf8f8686c8816b4d5ecea8fed75aa571f1c4aaf040286ae027",
+        "size": 1236
       },
       "appearance": "dark"
     },
@@ -194,7 +223,8 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/smoke/theme.toml",
-        "sha256": "d576db41c8892fd42a53ceb2c25d9a32962b4a4dd38794f68048aa9502cca7fa"
+        "sha256": "ab21b208e4fb2a451979e6c02889caf4fd6df4f8b11c5df0a37916a5c735e9a8",
+        "size": 1243
       },
       "appearance": "dark"
     },
@@ -212,7 +242,8 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/espresso/theme.toml",
-        "sha256": "cadbe6a924d3331fafdca4501460a288955d3d1fd6525373d286e9605e6cdc98"
+        "sha256": "5112e404e936219eebe2f26fe88976a0f008c89fd21b4dec9f0ec0ecf7f5c22c",
+        "size": 1243
       },
       "appearance": "dark"
     },
@@ -230,7 +261,8 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/obsidian/theme.toml",
-        "sha256": "220cced670b8ca1d0db99f95b5799edd072a55293b6cb0c18b77defd18e1fb5a"
+        "sha256": "79014070f2eba17b9d2aa0605b9d8e6cb341dbecefb64ab638fc7dcccceaf7a0",
+        "size": 1237
       },
       "appearance": "dark"
     },
@@ -248,7 +280,8 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/carbon/theme.toml",
-        "sha256": "0c307df035f97ac56b009184aa251d2b8c360ca37f8512d1c12407113ecd713b"
+        "sha256": "387488a48f27d1d02e315003193b00a0348a3b0fbfef1776110c38e1fd486fda",
+        "size": 1238
       },
       "appearance": "dark"
     },
@@ -266,7 +299,8 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/storm/theme.toml",
-        "sha256": "8be36bfe81f0c96402f62a3a3a12e3536e56ac346924d534e9694953615236fc"
+        "sha256": "37dfe935ccf0bbd158b149215014f66084d6654ca658af05c1dd62f9eecd55d0",
+        "size": 1238
       },
       "appearance": "dark"
     },

@@ -146,7 +146,7 @@ impl Palette {
     // selection is a quiet neutral fill plus an accent pill (see `selection_pill`), and the
     // accent is the user's own Windows accent color.
     pub fn light() -> Self {
-        let accent = system_accent().map(|a| a.dark1()).unwrap_or(0x005FB8);
+        let accent = system_accent().map(|a| a.dark1()).unwrap_or(0x0067C0);
         Self {
             dark: false,
             window_bg: hexa(0xF3F3F3, 0.30),

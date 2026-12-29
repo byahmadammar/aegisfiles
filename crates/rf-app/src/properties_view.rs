@@ -3253,7 +3253,11 @@ impl Render for PropsView {
         );
         let title = match (self.single(), &self.drive) {
             (_, Some(d)) => format!("{} — {}", crate::places::drive_name(d), t!("Özellikler")),
-            (Some(path), None) => format!("{} — {}", file_name(path), t!("Özellikler")),
+            (Some(path), None) => format!(
+                "{} — {}",
+                crate::rtl::display_filename(&file_name(path)),
+                t!("Özellikler")
+            ),
             (None, None) => format!(
                 "{} — {}",
                 crate::i18n::items(self.paths.len()),

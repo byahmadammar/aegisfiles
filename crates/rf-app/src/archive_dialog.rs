@@ -53,8 +53,9 @@ pub(crate) fn show(
         "{} — {}: {}",
         crate::i18n::items(items.len()),
         t!("Kayıt yeri"),
-        rf_core::history::display_name(&dir)
+        crate::rtl::display_filename(&rf_core::history::display_name(&dir))
     );
+    let stem = crate::rtl::sanitize_single_line_display(&stem);
     let form: Rc<RefCell<Option<WeakEntity<Form>>>> = Rc::default();
     let made = form.clone();
     let body: crate::prompt::MakeBody = Box::new(move |submit, window, cx| {
@@ -195,7 +196,14 @@ fn check(a: &Answers) -> Result<Plan, (Field, &'static str)> {
     if name.is_empty() {
         return Err((Field::Name, t!("Bir ad girin")));
     }
-    if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+    if name == "."
+        || name == ".."
+        || name.ends_with('.')
+        || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+        || name.chars().any(|c| c.is_control())
+        || crate::rtl::has_bidi_override_spoof(name)
+        || crate::addons::is_reserved_windows_name(name)
+    {
         return Err((
             Field::Name,
             t!("Ad şu karakterleri içeremez: \\ / : * ? \" < > |"),
@@ -916,7 +924,10 @@ impl Render for Form {
                 )
                 .child(match wrong(Field::Size) {
                     Some(e) => fault(e),
-                    None => note(format!("{}: {stem}.{ext}.001, .002, …", t!("Parçalar")).into()),
+                    None => {
+                        let safe_stem = crate::rtl::display_filename(stem);
+                        note(format!("{}: {safe_stem}.{ext}.001, .002, …", t!("Parçalar")).into())
+                    }
                 })
             });
 
@@ -1304,5 +1315,40 @@ mod tests {
                 own: String::new()
             }
         );
+    }
+
+    #[test]
+    fn redteam_archive_name_rejects_reserved_devices_bidi_and_controls() {
+        for bad in [
+            ".",
+            "..",
+            "CON",
+            "con.zip",
+            "NUL",
+            "COM1",
+            "LPT9",
+            "trailing.",
+            "report\u{202E}fdp",
+            "report\0evil",
+            "report\nevil",
+        ] {
+            let a = Answers {
+                name: bad,
+                format: Some(Format::Zip),
+                level: 2,
+                protect: false,
+                password: "",
+                repeat: "",
+                split: false,
+                part: 0,
+                own: "",
+                dict: 0,
+            };
+            assert_eq!(
+                check(&a).map_err(|(f, _)| f),
+                Err(Field::Name),
+                "archive_dialog::check must reject {bad:?}"
+            );
+        }
     }
 }

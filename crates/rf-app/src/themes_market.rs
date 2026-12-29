@@ -53,14 +53,91 @@ impl ThemeInfo {
     }
 }
 
+const TRUSTED_THEME_REPO_PREFIXES: &[&str] = &[
+    "https://raw.githubusercontent.com/gelenmedya/rustyfiles/",
+    "https://raw.githubusercontent.com/byahmadammar/aegisfiles/",
+];
+
+fn looks_like_uri_scheme(s: &str) -> bool {
+    let t = s.trim();
+    if t.contains("://") {
+        return true;
+    }
+    let Some((scheme, _)) = t.split_once(':') else {
+        return false;
+    };
+    // Single ASCII letter followed by `:` is a Windows drive path (`C:\...`), not a URI scheme.
+    scheme.len() >= 2
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn has_clean_trusted_theme_path(url: &str, required_suffix: &str) -> bool {
+    let u = url.trim();
+    if u.is_empty()
+        || !u.ends_with(required_suffix)
+        || u.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '\\' | '@' | '?' | '#')
+                || crate::rtl::is_bidi_format_control(c)
+        })
+    {
+        return false;
+    }
+    let Some(rest) = TRUSTED_THEME_REPO_PREFIXES
+        .iter()
+        .find_map(|prefix| u.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Validates that a remote theme manifest URL points strictly over HTTPS to an official repository
+/// path ending in `/themes.json` with zero traversal, userinfo, query/fragment, or control characters.
+pub fn is_trusted_remote_theme_manifest_url(url: &str) -> bool {
+    has_clean_trusted_theme_path(url, "/themes.json")
+}
+
+/// Validates that a remote theme file URL points strictly over HTTPS to an official repository
+/// path ending in `/theme.toml` with zero traversal, userinfo, query/fragment, or control characters.
+pub fn is_trusted_remote_theme_file_url(url: &str) -> bool {
+    has_clean_trusted_theme_path(url, "/theme.toml")
+}
+
+fn validate_fetched_theme_list(from: &str, list: ThemeList) -> Result<ThemeList, String> {
+    if looks_like_uri_scheme(from) {
+        for t in &list.themes {
+            if !is_trusted_remote_theme_file_url(&t.file.url) {
+                return Err(format!(
+                    "refusing untrusted theme URL in remote manifest for {:?}",
+                    t.id
+                ));
+            }
+        }
+    }
+    Ok(list)
+}
+
 /// Reads the list (blocking: call it off the UI thread).
 pub fn fetch_list() -> Result<ThemeList, String> {
     let from = std::env::var("RUSTYFILES_THEMES_MANIFEST")
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| MANIFEST_URL.to_string());
-    serde_json::from_slice(&crate::addons::read_source_max(&from, MAX_LIST)?)
-        .map_err(|e| e.to_string())
+    if looks_like_uri_scheme(&from) && !is_trusted_remote_theme_manifest_url(&from) {
+        return Err("refusing untrusted remote theme manifest URL".into());
+    }
+    let parsed: ThemeList =
+        serde_json::from_slice(&crate::addons::read_source_max(&from, MAX_LIST)?)
+            .map_err(|e| e.to_string())?;
+    validate_fetched_theme_list(&from, parsed)
 }
 
 /// Whether an id may become a folder name (it was read from a list on the internet).
@@ -160,6 +237,9 @@ pub fn install_in(
             info.id
         ));
     }
+    if looks_like_uri_scheme(&info.file.url) && !is_trusted_remote_theme_file_url(&info.file.url) {
+        return Err("refusing untrusted remote theme URL".into());
+    }
     let Some(expected_sha) = rf_core::sec::decode_sha256_hex(&info.file.sha256) else {
         return Err(
             "the list carries an invalid SHA-256 digest for the theme: it was not installed".into(),
@@ -190,7 +270,9 @@ pub fn install_in(
     };
     let result = (|| -> Result<PathBuf, String> {
         if seen.get() > MAX_FILE {
-            return Err("the file is far larger than a theme file: it was not installed".to_string());
+            return Err(
+                "the file is far larger than a theme file: it was not installed".to_string(),
+            );
         }
         if !rf_core::sec::ct_eq_bytes(&stream_sha, &expected_sha) {
             return Err("the download is not the file the list names (its SHA-256 differs): it was not installed".to_string());
@@ -495,6 +577,108 @@ mod tests {
         assert!(remove_in(&root, "escaped").is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"UNTOUCHED");
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redteam_themes_market_rejects_untrusted_remote_urls_and_smuggled_local_paths() {
+        assert!(is_trusted_remote_theme_manifest_url(MANIFEST_URL));
+        assert!(is_trusted_remote_theme_manifest_url(
+            "https://raw.githubusercontent.com/byahmadammar/aegisfiles/main/themes.json"
+        ));
+        assert!(is_trusted_remote_theme_file_url(
+            "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/graphite/theme.toml"
+        ));
+        assert!(is_trusted_remote_theme_file_url(
+            "https://raw.githubusercontent.com/byahmadammar/aegisfiles/main/themes/aegis-native/theme.toml"
+        ));
+
+        let bad_urls = [
+            "http://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/graphite/theme.toml",
+            "https://127.0.0.1:8080/themes/graphite/theme.toml",
+            "https://169.254.169.254/latest/meta-data/theme.toml",
+            "https://evil.example.com/gelenmedya/rustyfiles/main/themes/graphite/theme.toml",
+            "https://raw.githubusercontent.com@evil.example/gelenmedya/rustyfiles/main/themes/x/theme.toml",
+            "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/../secrets/theme.toml",
+            "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/x/theme.toml?track=1",
+            "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/x/theme.toml#frag",
+            "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/x/evil.exe",
+            "file:///C:/Windows/win.ini",
+            "file://attacker/share/theme.toml",
+            "smb://attacker/share/theme.toml",
+            "ftp://attacker/theme.toml",
+            "ms-msdt:/id PCWDiagnostic /skip force /param \"IT_RebrowseForFile=?\"",
+            "javascript:alert(1)",
+            "search-ms:query=evil&crumb=location:\\\\attacker\\share",
+        ];
+
+        let base = scratch("redteam-urls");
+        let root = base.join("themes");
+        let valid_sha = "ab".repeat(32);
+
+        for bad in bad_urls {
+            assert!(
+                !is_trusted_remote_theme_file_url(bad),
+                "must reject untrusted theme file URL {bad:?}"
+            );
+            assert!(
+                !is_trusted_remote_theme_manifest_url(bad),
+                "must reject untrusted manifest URL {bad:?}"
+            );
+            let info = ThemeInfo {
+                id: "demo".into(),
+                name: "Demo".into(),
+                author: None,
+                by: None,
+                appearance: None,
+                version: "1".into(),
+                description: String::new(),
+                colors: vec![],
+                file: FileRef {
+                    url: bad.to_string(),
+                    sha256: valid_sha.clone(),
+                    size: 0,
+                },
+            };
+            let err = install_in(&root, &info, &|| false).unwrap_err();
+            assert!(
+                err.contains("untrusted"),
+                "expected untrusted URL rejection for {bad:?}, got {err:?}"
+            );
+        }
+        assert!(
+            !root.exists(),
+            "refused remote URLs must not even create the themes directory"
+        );
+
+        // Remote manifest smuggling a local disk path `C:\Windows\win.ini` or `/etc/passwd` must fail closed.
+        for smuggled_local in [
+            r"C:\Windows\win.ini",
+            "/etc/passwd",
+            r"\\attacker\share\theme.toml",
+        ] {
+            let list = ThemeList {
+                themes: vec![ThemeInfo {
+                    id: "smuggled".into(),
+                    name: "Smuggled".into(),
+                    author: None,
+                    by: None,
+                    appearance: None,
+                    version: "1".into(),
+                    description: String::new(),
+                    colors: vec![],
+                    file: FileRef {
+                        url: smuggled_local.to_string(),
+                        sha256: valid_sha.clone(),
+                        size: 0,
+                    },
+                }],
+            };
+            assert!(
+                validate_fetched_theme_list(MANIFEST_URL, list).is_err(),
+                "remote manifest must not smuggle local/UNC path {smuggled_local:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

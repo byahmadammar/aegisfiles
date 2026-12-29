@@ -81,7 +81,7 @@ impl Render for Confirm {
                     .text_sm()
                     .text_color(p.text)
                     .truncate()
-                    .child(name.clone()),
+                    .child(crate::rtl::display_filename(name)),
             );
         }
         v_flex()

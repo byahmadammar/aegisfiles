@@ -103,20 +103,59 @@ fn is_plain_file_nofollow(path: &Path) -> bool {
         && !rf_core::sec::is_symlink_or_reparse(path).unwrap_or(true)
 }
 
-/// The theme folders there, by name.
+/// First-party Aegis Native themes compiled directly into the binary so portable runs have
+/// crisp WCAG AA+/AAA palettes out-of-the-box with zero disk writes and zero network calls.
+pub const BUILTIN_THEMES: &[(&str, &str)] = &[
+    (
+        "aegis-native",
+        include_str!("../../../themes/aegis-native/theme.toml"),
+    ),
+    (
+        "graphite",
+        include_str!("../../../themes/graphite/theme.toml"),
+    ),
+];
+
+pub fn builtin_toml(name: &str) -> Option<&'static str> {
+    BUILTIN_THEMES
+        .iter()
+        .find_map(|&(id, toml)| (id == name).then_some(toml))
+}
+
+pub fn load_builtin(name: &str) -> Option<Theme> {
+    let text = builtin_toml(name)?;
+    let (dark, light) = parse_colors(text).ok()?;
+    Some(Theme {
+        name: name.to_string(),
+        dark,
+        light,
+        icons: HashMap::new(),
+    })
+}
+
+/// Built-in themes plus any user theme folders in `<settings folder>\themes`, sorted by name.
 pub fn list() -> Vec<String> {
-    let Some(d) = dir() else { return Vec::new() };
-    if !is_plain_dir_nofollow(&d) {
-        return Vec::new();
-    }
-    let mut v: Vec<String> = std::fs::read_dir(d)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| is_plain_dir_nofollow(&e.path()))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| is_safe_theme_name(name))
+    let mut v: Vec<String> = BUILTIN_THEMES
+        .iter()
+        .map(|&(id, _)| id.to_string())
         .collect();
+    if let Some(d) = dir().filter(|d| is_plain_dir_nofollow(d)) {
+        for name in std::fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| is_plain_dir_nofollow(&e.path()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| is_safe_theme_name(name))
+        {
+            if !v
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&name))
+            {
+                v.push(name);
+            }
+        }
+    }
     v.sort_by_key(|s| s.to_lowercase());
     v
 }
@@ -140,6 +179,8 @@ pub fn is_safe_theme_name(name: &str) -> bool {
 }
 
 /// The theme in use (`""`: none). Called when the settings change.
+/// Prefers a valid custom user folder in `<settings folder>\themes\<name>`, falling back to
+/// compiled-in [`BUILTIN_THEMES`] with zero disk I/O.
 pub fn set(name: &str) {
     let now = CURRENT
         .read()
@@ -152,12 +193,14 @@ pub fn set(name: &str) {
     let one_name = is_safe_theme_name(name);
     let theme = one_name
         .then(|| {
-            dir()
+            let from_disk = dir()
                 .filter(|d| is_plain_dir_nofollow(d))
                 .map(|d| d.join(name))
                 .filter(|p| is_plain_dir_nofollow(p))
                 .filter(|p| rf_win::drives::validate_local_disk_path(&p.to_string_lossy()).is_ok())
                 .map(|p| load(&p, name))
+                .filter(|t| !t.dark.is_empty() || !t.light.is_empty() || !t.icons.is_empty());
+            from_disk.or_else(|| load_builtin(name))
         })
         .flatten()
         .map(Arc::new);
@@ -178,7 +221,9 @@ pub fn load(folder: &Path, name: &str) -> Theme {
         ..Default::default()
     };
     if !is_plain_dir_nofollow(folder) {
-        log::warn!("theme {name}: theme folder is missing, not a directory, or a symlink/reparse point; skipped");
+        log::warn!(
+            "theme {name}: theme folder is missing, not a directory, or a symlink/reparse point; skipped"
+        );
         return t;
     }
     let file = folder.join("theme.toml");
@@ -206,7 +251,9 @@ pub fn load(folder: &Path, name: &str) -> Theme {
     match std::fs::symlink_metadata(&icons_dir) {
         Ok(_) => {
             if !is_plain_dir_nofollow(&icons_dir) {
-                log::warn!("theme {name}: icons directory is a symlink/reparse point or not a directory; skipped");
+                log::warn!(
+                    "theme {name}: icons directory is a symlink/reparse point or not a directory; skipped"
+                );
                 return t;
             }
             if rf_win::drives::validate_local_disk_path(&icons_dir.to_string_lossy()).is_err() {
@@ -219,7 +266,10 @@ pub fn load(folder: &Path, name: &str) -> Theme {
     for e in std::fs::read_dir(icons_dir).into_iter().flatten().flatten() {
         let p = e.path();
         if !is_plain_file_nofollow(&p) {
-            log::warn!("theme {name}: skipping symlink/non-regular icon '{}'", p.display());
+            log::warn!(
+                "theme {name}: skipping symlink/non-regular icon '{}'",
+                p.display()
+            );
             continue;
         }
         if rf_win::drives::validate_local_disk_path(&p.to_string_lossy()).is_err() {
@@ -511,7 +561,10 @@ accent = \"#4CC3FF\"
         std::os::unix::fs::symlink(&outside_toml, theme_dir.join("theme.toml")).unwrap();
         std::os::unix::fs::symlink(&outside_icon, icons_dir.join("pdf.svg")).unwrap();
         let loaded = load(&theme_dir, "mytheme");
-        assert!(loaded.dark.is_empty(), "must not follow symlinked theme.toml");
+        assert!(
+            loaded.dark.is_empty(),
+            "must not follow symlinked theme.toml"
+        );
         assert!(loaded.icons.is_empty(), "must not accept symlinked icon");
 
         // Symlinked icons directory must be refused.
@@ -524,7 +577,10 @@ accent = \"#4CC3FF\"
         let sym_folder = base.join("sym-theme");
         std::os::unix::fs::symlink(&outside, &sym_folder).unwrap();
         let loaded3 = load(&sym_folder, "sym-theme");
-        assert!(loaded3.dark.is_empty(), "must not follow symlinked theme folder");
+        assert!(
+            loaded3.dark.is_empty(),
+            "must not follow symlinked theme folder"
+        );
 
         // FIFO at theme.toml must not block.
         std::fs::remove_file(theme_dir.join("theme.toml")).unwrap();
@@ -540,5 +596,88 @@ accent = \"#4CC3FF\"
         assert!(loaded4.dark.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn srgb_lin(c: f32) -> f64 {
+        let c = f64::from(c.clamp(0.0, 1.0));
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn rel_lum(c: Hsla) -> f64 {
+        let r: gpui_kit::Rgba = c.into();
+        0.2126 * srgb_lin(r.r) + 0.7152 * srgb_lin(r.g) + 0.0722 * srgb_lin(r.b)
+    }
+
+    fn contrast_on(fg: Hsla, bg: Hsla) -> f64 {
+        let fg_rgb: gpui_kit::Rgba = fg.into();
+        let bg_rgb: gpui_kit::Rgba = bg.into();
+        let a = fg_rgb.a.clamp(0.0, 1.0);
+        let blended = gpui_kit::Rgba {
+            r: fg_rgb.r * a + bg_rgb.r * (1.0 - a),
+            g: fg_rgb.g * a + bg_rgb.g * (1.0 - a),
+            b: fg_rgb.b * a + bg_rgb.b * (1.0 - a),
+            a: 1.0,
+        };
+        let l1 = rel_lum(blended.into());
+        let l2 = rel_lum(bg);
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    #[test]
+    fn builtin_aegis_themes_load_offline_and_meet_wcag_contrast_standards() {
+        let available = list();
+        assert!(available.iter().any(|t| t == "aegis-native"));
+        assert!(available.iter().any(|t| t == "graphite"));
+
+        for &(id, _) in BUILTIN_THEMES {
+            let theme = load_builtin(id).expect("built-in theme must parse");
+            assert!(!theme.dark.is_empty() && !theme.light.is_empty());
+
+            let mut dark_p = Palette::dark();
+            for (k, c) in &theme.dark {
+                if let Some(slot) = field(&mut dark_p, k) {
+                    *slot = *c;
+                }
+            }
+            let mut light_p = Palette::light();
+            for (k, c) in &theme.light {
+                if let Some(slot) = field(&mut light_p, k) {
+                    *slot = *c;
+                }
+            }
+
+            for (label, p) in [("dark", &dark_p), ("light", &light_p)] {
+                for (surf_name, bg) in [
+                    ("window_bg", p.window_bg),
+                    ("content_bg", p.content_bg),
+                    ("card_bg", p.card_bg),
+                ] {
+                    let c_text = contrast_on(p.text, bg);
+                    let c_sec = contrast_on(p.text_secondary, bg);
+                    let c_tert = contrast_on(p.text_tertiary, bg);
+                    assert!(
+                        c_text >= 7.0,
+                        "{id} [{label}] primary ink on {surf_name} must be >= 7:1 (AAA), got {c_text:.2}"
+                    );
+                    assert!(
+                        c_sec >= 4.5,
+                        "{id} [{label}] secondary ink on {surf_name} must be >= 4.5:1 (AA), got {c_sec:.2}"
+                    );
+                    assert!(
+                        c_tert >= 4.5,
+                        "{id} [{label}] tertiary ink on {surf_name} must be >= 4.5:1 (AA), got {c_tert:.2}"
+                    );
+                }
+                let c_acc_btn = contrast_on(p.accent_text, p.accent);
+                assert!(
+                    c_acc_btn >= 4.5,
+                    "{id} [{label}] accent_text on accent must be >= 4.5:1 (AA), got {c_acc_btn:.2}"
+                );
+            }
+        }
     }
 }

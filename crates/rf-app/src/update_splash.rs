@@ -21,8 +21,8 @@ pub const ARG: &str = "--update-splash";
 const ANIMATION: &[u8] = include_bytes!("../assets/splash.webp");
 const W: f32 = 520.;
 const H: f32 = 300.;
-/// The bar's colour, as Setup.exe's (`--splashProgressColor`).
-const ORANGE: u32 = 0xff6a1a;
+/// The bar's colour, matching Aegis Graphite Dark (`#3B82F6`).
+const ACCENT: u32 = 0x3b82f6;
 const GIVE_UP: Duration = Duration::from_secs(120);
 
 struct Splash {
@@ -39,7 +39,7 @@ impl Render for Splash {
         div()
             .size_full()
             .relative()
-            .bg(rgb(0x0b0b0d))
+            .bg(rgb(0x111318))
             // (a click puts it away: should the new window ever not be seen, nobody needs the Task Manager for this one)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.quit())
             .children(
@@ -47,7 +47,7 @@ impl Render for Splash {
                     .clone()
                     .map(|f| img(f).size_full().object_fit(ObjectFit::Cover)),
             )
-            // how far is not known: a stretch of orange runs along the bottom
+            // how far is not known: a calm accent segment runs along the bottom
             .child(
                 div()
                     .absolute()
@@ -62,7 +62,7 @@ impl Render for Splash {
                             .top_0()
                             .bottom_0()
                             .w(px(W * 0.3))
-                            .bg(rgb(ORANGE))
+                            .bg(rgb(ACCENT))
                             .with_animation(
                                 "run",
                                 Animation::new(Duration::from_millis(1400)).repeat(),

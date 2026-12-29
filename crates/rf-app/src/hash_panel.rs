@@ -100,31 +100,34 @@ impl HashPanel {
 
         let (tx, mut rx) = mpsc::unbounded::<Ev>();
         let spawn_tx = tx.clone();
-        if let Err(e) = std::thread::Builder::new().name("rf-hash".into()).spawn(move || {
-            let last = std::cell::Cell::new(None::<Instant>);
-            let ptx = tx.clone();
-            let c2 = cancel.clone();
-            let r = rf_win::hash::compute(
-                &path,
-                &mut |d, t| {
-                    if last
-                        .get()
-                        .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(80))
-                        || d >= t
-                    {
-                        last.set(Some(Instant::now()));
-                        let _ = ptx.unbounded_send(Ev::Progress(d, t));
-                    }
-                },
-                &move || c2.load(Ordering::Relaxed),
-            );
-            let (res, cancelled) = match r {
-                Ok(h) => (Ok(h), false),
-                Err(e) if e.downcast_ref::<Cancelled>().is_some() => (Err(String::new()), true),
-                Err(e) => (Err(format!("{e:#}")), false),
-            };
-            let _ = tx.unbounded_send(Ev::Done(res, cancelled));
-        }) {
+        if let Err(e) = std::thread::Builder::new()
+            .name("rf-hash".into())
+            .spawn(move || {
+                let last = std::cell::Cell::new(None::<Instant>);
+                let ptx = tx.clone();
+                let c2 = cancel.clone();
+                let r = rf_win::hash::compute(
+                    &path,
+                    &mut |d, t| {
+                        if last
+                            .get()
+                            .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(80))
+                            || d >= t
+                        {
+                            last.set(Some(Instant::now()));
+                            let _ = ptx.unbounded_send(Ev::Progress(d, t));
+                        }
+                    },
+                    &move || c2.load(Ordering::Relaxed),
+                );
+                let (res, cancelled) = match r {
+                    Ok(h) => (Ok(h), false),
+                    Err(e) if e.downcast_ref::<Cancelled>().is_some() => (Err(String::new()), true),
+                    Err(e) => (Err(format!("{e:#}")), false),
+                };
+                let _ = tx.unbounded_send(Ev::Done(res, cancelled));
+            })
+        {
             let _ = spawn_tx.unbounded_send(Ev::Done(
                 Err(format!("failed starting hash worker: {e}")),
                 false,
@@ -299,7 +302,9 @@ impl Render for HashPanel {
         self.ensure_inputs(window, cx);
         let p = Palette::for_window(window);
         let green: Hsla = rgb(GREEN).into();
-        let name = rf_core::history::display_name(&self.path);
+        let raw_name = rf_core::history::display_name(&self.path);
+        let has_bidi_spoof = crate::rtl::has_bidi_override_spoof(&raw_name);
+        let name = crate::rtl::display_filename(&raw_name);
 
         let frac = if self.total > 0 {
             (self.done as f32 / self.total as f32).clamp(0., 1.)
@@ -311,13 +316,32 @@ impl Render for HashPanel {
         let header = v_flex()
             .gap_0p5()
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(name),
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(name),
+                    )
+                    .when(has_bidi_spoof, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1()
+                                .rounded(px(3.))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.danger)
+                                .child("[!BiDi]"),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -554,7 +578,10 @@ mod diff_tests {
         let huge = "a".repeat(10_000);
         let (runs, truncated) = super::diff_runs("abcd", &huge);
         assert!(truncated > 9_000, "expected huge paste to be capped");
-        assert!(runs.len() <= 3, "contiguous identical states must coalesce: {runs:?}");
+        assert!(
+            runs.len() <= 3,
+            "contiguous identical states must coalesce: {runs:?}"
+        );
     }
 
     #[test]
@@ -569,13 +596,7 @@ mod diff_tests {
         assert!(!super::hashes_match("", ""));
         assert!(!super::hashes_match(sha, &sha[..63]));
         assert!(!super::hashes_match(sha, &format!("{sha}0")));
-        assert!(!super::hashes_match(
-            sha,
-            &format!("{}8", &sha[..63])
-        ));
-        assert!(!super::hashes_match(
-            sha,
-            &format!("{}g", &sha[..63])
-        ));
+        assert!(!super::hashes_match(sha, &format!("{}8", &sha[..63])));
+        assert!(!super::hashes_match(sha, &format!("{}g", &sha[..63])));
     }
 }
