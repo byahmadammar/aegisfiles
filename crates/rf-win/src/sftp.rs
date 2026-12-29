@@ -501,10 +501,9 @@ fn asked(q: Question) -> std::io::Error {
 async fn connect(u: &SftpUrl) -> std::io::Result<Conn> {
     let target = u.target();
     let seen = Arc::new(Mutex::new(KeyCheck::NotYet));
-    let config = Arc::new(client::Config {
-        inactivity_timeout: None,
-        ..Default::default()
-    });
+    let mut cfg = client::Config::default();
+    cfg.inactivity_timeout = None;
+    let config = Arc::new(cfg);
     let handler = Client {
         host: u.host.clone(),
         port: u.port,
@@ -2866,12 +2865,11 @@ mod tests {
         let seed = [0x42u8; 32];
         let host_key: russh::keys::PrivateKey =
             russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&seed).into();
-        let config = Arc::new(russh::server::Config {
-            auth_rejection_time: Duration::from_secs(0),
-            auth_rejection_time_initial: Some(Duration::from_secs(0)),
-            keys: vec![host_key],
-            ..Default::default()
-        });
+        let mut cfg = russh::server::Config::default();
+        cfg.auth_rejection_time = Duration::from_secs(0);
+        cfg.auth_rejection_time_initial = Some(Duration::from_secs(0));
+        cfg.keys = vec![host_key];
+        let config = Arc::new(cfg);
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));

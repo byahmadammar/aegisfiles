@@ -459,9 +459,13 @@ mod tests {
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="100%" height="100%" fill="white"/>{texts}</svg>"#
         );
-        let mut opt = usvg::Options::default();
-        opt.fontdb_mut().load_system_fonts();
-        let tree = usvg::Tree::from_str(&svg, &opt).unwrap();
+        let opt = usvg::Options::default();
+        let fonts = usvg::FontdbResolver::system();
+        let resolvers = usvg::Resolvers {
+            font: &fonts,
+            ..Default::default()
+        };
+        let tree = usvg::Tree::from_str(&svg, &opt, &resolvers).unwrap();
         let mut pix = tiny_skia::Pixmap::new(w, h).unwrap();
         resvg::render(&tree, tiny_skia::Transform::identity(), &mut pix.as_mut());
         let mut data = pix.take();

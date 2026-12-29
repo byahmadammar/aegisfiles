@@ -280,34 +280,32 @@ fn svg(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
 /// (`data:`). usvg's default opens whatever path the href names, so showing a folder with an SVG in it made rustyfiles read
 /// any local file, or connect to another computer's share and offer the user's sign-in there (reported privately). Icon packs
 /// were already drawn this way (`icon_theme.rs`).
-pub(crate) fn svg_options<'a>() -> resvg::usvg::Options<'a> {
+pub(crate) fn svg_options() -> resvg::usvg::Options {
+    resvg::usvg::Options::default()
+}
+
+pub(crate) fn svg_resolvers<'a>() -> resvg::usvg::Resolvers<'a> {
     use resvg::usvg;
-    usvg::Options {
-        image_href_resolver: usvg::ImageHrefResolver {
+    usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
             resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
-            resolve_string: Box::new(|_, _| None),
+            resolve_string: Box::new(|_, _, _| None),
         },
-        ..usvg::Options::default()
+        ..usvg::Resolvers::default()
     }
 }
 
 /// `exact`: the converter asked for this longest side, so a small drawing is drawn that big too (the viewer stops at 1024).
 fn svg_sized(bytes: &[u8], max_side: u32, exact: bool) -> anyhow::Result<Decoded> {
     use resvg::{tiny_skia, usvg};
-    let mut opt = svg_options();
+    let opt = svg_options();
+    let mut resolvers = svg_resolvers();
     // sistem yazı tipleri yalnız metin içeren SVG'de gerekir; yüklemesi pahalı, bir kez yapılır
     if bytes.windows(5).any(|w| w == b"<text") {
-        static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> =
-            std::sync::OnceLock::new();
-        opt.fontdb = FONTS
-            .get_or_init(|| {
-                let mut db = usvg::fontdb::Database::new();
-                db.load_system_fonts();
-                std::sync::Arc::new(db)
-            })
-            .clone();
+        static FONTS: std::sync::OnceLock<usvg::FontdbResolver> = std::sync::OnceLock::new();
+        resolvers.font = FONTS.get_or_init(usvg::FontdbResolver::system);
     }
-    let tree = usvg::Tree::from_data(bytes, &opt)?;
+    let tree = usvg::Tree::from_data(bytes, &opt, &resolvers)?;
     let size = tree.size();
     let (w, h) = (size.width().max(1.0), size.height().max(1.0));
     // küçük SVG'ler net görünsün diye en az 1024 piksele büyütülür
@@ -666,7 +664,7 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     }
     if ext == "svg" || ext == "svgz" {
         let bytes = std::fs::read(path).ok()?;
-        let tree = resvg::usvg::Tree::from_data(&bytes, &svg_options()).ok()?;
+        let tree = resvg::usvg::Tree::from_data(&bytes, &svg_options(), &svg_resolvers()).ok()?;
         return Some((
             tree.size().width().round() as u32,
             tree.size().height().round() as u32,

@@ -160,7 +160,7 @@ pub(crate) fn build_txt_props(
     props
 }
 
-fn parse(info: &ServiceInfo) -> Option<Seen> {
+fn parse(info: &mdns_sd::ResolvedService) -> Option<Seen> {
     let get = |k: &str| info.get_property_val_str(k).map(str::to_string);
     let id = get("id")?;
     let link = get("link").map(|l| parse_link(&l)).unwrap_or_default();
@@ -171,7 +171,7 @@ fn parse(info: &ServiceInfo) -> Option<Seen> {
         vis: get("vis").unwrap_or_else(|| "everyone".into()),
         link_kind: link.0,
         link_mbps: link.1,
-        addrs: info.get_addresses().iter().copied().collect(),
+        addrs: info.get_addresses().iter().map(|ip| ip.to_ip_addr()).collect(),
         port: info.get_port(),
         id,
     })

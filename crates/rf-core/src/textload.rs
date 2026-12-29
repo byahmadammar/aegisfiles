@@ -55,9 +55,9 @@ pub fn detect(head: &[u8]) -> (&'static Encoding, usize) {
     if utf8_valid_prefix(head) {
         return (UTF_8, 0);
     }
-    let mut d = chardetng::EncodingDetector::new();
+    let mut d = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
     d.feed(head, true);
-    (d.guess(*LOCALE_TLD.read(), true), 0)
+    (d.guess(*LOCALE_TLD.read(), chardetng::Utf8Detection::Allow), 0)
 }
 
 /// Baytları tanınan kodlamayla çözer.
