@@ -7225,6 +7225,11 @@ pub const EN: &[(&str, &str)] = &[
         "Bu bağlantı bir web sayfası değil. Açılınca bir program başlayabilir ya da başka bir bilgisayardaki bir klasöre bağlanılabilir:",
         "This link is not a web page. Opening it can start a program or connect to a folder on another computer:",
     ),
+    ("Güvenlik nedeniyle engellendi", "Blocked for security"),
+    (
+        "Bu bağlantı tehlikeli bir protokol şeması içerdiği için çalıştırılmadı:",
+        "This link was not opened because it uses a dangerous protocol scheme:",
+    ),
     (
         "Ctrl+tekerlek yalnızca kaydırsın",
         "Ctrl+wheel only scrolls",

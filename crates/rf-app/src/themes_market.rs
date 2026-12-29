@@ -81,8 +81,9 @@ fn has_clean_trusted_theme_path(url: &str, required_suffix: &str) -> bool {
         || u.chars().any(|c| {
             c.is_whitespace()
                 || c.is_control()
-                || matches!(c, '\\' | '@' | '?' | '#')
+                || matches!(c, '\\' | '@' | '?' | '#' | '%')
                 || crate::rtl::is_bidi_format_control(c)
+                || crate::rtl::is_hidden_spoof_format_control(c)
         })
     {
         return false;
@@ -94,9 +95,14 @@ fn has_clean_trusted_theme_path(url: &str, required_suffix: &str) -> bool {
         return false;
     };
     !rest.is_empty()
-        && rest
-            .split('/')
-            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && rest.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
 }
 
 /// Validates that a remote theme manifest URL points strictly over HTTPS to an official repository
@@ -593,6 +599,16 @@ mod tests {
             "https://raw.githubusercontent.com/byahmadammar/aegisfiles/main/themes/aegis-native/theme.toml"
         ));
 
+        let shipped: ThemeList =
+            serde_json::from_slice(include_bytes!("../../../themes.json")).unwrap();
+        for t in &shipped.themes {
+            assert!(
+                is_trusted_remote_theme_file_url(&t.file.url),
+                "shipped theme URL must satisfy strict segment allowlist: {}",
+                t.file.url
+            );
+        }
+
         let bad_urls = [
             "http://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/graphite/theme.toml",
             "https://127.0.0.1:8080/themes/graphite/theme.toml",
@@ -600,6 +616,14 @@ mod tests {
             "https://evil.example.com/gelenmedya/rustyfiles/main/themes/graphite/theme.toml",
             "https://raw.githubusercontent.com@evil.example/gelenmedya/rustyfiles/main/themes/x/theme.toml",
             "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/../secrets/theme.toml",
+            "https://raw.githubusercontent.com/byahmadammar/aegisfiles/%2e%2e/%2e%2e/attacker/evil/main/themes.json",
+            "https://raw.githubusercontent.com/gelenmedya/rustyfiles/%2e%2e/%2e%2e/attacker/evil/main/theme.toml",
+            "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/..%2f..%2fattacker/theme.toml",
+            "https://raw.githubusercontent.com/byahmadammar/aegisfiles/main/%2e%2e/themes.json",
+            "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/\u{FEFF}graphite/theme.toml",
+            "https://raw.githubusercontent.com/byahmadammar/aegisfiles/main/\u{FEFF}themes.json",
+            "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/\u{206A}x/theme.toml",
+            "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/\u{FFF9}x\u{FFFB}/theme.toml",
             "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/x/theme.toml?track=1",
             "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/x/theme.toml#frag",
             "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/x/evil.exe",

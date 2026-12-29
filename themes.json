@@ -33,7 +33,7 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/deep-tide/theme.toml",
-        "sha256": "cfb942b4a168edb0cbfc036bca29f06f41dfc6aaf639a2bf76ac9cf9559f2aa0",
+        "sha256": "615ea0a64df3a64a707fdf664ada60a14e9e0fadf9df77f315fa1e79e92d18cc",
         "size": 1258
       },
       "appearance": "dark"
@@ -52,7 +52,7 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/glacier/theme.toml",
-        "sha256": "75916997db600da2e0ce5c39e6835c6cf6eeac145f4e2616741f7b2102aa95f5",
+        "sha256": "23498dcd1433c032c6d91c1960da0bab28c0433df49420b3174c1966551036d5",
         "size": 1249
       },
       "appearance": "light"
@@ -71,7 +71,7 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/charcoal/theme.toml",
-        "sha256": "f254f9b599b8d3b08be7a1e9740719f2d258ca14b07c8ea26db24ba2e488a5ac",
+        "sha256": "b59ee650dbffd1b7f230e00d5e528439c61c2bc6ad8a63ee9ae2914be457227f",
         "size": 1281
       },
       "appearance": "dark"
@@ -90,7 +90,7 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/ink/theme.toml",
-        "sha256": "fcd5b72328fa90d89c5fcfa0ea02bcc922046cf9293766e1cb9a04b31b80538f",
+        "sha256": "657812d89af7f4ef08ece951a13b0d72a2f28c03d7d1a6675d06f653a16e3b37",
         "size": 1280
       },
       "appearance": "dark"
@@ -109,7 +109,7 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/vampire/theme.toml",
-        "sha256": "06773a444997bfbec51ec91dabcf43b60201cefd3a361d626783bfa085f6e7ed",
+        "sha256": "e3fc41c68e374ad234d925a876f30df203e9e78f61e8dde2ebf9a22adc3a08d0",
         "size": 1246
       },
       "appearance": "dark"
@@ -128,7 +128,7 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/fjord/theme.toml",
-        "sha256": "60a2ed74ec12ed424899c00811c067f7c879551e9d0b6fd804780f97093d8936",
+        "sha256": "5dc5333a5a341cb3f9fcdcfb63184f64dbf3bd280f2ca3b253ace5b82cd49378",
         "size": 1267
       },
       "appearance": "dark"
@@ -147,7 +147,7 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/paper/theme.toml",
-        "sha256": "6c639d66ff0575d7fd79abaaabb470e297ce8bf805c0f0e097808eee95fc612a",
+        "sha256": "f31d1c3c924ff39287e783e517b00962be78194f1b2ca08371494069d3160930",
         "size": 1251
       },
       "appearance": "light"
@@ -166,7 +166,7 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/sage/theme.toml",
-        "sha256": "55a7826d5e215cfd1ed6fe29d33aef01e37164e85bb3fa7303d9559fb46ca52a",
+        "sha256": "3f302a9ffa75b17193849fe6f61585bbd828c0f95d3e8010f1c32d5ddfe875e3",
         "size": 1263
       },
       "appearance": "light"
@@ -204,7 +204,7 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/onyx/theme.toml",
-        "sha256": "226f0d17bcb843bf8f8686c8816b4d5ecea8fed75aa571f1c4aaf040286ae027",
+        "sha256": "1140d6da3174ecaa7bcae2f7f41cec849ec11617f201e0277b2551e0faa445c2",
         "size": 1236
       },
       "appearance": "dark"
@@ -223,7 +223,7 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/smoke/theme.toml",
-        "sha256": "ab21b208e4fb2a451979e6c02889caf4fd6df4f8b11c5df0a37916a5c735e9a8",
+        "sha256": "c54f16f67f7fc01d6e26ed9485a691c4ea3057055bfc93b120da366b895e409d",
         "size": 1243
       },
       "appearance": "dark"
@@ -242,7 +242,7 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/espresso/theme.toml",
-        "sha256": "5112e404e936219eebe2f26fe88976a0f008c89fd21b4dec9f0ec0ecf7f5c22c",
+        "sha256": "964cdfdea5bc845570be78ced9a8196385eba91d78e63ed2d3de154ce3584888",
         "size": 1243
       },
       "appearance": "dark"
@@ -261,7 +261,7 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/obsidian/theme.toml",
-        "sha256": "79014070f2eba17b9d2aa0605b9d8e6cb341dbecefb64ab638fc7dcccceaf7a0",
+        "sha256": "34e7869656edcfc8db2255467b1affe4a5eb7ace76444984a07c9b4a189af9ba",
         "size": 1237
       },
       "appearance": "dark"
@@ -280,7 +280,7 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/carbon/theme.toml",
-        "sha256": "387488a48f27d1d02e315003193b00a0348a3b0fbfef1776110c38e1fd486fda",
+        "sha256": "ce420c56260f4cc9e10ee185d0dbdc055a703da6f7be4494982e4ac6f99afa43",
         "size": 1238
       },
       "appearance": "dark"
@@ -299,7 +299,7 @@
       ],
       "file": {
         "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/storm/theme.toml",
-        "sha256": "37dfe935ccf0bbd158b149215014f66084d6654ca658af05c1dd62f9eecd55d0",
+        "sha256": "7fd12c0ee451556487c104d08e67a6a50d4f1d2023695d2a2c26985e9a6010cd",
         "size": 1238
       },
       "appearance": "dark"

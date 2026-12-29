@@ -627,6 +627,70 @@ accent = \"#4CC3FF\"
         (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
     }
 
+    fn composite_over(fg: Hsla, bg: Hsla) -> Hsla {
+        let fg_rgb: gpui_kit::Rgba = fg.into();
+        let bg_rgb: gpui_kit::Rgba = bg.into();
+        let a = fg_rgb.a.clamp(0.0, 1.0);
+        gpui_kit::Rgba {
+            r: fg_rgb.r * a + bg_rgb.r * (1.0 - a),
+            g: fg_rgb.g * a + bg_rgb.g * (1.0 - a),
+            b: fg_rgb.b * a + bg_rgb.b * (1.0 - a),
+            a: 1.0,
+        }
+        .into()
+    }
+
+    fn assert_theme_wcag_all_surfaces(id: &str, theme: &Theme) {
+        let mut dark_p = Palette::dark();
+        for (k, c) in &theme.dark {
+            if let Some(slot) = field(&mut dark_p, k) {
+                *slot = *c;
+            }
+        }
+        let mut light_p = Palette::light();
+        for (k, c) in &theme.light {
+            if let Some(slot) = field(&mut light_p, k) {
+                *slot = *c;
+            }
+        }
+
+        for (label, p) in [("dark", &dark_p), ("light", &light_p)] {
+            for (surf_name, raw_bg) in [
+                ("window_bg", p.window_bg),
+                ("titlebar_bg", p.titlebar_bg),
+                ("sidebar_bg", p.sidebar_bg),
+                ("content_bg", p.content_bg),
+                ("card_bg", p.card_bg),
+                ("bar_bg", p.bar_bg),
+                ("tile_bg", p.tile_bg),
+                ("tile_hover", p.tile_hover),
+                ("tab_active", p.tab_active),
+            ] {
+                let bg = composite_over(raw_bg, p.window_bg);
+                let c_text = contrast_on(p.text, bg);
+                let c_sec = contrast_on(p.text_secondary, bg);
+                let c_tert = contrast_on(p.text_tertiary, bg);
+                assert!(
+                    c_text >= 7.0,
+                    "{id} [{label}] primary ink on {surf_name} must be >= 7:1 (AAA), got {c_text:.2}"
+                );
+                assert!(
+                    c_sec >= 4.5,
+                    "{id} [{label}] secondary ink on {surf_name} must be >= 4.5:1 (AA), got {c_sec:.2}"
+                );
+                assert!(
+                    c_tert >= 4.5,
+                    "{id} [{label}] tertiary ink on {surf_name} must be >= 4.5:1 (AA), got {c_tert:.2}"
+                );
+            }
+            let c_acc_btn = contrast_on(p.accent_text, p.accent);
+            assert!(
+                c_acc_btn >= 4.5,
+                "{id} [{label}] accent_text on accent must be >= 4.5:1 (AA), got {c_acc_btn:.2}"
+            );
+        }
+    }
+
     #[test]
     fn builtin_aegis_themes_load_offline_and_meet_wcag_contrast_standards() {
         let available = list();
@@ -636,48 +700,37 @@ accent = \"#4CC3FF\"
         for &(id, _) in BUILTIN_THEMES {
             let theme = load_builtin(id).expect("built-in theme must parse");
             assert!(!theme.dark.is_empty() && !theme.light.is_empty());
+            assert_theme_wcag_all_surfaces(id, &theme);
+        }
 
-            let mut dark_p = Palette::dark();
-            for (k, c) in &theme.dark {
-                if let Some(slot) = field(&mut dark_p, k) {
-                    *slot = *c;
-                }
-            }
-            let mut light_p = Palette::light();
-            for (k, c) in &theme.light {
-                if let Some(slot) = field(&mut light_p, k) {
-                    *slot = *c;
-                }
-            }
-
-            for (label, p) in [("dark", &dark_p), ("light", &light_p)] {
-                for (surf_name, bg) in [
-                    ("window_bg", p.window_bg),
-                    ("content_bg", p.content_bg),
-                    ("card_bg", p.card_bg),
-                ] {
-                    let c_text = contrast_on(p.text, bg);
-                    let c_sec = contrast_on(p.text_secondary, bg);
-                    let c_tert = contrast_on(p.text_tertiary, bg);
-                    assert!(
-                        c_text >= 7.0,
-                        "{id} [{label}] primary ink on {surf_name} must be >= 7:1 (AAA), got {c_text:.2}"
-                    );
-                    assert!(
-                        c_sec >= 4.5,
-                        "{id} [{label}] secondary ink on {surf_name} must be >= 4.5:1 (AA), got {c_sec:.2}"
-                    );
-                    assert!(
-                        c_tert >= 4.5,
-                        "{id} [{label}] tertiary ink on {surf_name} must be >= 4.5:1 (AA), got {c_tert:.2}"
-                    );
-                }
-                let c_acc_btn = contrast_on(p.accent_text, p.accent);
-                assert!(
-                    c_acc_btn >= 4.5,
-                    "{id} [{label}] accent_text on accent must be >= 4.5:1 (AA), got {c_acc_btn:.2}"
-                );
-            }
+        // Also enforce WCAG contrast across all 16 first-party themes on disk (including sidebar_bg & tile_hover).
+        let themes_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("themes");
+        for id in [
+            "aegis-native",
+            "graphite",
+            "deep-tide",
+            "glacier",
+            "charcoal",
+            "ink",
+            "vampire",
+            "fjord",
+            "paper",
+            "sage",
+            "onyx",
+            "smoke",
+            "espresso",
+            "obsidian",
+            "carbon",
+            "storm",
+        ] {
+            let theme = load(&themes_root.join(id), id);
+            assert!(!theme.dark.is_empty() && !theme.light.is_empty(), "{id}");
+            assert_theme_wcag_all_surfaces(id, &theme);
         }
     }
 }

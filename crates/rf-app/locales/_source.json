@@ -21519,5 +21519,17 @@
   "key": "USB sürücüsünü durdurma kısayolu",
   "tr": "USB sürücüsünü durdurma kısayolu",
   "en": "Shortcut to stop the USB drive"
+ },
+ {
+  "id": "ed35837a",
+  "key": "Güvenlik nedeniyle engellendi",
+  "tr": "Güvenlik nedeniyle engellendi",
+  "en": "Blocked for security"
+ },
+ {
+  "id": "e802f271",
+  "key": "Bu bağlantı tehlikeli bir protokol şeması içerdiği için çalıştırılmadı:",
+  "tr": "Bu bağlantı tehlikeli bir protokol şeması içerdiği için çalıştırılmadı:",
+  "en": "This link was not opened because it uses a dangerous protocol scheme:"
  }
 ]

@@ -3541,5 +3541,7 @@
  "9274a8e9": "Right-click on the sound button opens a menu",
  "162cfb07": "A right-click on the Dock's sound button opens a menu like the network button's: sound settings, volume mixer, hide this icon, Dock settings. Off, a right-click opens the output devices at once, as it does today. The left click is the same either way.",
  "ca0d2fd0": "HyperSearch shortcut",
- "4178ef6a": "Shortcut to stop the USB drive"
+ "4178ef6a": "Shortcut to stop the USB drive",
+ "ed35837a": "Blocked for security",
+ "e802f271": "This link was not opened because it uses a dangerous protocol scheme:"
 }
