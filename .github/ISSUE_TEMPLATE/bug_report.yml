@@ -33,7 +33,7 @@ body:
     attributes:
       label: AegisFiles version and commit
       description: Run `current\rustyfiles.exe --ce-version` or check `BUILD_MANIFEST.json` / Settings -> About.
-      placeholder: "1.3.2"
+      placeholder: "1.3.3"
     validations:
       required: true
   - type: dropdown

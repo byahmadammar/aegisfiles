@@ -4,6 +4,38 @@ All notable security, data-integrity, privacy, search, localization, and usabili
 
 ---
 
+## [1.3.3] - 2026-12-29
+
+Hardened Portable release for **AegisFiles `v1.3.3`** (`byahmadammar/aegisfiles`), built on MIT-licensed [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) (Copyright (c) 2026 Özer Güzel) alongside Ahmed Ammar (`@byahmadammar`). Ships built-in zero-footprint **Windows 11 Light** (`aegis-native`) and **Aegis Graphite Dark** (`graphite`) themes, enforces a 9-surface WCAG AA+/AAA contrast audit across all 16 first-party themes, replaces the legacy Three.js bloom splash with a deterministic Canvas2D brand lockup (`-78%` combined asset size), lands comprehensive URI/SSRF/`ShellExecuteExW`/BiDi/UTF-8 red-team security hardening, and adds a fork-safe Portable release workflow.
+
+### Built-In Aegis Native Themes, 9-Surface WCAG Audit & Anti-Slop Brand Splash
+- **Zero-Footprint Compiled Themes (`crates/rf-app/src/themes.rs`, `themes/aegis-native/theme.toml`, `themes/graphite/theme.toml`)**:
+  - Compiled **Windows 11 Light** (`aegis-native`: `#F6F8FB` chrome, `#FFFFFF` cards, `#0067C0` accent; primary `#0F172A` `>= 16.78:1`, secondary `#3E4C5E` `>= 8.22:1`, tertiary `#556478` `>= 5.67:1`) and **Aegis Graphite Dark** (`graphite`: `#111318` canvas, `#181B22` elevated surfaces, `#3B82F6` Aegis Blue accent; primary `#F1F5F9` `>= 15.73:1`, secondary `#B4C0D0` `>= 9.35:1`, tertiary `#8D9BB0` `>= 6.11:1`) directly into `rf-app` for offline `.portable` availability while keeping the Windows 11 Explorer workspace geometry and Mica/Fluent layout intact.
+  - Added complete English (`_source.json`, `en-GB.json`, `i18n_en.rs`) and Arabic (`ar.json`) localization strings for the built-in themes and UI security indicators.
+- **9-Surface WCAG AA+/AAA Audit Across All 16 First-Party Themes (`themes/*/theme.toml`, `themes.json`, `crates/rf-app/src/themes.rs`)**:
+  - Audited all 32 dark/light variants across 9 rendered surfaces, remediated sub-`4.5:1` `[dark].text_tertiary` contrast across 12 first-party dark themes (`carbon`, `charcoal`, `espresso`, `fjord`, `ink`, `obsidian`, `onyx`, `paper`, `sage`, `smoke`, `storm`, `vampire`), refreshed SHA-256 digests in `themes.json`, and enforced automated contrast regression tests (`>= 7.0:1` primary ink, `>= 4.5:1` secondary/tertiary/accent-button ink).
+- **Self-Contained Canvas2D Brand Splash (`tools/splash/scene.html`, `tools/splash/make_splash.py`, `crates/rf-app/assets/splash.{webp,gif}`)**:
+  - Replaced the legacy Three.js `UnrealBloomPass` neon-orange splash with a deterministic, offline HTML5 Canvas2D AegisFiles Native lockup (`#111318` / `#181B22` / `#3B82F6`, `v1.3.3` badge), reducing combined `splash.webp` + `splash.gif` size from `2,135 KB` to `478 KB` (`-78%`) and showcasing `docs/screenshots/08_aegis_native_splash_v133.png`.
+
+### Red-Team URI, `ShellExecuteExW`, BiDi & UTF-8 Security Hardening
+- **Remote Theme URI, SSRF & `%2e%2e` Traversal Guard (`crates/rf-app/src/themes_market.rs`)**:
+  - Enforced strict HTTPS repository prefix and suffix allowlisting (`is_trusted_remote_theme_manifest_url`, `is_trusted_remote_theme_file_url`) in `fetch_list` and `install_in` prior to network I/O or temporary file allocation, blocking plaintext `http://`, arbitrary SSRF hosts, local/UNC path smuggling (`C:\...`, `\\host\share`), and percent-encoded traversal (`%2e%2e`, `%2f`, `%5c`).
+- **`ShellExecuteExW` Dangerous-Scheme & Remote UNC Execution Blocking (`bookmarks_bar.rs`, `look/viewers/{rtl_markdown.rs,text.rs}`, `quick_search.rs`, `addons_page.rs`, `bench_view.rs`)**:
+  - Blocked dangerous URI schemes (`ms-msdt:`, `search-ms:`, `ms-appinstaller:`, `ms-word:`, `javascript:`, `vbscript:`, `data:`, `mhtml:`) across DirectLook (`open_link`) and UI link handlers, restricted non-path bookmarks and external manifest links strictly to `safe_external_web_url` (`https://`/`http://`), and blocked direct execution of remote UNC SMB file targets from imported Netscape `bookmarks.html` files.
+- **Dialog-Wide BiDi Trojan-Source & Control-Character Sanitization (`rtl.rs`, `conflict_dialog.rs`, `archive_dialog.rs`, `hash_panel.rs`, `command_palette.rs`, `prompt.rs`, `tc_confirm.rs`, `status_center.rs`, `transfer_view.rs`, `properties_view.rs`)**:
+  - Added `sanitize_filename_controls`, `display_path`, `sanitize_single_line_display`, `sanitize_multiline_display`, `is_blocked_dangerous_uri_scheme`, and `safe_external_web_url`, neutralizing BiDi overrides/isolates (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+061C`, `U+200F`), deprecated annotation controls (`U+206A..=U+206F`, `U+FFF9..=U+FFFB`, `U+FEFF`), and NUL/C0/C1/ANSI/LS/PS characters while preserving Persian ZWNJ (`U+200C`) and emoji ZWJ (`U+200D`).
+  - Added explicit `[!BiDi]` spoofing warnings across file dialogs/bookmarks/Ferry transfers, blocked reserved Windows device names (`CON`, `NUL`, `LPT1`, etc.) in `archive_dialog::check`, hardened `command_palette::as_path` against `"::"` false path detection, and guarded `status_center::short_name(.., 0)` against underflow.
+- **UTF-8 Pairing-Code Boundary Fix (`crates/rf-app/src/ferry.rs`)**:
+  - Replaced raw byte-index slicing (`&code[..3.min(code.len())]`) with Unicode scalar boundary splitting (`char_indices().nth(3)`), eliminating non-ASCII UTF-8 boundary panics and sanitizing unauthenticated LAN peer names and filenames.
+
+### Release Engineering & Versioning
+- **Fork-Safe Portable Release Workflow (`.github/workflows/portable-release.yml`)**:
+  - Added a least-privilege, SHA-pinned Windows x64 Portable release workflow triggered strictly on `v*.*.*` tags and `workflow_dispatch` — with zero upstream WinGet/SignPath/VirusTotal/Linux side effects (leaving `.github/workflows/release.yml` fail-closed and untouched) and publishing exclusively to `byahmadammar/aegisfiles` GitHub Releases (`AegisFiles-v${VERSION}-win-x64-Portable.zip`, `.zip.sha256`, and `SHA256SUMS.txt`).
+- **Workspace & Runtime Version Bump (`1.3.2` -> `1.3.3`)**:
+  - Updated `[workspace.package] version` in `Cargo.toml`, internal workspace entries in `Cargo.lock` (`0` external crate changes), and `CE_APP_VERSION` in `crates/rf-app/src/{installer.rs,linux_stubs.rs}` (`"1.3.3"`).
+
+---
+
 ## [1.3.2] - 2026-12-25
 
 Hardened Portable release for **AegisFiles `v1.3.2`** (`byahmadammar/aegisfiles`), built on MIT-licensed [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) (Copyright (c) 2026 Özer Güzel) alongside Ahmed Ammar (`@byahmadammar`). Integrates 11 surgical security, crash-safety, and RTL fixes from upstream `v1.3.2`–`v1.3.4` without invasive GPUI churn, introduces a strictly read-only MCP stdio server (`--ce-mcp`), enforces literal zero-write Portable diagnostics, and upgrades CI & Scoop packaging.

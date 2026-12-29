@@ -10,20 +10,20 @@
 
 | Version / Branch | Classification | Notes |
 |---|---|---|
-| `v1.3.2` (`main`) | **GitHub Stable Release (`AegisFiles v1.3.2` — Hardened Portable Edition)** | Built on official upstream `gelenmedya/rustyfiles` with surgical `v1.3.2` crash/security/RTL fixes, strictly read-only MCP stdio server (`--ce-mcp`), handle-bound streaming `.sha256` sidecar verifier (`--ce-write-sha256` / `--ce-verify-sha256`), Smart Arabic Search normalization, zero-write Portable Health Doctor & reparse-safe cache trim (`--ce-doctor`), dynamic Windows N/KN Media Foundation `/DELAYLOAD` verification, and SACL-audited Portable isolation (`Authenticode: NotSigned`) |
-| `v1.3.1` & older | Unsupported | Always upgrade to the latest release or rebuild from audited source with `--locked --offline` |
+| `v1.3.3` (`main`) | **GitHub Stable Release (`AegisFiles v1.3.3` — Hardened Portable Edition)** | Built on official upstream `gelenmedya/rustyfiles` with built-in zero-footprint `aegis-native` & `graphite` themes (9-surface WCAG AA+/AAA audit across all 16 first-party themes), URI/SSRF/`%2e%2e` traversal & `ShellExecuteExW` dangerous-scheme/UNC blocking, BiDi/control-char dialog sanitization, UTF-8 pairing-code fix, surgical `v1.3.2`–`v1.3.4` crash/security/RTL fixes, strictly read-only MCP stdio server (`--ce-mcp`), handle-bound streaming `.sha256` sidecar verifier, and SACL-audited Portable isolation (`Authenticode: NotSigned`) |
+| `v1.3.2` & older | Unsupported | Always upgrade to the latest release or rebuild from audited source with `--locked --offline` |
 
 ### Update & Workflow Policy
 
 - **Manual opt-in updates only**: `auto_update = false` by default. Manual checks never silently download or execute unsigned binaries. **HTTPS plus SHA-256 verifies transport and archive integrity against the published checksum manifest, not cryptographic publisher Authenticode identity.**
-- **Read-only CI & fail-closed publishing stubs**: `.github/workflows/ci.yml` runs automatically on `main` pushes and pull requests under least-privilege `permissions: contents: read` (`persist-credentials: false`, SHA-pinned actions). Inherited upstream publishing workflows (WinGet, SignPath, VirusTotal upload, Linux package upload, badge force-push, moderation, cache warming) remain fail-closed (`permissions: {}`, `if: ${{ false }}`).
+- **Read-only CI, fork-safe Portable release workflow & fail-closed upstream stubs**: `.github/workflows/ci.yml` runs automatically on `main` pushes and pull requests under least-privilege `permissions: contents: read` (`persist-credentials: false`, SHA-pinned actions). `.github/workflows/portable-release.yml` publishes only the locked x64 Portable ZIP and SHA-256 manifests to `byahmadammar/aegisfiles` GitHub Releases on `v*.*.*` tags. Inherited upstream publishing workflows (WinGet, SignPath, VirusTotal upload, Linux package upload, badge force-push, moderation, cache warming) remain fail-closed (`permissions: {}`, `if: ${{ false }}`).
 
 ### Release Verification Procedure
 
 1. **Verify Release Archive (`.sha256`):**
    ```powershell
-   $expected = (Get-Content .\AegisFiles-v1.3.2-win-x64-Portable.zip.sha256).Split(' ')[0].Trim().ToLowerInvariant()
-   $actual = (Get-FileHash .\AegisFiles-v1.3.2-win-x64-Portable.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+   $expected = (Get-Content .\AegisFiles-v1.3.3-win-x64-Portable.zip.sha256).Split(' ')[0].Trim().ToLowerInvariant()
+   $actual = (Get-FileHash .\AegisFiles-v1.3.3-win-x64-Portable.zip -Algorithm SHA256).Hash.ToLowerInvariant()
    if ($actual -ne $expected) { throw "SHA-256 mismatch: $actual != $expected" }
    ```
 2. **Verify Internal Files (`SHA256.txt` & `--ce-verify-sha256`):** After extraction, verify every file listed in `SHA256.txt` (via PowerShell `Get-FileHash` or `current\rustyfiles-launcher.exe --ce-verify-sha256=SHA256.txt`) and cross-check commit provenance in `BUILD_MANIFEST.json`.
