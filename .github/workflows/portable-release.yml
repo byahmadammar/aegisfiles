@@ -1,0 +1,357 @@
+name: Portable Release
+
+# Fork-safe Windows x64 Portable release workflow for AegisFiles (byahmadammar/aegisfiles):
+# - Leaves the inherited upstream `.github/workflows/release.yml` stub fail-closed and untouched.
+# - Triggered strictly on `v*.*.*` version tags and manual `workflow_dispatch`.
+# - Zero upstream WinGet, SignPath, VirusTotal, MSIX, or Linux package uploads; publishes ONLY to
+#   `byahmadammar/aegisfiles` GitHub Releases.
+# - Mirrors `build-release-windows` from `.github/workflows/ci.yml` under read-only token permissions,
+#   enforces 6/6 PE `/DELAYLOAD` invariants (`0` static `mf*.dll` imports), verifies `14/14` MPL-2.0
+#   `.crate` SHA-256 parity against `Cargo.lock`, self-tests `--ce-verify-sha256` + zero-write
+#   `--ce-doctor` on the staged bundle, and packages the Scoop-compatible Portable ZIP + SHA-256 manifests.
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-portable-windows:
+    name: Build & Verify Windows x64 Portable ZIP
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: windows-x64-release
+
+      - name: Fetch locked Cargo dependency graph
+        run: cargo fetch --locked
+
+      - name: Build locked x64 release binaries
+        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
+
+      - name: Verify PE /DELAYLOAD invariants (0 static mf*.dll imports)
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_pe_delayload.ps1 -BinDir target/release
+
+      - name: Stage Scoop-compatible Portable archive & SHA-256 manifests
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $repoRoot = (Resolve-Path ".").Path
+          $cargoToml = [IO.File]::ReadAllText((Join-Path $repoRoot "Cargo.toml"), [Text.UTF8Encoding]::new($false))
+          $verMatch = [regex]::Match($cargoToml, '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"')
+          if (-not $verMatch.Success) {
+              throw "Could not parse [workspace.package] version from Cargo.toml"
+          }
+          $cargoVersion = $verMatch.Groups[1].Value
+
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+              $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
+              if ($tagVersion -ne $cargoVersion) {
+                  throw "Git tag '$($env:GITHUB_REF_NAME)' ($tagVersion) does not match Cargo.toml workspace version '$cargoVersion'"
+              }
+              $version = $tagVersion
+          } else {
+              $version = $cargoVersion
+          }
+
+          $rootFolderName = "AegisFiles-v$version-Portable"
+          $workRoot = Join-Path $env:RUNNER_TEMP "aegisfiles-stage"
+          $stageDir = Join-Path $workRoot $rootFolderName
+          $currentDir = Join-Path $stageDir "current"
+          $dataDir = Join-Path $stageDir "data"
+          $shotsDir = Join-Path $stageDir "docs\screenshots"
+          $mplDir = Join-Path $stageDir "third_party_source\mpl-2.0"
+          $outDir = Join-Path $repoRoot "release-assets"
+
+          foreach ($d in @($workRoot, $outDir)) {
+              if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }
+          }
+          foreach ($d in @($currentDir, $dataDir, $shotsDir, $mplDir, $outDir)) {
+              New-Item -ItemType Directory -Path $d -Force | Out-Null
+          }
+
+          # 1. Copy all 6 shipped Windows x64 binaries into current/
+          $shippedBinaries = @(
+              "rustyfiles.exe",
+              "directlook.exe",
+              "rustyfiles-launcher.exe",
+              "rustyfiles-elevated.exe",
+              "rustyfiles-shellguard.exe",
+              "rustyfiles_dialog.dll"
+          )
+          foreach ($bin in $shippedBinaries) {
+              $src = Join-Path $repoRoot "target\release\$bin"
+              if (-not (Test-Path -LiteralPath $src)) {
+                  throw "Expected release binary not found: $src"
+              }
+              Copy-Item -LiteralPath $src -Destination (Join-Path $currentDir $bin) -Force
+          }
+
+          # 2. Write .portable marker (0 bytes) and Launch_AegisFiles_Portable.cmd
+          [IO.File]::WriteAllBytes((Join-Path $stageDir ".portable"), [byte[]]@())
+          $launcherCmd = "@echo off`r`nstart `"`" `"%~dp0current\rustyfiles-launcher.exe`" %*`r`n"
+          [IO.File]::WriteAllText(
+              (Join-Path $stageDir "Launch_AegisFiles_Portable.cmd"),
+              $launcherCmd,
+              [Text.UTF8Encoding]::new($false)
+          )
+
+          # 3. Copy root documentation & offline PNG screenshots
+          $rootDocs = @(
+              "LICENSE",
+              "README.md",
+              "SECURITY.md",
+              "PRIVACY.md",
+              "CHANGELOG.md",
+              "CONTRIBUTING.md",
+              "THIRD_PARTY_NOTICES.md"
+          )
+          foreach ($doc in $rootDocs) {
+              $docPath = Join-Path $repoRoot $doc
+              if (Test-Path -LiteralPath $docPath) {
+                  Copy-Item -LiteralPath $docPath -Destination (Join-Path $stageDir $doc) -Force
+              }
+          }
+          foreach ($png in (Get-ChildItem -Path (Join-Path $repoRoot "docs\screenshots\*.png") -File)) {
+              Copy-Item -LiteralPath $png.FullName -Destination (Join-Path $shotsDir $png.Name) -Force
+          }
+
+          # 4. Stage & verify Cargo.lock-matched MPL-2.0 corresponding source .crate archives
+          $preInvJson = Join-Path $env:RUNNER_TEMP "license_inventory_pre.json"
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts\verify_license_inventory.ps1") `
+              -RepoRoot $repoRoot `
+              -ReleaseDir $currentDir `
+              -OutJson $preInvJson | Out-Null
+          $preInv = Get-Content -LiteralPath $preInvJson -Raw | ConvertFrom-Json
+
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $cacheRoot = Join-Path $cargoHome "registry\cache"
+          foreach ($entry in @($preInv.windows_x64_runtime_mpl_2_0_crates)) {
+              $m = [regex]::Match([string]$entry, '^([A-Za-z0-9_\-]+)\s+([0-9]+\.[0-9]+\.[0-9A-Za-z\.\-\+]+)')
+              if (-not $m.Success) {
+                  throw "Unexpected MPL-2.0 crate entry format: $entry"
+              }
+              $crateName = $m.Groups[1].Value
+              $crateVer = $m.Groups[2].Value
+              $crateFile = "$crateName-$crateVer.crate"
+              $destCrate = Join-Path $mplDir $crateFile
+
+              $cached = @()
+              if (Test-Path -LiteralPath $cacheRoot) {
+                  $cached = @(Get-ChildItem -LiteralPath $cacheRoot -Recurse -File -Filter $crateFile)
+              }
+              if ($cached.Count -gt 0) {
+                  Copy-Item -LiteralPath $cached[0].FullName -Destination $destCrate -Force
+              } else {
+                  $crateUrl = "https://static.crates.io/crates/$crateName/$crateFile"
+                  & curl.exe -fsSL $crateUrl -o $destCrate
+                  if ($LASTEXITCODE -ne 0) {
+                      throw "Failed downloading MPL-2.0 corresponding source archive: $crateUrl"
+                  }
+              }
+          }
+
+          $finalInvJson = Join-Path $env:RUNNER_TEMP "license_inventory_final.json"
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts\verify_license_inventory.ps1") `
+              -RepoRoot $repoRoot `
+              -ReleaseDir $currentDir `
+              -CrateArchiveDir $mplDir `
+              -OutJson $finalInvJson | Out-Null
+          $finalInv = Get-Content -LiteralPath $finalInvJson -Raw | ConvertFrom-Json
+          if (-not $finalInv.all_6_binaries_present -or -not $finalInv.all_runtime_mpl_crates_sha256_matched) {
+              throw "License / binary parity audit failed"
+          }
+
+          # 5. Write BUILD_MANIFEST.json
+          $sourceHead = (& git rev-parse HEAD).Trim()
+          $sourceTree = (& git rev-parse "HEAD^{tree}").Trim()
+          $rustcVer = (& rustc --version).Trim()
+          $cargoLockSha = (Get-FileHash -LiteralPath (Join-Path $repoRoot "Cargo.lock") -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          $appBins = @()
+          foreach ($bin in $shippedBinaries) {
+              $binPath = Join-Path $currentDir $bin
+              $fi = Get-Item -LiteralPath $binPath
+              $appBins += [ordered]@{
+                  path = "current/$bin"
+                  bytes = [int64]$fi.Length
+                  sha256 = (Get-FileHash -LiteralPath $binPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              }
+          }
+
+          $buildManifest = [ordered]@{
+              product_name = "AegisFiles"
+              upstream_engine = "gelenmedya/rustyfiles v1.3.1 + surgical v1.3.2-v1.3.4 security/crash/RTL ports (MIT License, Copyright (c) 2026 Ozer Guzel)"
+              version = $version
+              release_classification = "GitHub Stable Release (AegisFiles v$version - Hardened Portable Edition)"
+              repository = "https://github.com/byahmadammar/aegisfiles"
+              source_head = $sourceHead
+              source_tree = $sourceTree
+              rustc_version = $rustcVer
+              target_architecture = "x86_64-pc-windows-msvc"
+              cargo_lock_sha256 = $cargoLockSha
+              unsigned_status = "Authenticode: NotSigned (Unsigned Hardened Portable Release)"
+              application_binaries = $appBins
+              license_inventory_summary = [ordered]@{
+                  discovery_method = [string]$finalInv.discovery_method
+                  cargo_lock_total_packages = [int]$finalInv.cargo_lock_total_packages
+                  workspace_cargo_lock_mpl_2_0_count = [int]$finalInv.workspace_cargo_lock_mpl_2_0_count
+                  windows_x64_runtime_mpl_2_0_count = [int]$finalInv.windows_x64_runtime_mpl_2_0_count
+                  bundled_mpl_2_0_crate_archives = @($finalInv.crate_sha256_parity).Count
+                  all_crate_checksums_verified = [bool]$finalInv.all_runtime_mpl_crates_sha256_matched
+                  bundled_everything_files = 0
+              }
+          }
+          $manifestJson = ($buildManifest | ConvertTo-Json -Depth 6) + "`n"
+          [IO.File]::WriteAllText(
+              (Join-Path $stageDir "BUILD_MANIFEST.json"),
+              $manifestJson,
+              [Text.UTF8Encoding]::new($false)
+          )
+
+          # 6. Write SHA256.txt for all staged files
+          $stagedFiles = @(
+              Get-ChildItem -LiteralPath $stageDir -Recurse -File |
+                  Where-Object { $_.Name -ne "SHA256.txt" }
+          )
+          $shaRecords = foreach ($f in $stagedFiles) {
+              $rel = [IO.Path]::GetRelativePath($stageDir, $f.FullName).Replace('\', '/')
+              $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              [pscustomobject]@{
+                  Rel = $rel
+                  Line = "$hash  $rel"
+              }
+          }
+          $sortedLines = @($shaRecords | Sort-Object Rel | ForEach-Object { $_.Line })
+          $sha256TxtPath = Join-Path $stageDir "SHA256.txt"
+          [IO.File]::WriteAllText(
+              $sha256TxtPath,
+              (($sortedLines -join "`n") + "`n"),
+              [Text.UTF8Encoding]::new($false)
+          )
+
+          # 7. Self-verify staged Portable folder via rustyfiles-launcher.exe (SHA-256 + zero-write --ce-doctor)
+          $launcherExe = Join-Path $currentDir "rustyfiles-launcher.exe"
+          & $launcherExe "--ce-verify-sha256=$sha256TxtPath" | Out-Host
+          if ($LASTEXITCODE -ne 0) {
+              throw "Staged SHA256.txt self-verification failed with exit code $LASTEXITCODE"
+          }
+          & $launcherExe --ce-doctor --json | Out-Host
+          if ($LASTEXITCODE -ne 0) {
+              throw "Staged --ce-doctor self-check failed with exit code $LASTEXITCODE"
+          }
+          if (@(Get-ChildItem -LiteralPath $dataDir -Force).Count -ne 0) {
+              throw "--ce-doctor or --ce-verify-sha256 wrote unexpected files into staged data/ directory"
+          }
+
+          # 8. Create Scoop-compatible ZIP + .sha256 sidecar + SHA256SUMS.txt
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $zipName = "AegisFiles-v$version-win-x64-Portable.zip"
+          $zipPath = Join-Path $outDir $zipName
+          $fs = [IO.File]::Open($zipPath, [IO.FileMode]::CreateNew)
+          try {
+              $zip = [IO.Compression.ZipArchive]::new($fs, [IO.Compression.ZipArchiveMode]::Create, $false)
+              try {
+                  [void]$zip.CreateEntry("$rootFolderName/data/")
+                  $allToPack = @(Get-ChildItem -LiteralPath $stageDir -Recurse -File | Sort-Object FullName)
+                  foreach ($f in $allToPack) {
+                      $rel = [IO.Path]::GetRelativePath($stageDir, $f.FullName).Replace('\', '/')
+                      [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                          $zip,
+                          $f.FullName,
+                          "$rootFolderName/$rel",
+                          [IO.Compression.CompressionLevel]::Optimal
+                      )
+                  }
+              } finally {
+                  $zip.Dispose()
+              }
+          } finally {
+              $fs.Dispose()
+          }
+
+          $zipSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sidecarLine = "$zipSha  $zipName`n"
+          [IO.File]::WriteAllText(
+              "$zipPath.sha256",
+              $sidecarLine,
+              [Text.UTF8Encoding]::new($false)
+          )
+          [IO.File]::WriteAllText(
+              (Join-Path $outDir "SHA256SUMS.txt"),
+              $sidecarLine,
+              [Text.UTF8Encoding]::new($false)
+          )
+
+          Write-Host "Packaged $zipName ($((Get-Item -LiteralPath $zipPath).Length) bytes, SHA-256: $zipSha)"
+
+      - name: Upload Portable release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aegisfiles-portable-win-x64
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-portable-windows
+    if: github.repository == 'byahmadammar/aegisfiles' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download Portable release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: aegisfiles-portable-win-x64
+          path: release-assets
+
+      - name: Verify release asset SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -lh
+          sha256sum -c AegisFiles-*-win-x64-Portable.zip.sha256
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/AegisFiles-*-win-x64-Portable.zip
+            release-assets/AegisFiles-*-win-x64-Portable.zip.sha256
+            release-assets/SHA256SUMS.txt

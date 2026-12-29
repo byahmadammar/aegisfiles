@@ -604,7 +604,7 @@ pub struct ManualReleaseCheck {
 }
 
 /// Authoritative AegisFiles product version.
-pub const CE_APP_VERSION: &str = "1.3.2";
+pub const CE_APP_VERSION: &str = "1.3.3";
 
 /// Strict RFC SemVer 2.0.0 version parser/comparator with explicit CE version handling (A15):
 /// - Rejects leading zeros in `major`, `minor`, `patch`, and numeric prerelease identifiers.
@@ -3385,7 +3385,8 @@ mod waiting_tests {
             CE_APP_VERSION, CeSemVer, evaluate_ce_release_tag, evaluate_ce_releases_feed_json,
             is_beta,
         };
-        assert_eq!(CE_APP_VERSION, "1.3.2");
+        assert_eq!(CE_APP_VERSION, "1.3.3");
+        assert_eq!(CE_APP_VERSION, env!("CARGO_PKG_VERSION"));
 
         // Stable CE versioning: >= 1.3.1 with `-ce.<digits>` is Stable, NOT beta/prerelease.
         assert!(!is_beta("1.3.1-ce.1"));

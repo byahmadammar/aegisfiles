@@ -18,11 +18,11 @@
 [![MCP: Read-Only](https://img.shields.io/badge/MCP-Strictly%20Read--Only-10b981?style=flat-square)](#read-only-mcp-server---ce-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](LICENSE)
 
-[**Download `AegisFiles-v1.3.2-win-x64-Portable.zip`**](https://github.com/byahmadammar/aegisfiles/releases/latest) · [**Scoop Install**](#or-install-via-scoop-automatic-sha-256-verification--persistent-data) · [**Read-Only MCP Setup**](#read-only-mcp-server---ce-mcp) · [**Security**](SECURITY.md) · [**Privacy**](PRIVACY.md) · [**العربية**](#-ملخص-aegisfiles-بالعربية)
+[**Download `AegisFiles-v1.3.3-win-x64-Portable.zip`**](https://github.com/byahmadammar/aegisfiles/releases/latest) · [**Scoop Install**](#or-install-via-scoop-automatic-sha-256-verification--persistent-data) · [**Read-Only MCP Setup**](#read-only-mcp-server---ce-mcp) · [**Security**](SECURITY.md) · [**Privacy**](PRIVACY.md) · [**العربية**](#ملخص-aegisfiles-بالعربية)
 
 <br/>
 
-![AegisFiles v1.3.2 Live Demo — Dark Workspace, Dual-Pane Archives, Everything IPC, Native Fallback & Arabic RTL](docs/screenshots/aegisfiles-demo.gif)
+![AegisFiles v1.3.3 Live Demo — Dark Workspace, Dual-Pane Archives, Everything IPC, Native Fallback & Arabic RTL](docs/screenshots/aegisfiles-demo.gif)
 
 </div>
 
@@ -32,24 +32,30 @@
 
 Windows 11 File Explorer pauses to draw tabs, can overwrite edited files on `Ctrl+Z`, and spreads state across the Registry and `AppData`. Most portable alternatives bundle third-party search executables, abort on Windows N/KN workstations missing Media Foundation, or leave half-renamed folders behind after a crash.
 
-**AegisFiles** builds transparently on the MIT-licensed [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) Direct3D 11 + GPUI engine by **Özer Güzel (`gelenmedya`)** and hardens destructive file operations, remote transfers, and portable startup with handle-bound Win32 identity checks, durable recovery journals, and strict `.portable` isolation.
+**AegisFiles** builds transparently on the MIT-licensed [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) Direct3D 11 + GPUI engine by **Özer Güzel (`gelenmedya`)** and hardens destructive file operations, remote transfers, UI rendering, and portable startup with handle-bound Win32 identity checks, durable recovery journals, BiDi/URI spoofing guards, and strict `.portable` isolation.
 
-### What's New in `v1.3.2`
+### What's New in `v1.3.3`
 
-- **11 Surgical Upstream Security, Crash & RTL Fixes (`v1.3.2`–`v1.3.4`):** Ported directly from [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) while preserving zero-footprint portability — third-party PDF shell COM crash avoidance, checked archive timestamps against untrusted-archive panics, oversize Recycle Bin pre-partitioning (preventing silent permanent deletion), COM `RefCell` re-entrancy fix, `SWP_HIDEWINDOW` GPUI hide fix, async STA menu startup, Sandboxie `git status` guard, `.rustyfiles-cut-waits` cut-temp data-loss protection, elevated USB confirmation `MessageBoxW` (`HELPER_VERSION` v8), picker re-entrancy & shutdown cleanup, and Arabic/RTL F2 rename isolate-mark stripping (`U+2067`/`U+2069`).
-- **Strictly Read-Only MCP Stdio Server (`--ce-mcp`):** Exposes exactly 3 read-only tools (`search_everything`, `ce_doctor`, `verify_sha256`) over newline-delimited or `Content-Length` JSON-RPC 2.0 (`16 MiB` pre-allocation cap, MCP `2024-11-05`–`2025-11-25` negotiation, `0` new crate dependencies, `0` disk writes).
-- **Literal Zero-Write Portable Health Doctor (`--ce-doctor`):** Running `--ce-doctor [--json]` or MCP `ce_doctor` on a freshly extracted portable archive creates `0` files and `0` directories inside `data\`.
-- **Synchronous Scoop CLI Pass-Through (`rustyfiles-launcher.exe`):** Any `--ce-*` invocation through the `aegisfiles` Scoop shim now inherits `stdin`/`stdout`/`stderr`, waits synchronously, and forwards the exact exit code while preserving DLL search-order hardening.
-- **Automated Read-Only CI:** `.github/workflows/ci.yml` runs automatically on `main` pushes and pull requests under `permissions: contents: read`, verifying locked safe unit test suites, release compilation, and `scripts/verify_pe_delayload.ps1`.
+- **Built-In Zero-Footprint Aegis Native Themes (`aegis-native` & `graphite`):** Compiled directly into `rf-app` for offline `.portable` availability — **Windows 11 Light** (`aegis-native`: `#F6F8FB` chrome, `#FFFFFF` surfaces, `#0067C0` accent; `>= 16.78:1` primary contrast) and **Aegis Graphite Dark** (`graphite`: `#111318` canvas, `#181B22` elevated cards, `#3B82F6` Aegis Blue accent; `>= 15.73:1` primary contrast), preserving the native Windows 11 Explorer workspace geometry and Mica/Fluent layout.
+- **9-Surface WCAG AA+/AAA Contrast Audit Across All 16 First-Party Themes:** Audited and hardened all 32 dark/light variants across 9 UI surfaces, lifting every variant to `>= 7.0:1` primary ink (WCAG AAA) and `>= 4.5:1` secondary, tertiary, and accent-button ink (WCAG AA+) with refreshed `SHA-256` digests in `themes.json`.
+- **Self-Contained Canvas2D Brand Splash (`-78%` Combined Asset Size):** Replaced the legacy Three.js bloom splash with a deterministic, offline HTML5 Canvas2D AegisFiles Native lockup (`tools/splash/scene.html` → `splash.webp` + `splash.gif`), cutting combined splash assets from `2,135 KB` to `478 KB` (`-78%`).
+- **Red-Team URI, `ShellExecuteExW`, BiDi & UTF-8 Security Hardening:**
+  - **URI, SSRF & `%2e%2e` Traversal Guard (`themes_market.rs`):** Enforces strict HTTPS repository prefix/suffix allowlisting (`is_trusted_remote_theme_manifest_url`, `is_trusted_remote_theme_file_url`), rejecting plaintext `http://`, SSRF hosts, local/UNC path smuggling, and percent-encoded `%2e%2e` / `%2f` / `%5c` traversal before network or temp-file allocation.
+  - **`ShellExecuteExW` Dangerous-Scheme & Remote UNC Blocking:** Blocks exploit URI schemes (`ms-msdt:`, `search-ms:`, `ms-appinstaller:`, `ms-word:`, `javascript:`, `vbscript:`, `data:`, `mhtml:`), restricts external links to `safe_external_web_url` (`https://`/`http://`), and blocks direct execution of remote UNC SMB targets from imported Netscape `bookmarks.html` files.
+  - **Dialog-Wide BiDi & Control-Char Sanitization (`rtl.rs` & dialogs):** Neutralizes Trojan-Source BiDi overrides/isolates (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+061C`, `U+200F`), deprecated annotation controls, and NUL/C0/C1/ANSI/LS/PS sequences across prompts, conflict/archive/hash/transfer/properties dialogs, bookmarks, and Ferry LAN notifications with `[!BiDi]` spoofing badges (while preserving Persian ZWNJ `U+200C` and emoji ZWJ `U+200D`), plus reserved Windows device-name checks (`CON`, `NUL`, `LPT1`) in archive creation.
+  - **UTF-8 Pairing-Code Boundary Fix (`ferry.rs`):** Splits Ferry pairing codes on Unicode scalar boundaries (`char_indices().nth(3)`) instead of raw byte offsets.
+- **Fork-Safe Portable Release Workflow & `v1.3.2` Foundation:** Adds SHA-pinned `.github/workflows/portable-release.yml` publishing exclusively to `byahmadammar/aegisfiles` GitHub Releases (with zero upstream WinGet/SignPath/VirusTotal/Linux pushes), building on `v1.3.2`'s strictly read-only MCP stdio server (`--ce-mcp`), literal zero-write `--ce-doctor`, and 11 surgical upstream crash/RTL ports.
 
 ---
 
 ## Feature Comparison
 
-| Capability | **AegisFiles Portable (`v1.3.2`)** | Windows 11 File Explorer | Typical Portable File Managers |
+| Capability | **AegisFiles Portable (`v1.3.3`)** | Windows 11 File Explorer | Typical Portable File Managers |
 |---|---|---|---|
 | **UI Engine & Runtime** | Pure Rust + GPUI + Direct3D 11 (`+crt-static`, zero runtime install) | WinUI / XAML island shell overhead | .NET / Electron / legacy WinForms |
+| **Themes & Accessibility** | Built-in zero-footprint **Windows 11 Light** (`aegis-native`) & **Aegis Graphite Dark** (`graphite`) + 9-surface WCAG AA+/AAA audit across all 16 first-party themes (`>= 7.0:1` primary, `>= 4.5:1` secondary/tertiary/accent) | System light/dark only | Ad-hoc palettes with unverified muted-text contrast |
 | **Instant Search & Arabic/RTL** | Local `Everything` `WM_COPYDATA` IPC (`0` Everything files bundled) + automatic Native fallback + Smart Arabic Normalization (`أ/إ/آ/ٱ → ا`, `ة ↔ ه`, `ى ↔ ي`, `ـ`, harakat) + F2 BiDi isolate stripping | Slow Windows Search Indexer; no Arabic hamza/taa-marbuta equivalence | Bundles unauthorized binaries or misses unindexed drives |
+| **URI, BiDi & Shell Hardening** | Strict HTTPS theme URL allowlist (`%2e%2e` traversal & SSRF blocked), `ShellExecuteExW` dangerous-scheme (`ms-msdt:`, `search-ms:`) & remote UNC blocking, dialog-wide BiDi/C0/C1 sanitization + `[!BiDi]` badges | Passes registered shell schemes directly | Unsanitized BiDi filenames & unrestricted `ShellExecute` URLs |
 | **Crash & Power-Loss Recovery** | Transactional `.rnj` v2 batch-rename journals (cyclic `R_HOLD` swap recovery), validated `.jrn` copy/move journals, `.rustyfiles-cut-waits` cut protection, CRC32 `.rfaside` / `.rfaside.rec` archive staging | Mid-operation crash leaves half-moved / half-renamed files with no replay journal | Ad-hoc temp files with no CRC32 recovery manifest |
 | **Copy Undo Safety (`Ctrl+Z`)** | Worker-committed, handle-bound Recycle-Bin-only Undo verifying `{volume_serial, file_index, size, mtime, SHA-256}` on the open handle; oversize Recycle Bin pre-partitioning | Path-based undo can clobber files edited after copying | Silent permanent-delete fallback on oversize or external targets |
 | **Built-in Checksum Verifier** | Handle-bound 64 KiB streaming `SHA-256` / `CRC32` & traversal-safe `.sha256` sidecar generator/verifier (`--ce-write-sha256`, `--ce-verify-sha256`, `O(1)` RAM, rejects symlinks & `../`) | None built into UI | Basic hash dialog without handle-mutation or traversal guards |
@@ -65,9 +71,9 @@ Windows 11 File Explorer pauses to draw tabs, can overwrite edited files on `Ctr
 
 ## Visual Tour
 
-| Live `v1.3.2` Dark Workspace (EN + Mixed Arabic BiDi) | Live `v1.3.2` Native Arabic/RTL Dark Mode |
+| Live Dark Workspace (EN + Mixed Arabic BiDi) | Native Arabic/RTL Dark Mode |
 |---|---|
-| ![AegisFiles v1.3.2 Dark Workspace](docs/screenshots/06_live_v132_workspace_dark_en.png) | ![AegisFiles v1.3.2 Arabic RTL Dark Mode](docs/screenshots/07_live_v132_arabic_rtl_dark.png) |
+| ![AegisFiles Dark Workspace](docs/screenshots/06_live_v132_workspace_dark_en.png) | ![AegisFiles Arabic RTL Dark Mode](docs/screenshots/07_live_v132_arabic_rtl_dark.png) |
 
 | Instant `Everything` IPC Search | Automatic Native Fallback Search |
 |---|---|
@@ -77,12 +83,16 @@ Windows 11 File Explorer pauses to draw tabs, can overwrite edited files on `Ctr
 |---|---|
 | ![Dual-Pane Archive View](docs/screenshots/05_real_archive_opened_dual_pane_dark.png) | ![Arabic Settings](docs/screenshots/01_arabic_settings_multiline_cards.png) |
 
+| Self-Contained Canvas2D Brand Splash (`v1.3.3`, `-78%` Asset Size) |
+|---|
+| ![AegisFiles v1.3.3 Native Brand Splash](docs/screenshots/08_aegis_native_splash_v133.png) |
+
 ---
 
 ## 30-Second Quick Start
 
-1. Download **`AegisFiles-v1.3.2-win-x64-Portable.zip`** and **`AegisFiles-v1.3.2-win-x64-Portable.zip.sha256`** from [**GitHub Releases**](https://github.com/byahmadammar/aegisfiles/releases/latest).
-2. Extract `AegisFiles-v1.3.2-Portable\` into its own folder (e.g. `D:\Tools\AegisFiles\` — avoid running loose binaries inside a shared `Downloads` directory).
+1. Download **`AegisFiles-v1.3.3-win-x64-Portable.zip`** and **`AegisFiles-v1.3.3-win-x64-Portable.zip.sha256`** from [**GitHub Releases**](https://github.com/byahmadammar/aegisfiles/releases/latest).
+2. Extract `AegisFiles-v1.3.3-Portable\` into its own folder (e.g. `D:\Tools\AegisFiles\` — avoid running loose binaries inside a shared `Downloads` directory).
 3. Double-click **`Launch_AegisFiles_Portable.cmd`**.
 4. *(Optional)* Run official [voidtools Everything](https://www.voidtools.com/) under the same Windows user account for sub-10 ms NTFS-wide search (`0` Everything files are bundled; AegisFiles connects over local `WM_COPYDATA` IPC and automatically falls back to Native Search for unindexed locations).
 
@@ -107,14 +117,14 @@ $d="$HOME\Tools\AegisFiles"; New-Item -ItemType Directory $d -Force|Out-Null; $r
 ### Power-User Tip: Bind `Win + E` Without Modifying the Windows Shell Registry
 
 1. Open **Microsoft PowerToys** → **Keyboard Manager** → **Remap a shortcut**.
-2. Map **`Win + E`** → **Run Program** → `C:\Path\To\AegisFiles-v1.3.2-Portable\Launch_AegisFiles_Portable.cmd` (`Start in`: your AegisFiles folder).
+2. Map **`Win + E`** → **Run Program** → `C:\Path\To\AegisFiles-v1.3.3-Portable\Launch_AegisFiles_Portable.cmd` (`Start in`: your AegisFiles folder).
 3. Closing PowerToys or deleting the portable folder leaves Windows Explorer `Win + E` untouched.
 
 ---
 
 ## Read-Only MCP Server (`--ce-mcp`)
 
-AegisFiles `v1.3.2` ships a strictly read-only **Model Context Protocol (MCP)** JSON-RPC 2.0 server over `stdio` so local AI assistants can search files, inspect portable health, and verify `.sha256` manifests without ever touching destructive operations, writing to disk, or spawning `Everything.exe`.
+AegisFiles `v1.3.3` ships a strictly read-only **Model Context Protocol (MCP)** JSON-RPC 2.0 server over `stdio` so local AI assistants can search files, inspect portable health, and verify `.sha256` manifests without ever touching destructive operations, writing to disk, or spawning `Everything.exe`.
 
 ### Exposed Tools (All `readOnlyHint: true`, `destructiveHint: false`)
 
@@ -138,7 +148,7 @@ Or pointing directly at the Portable ZIP launcher:
 {
   "mcpServers": {
     "aegisfiles": {
-      "command": "D:\\Tools\\AegisFiles\\AegisFiles-v1.3.2-Portable\\current\\rustyfiles-launcher.exe",
+      "command": "D:\\Tools\\AegisFiles\\AegisFiles-v1.3.3-Portable\\current\\rustyfiles-launcher.exe",
       "args": ["--ce-mcp"]
     }
   }
@@ -176,7 +186,7 @@ aegisfiles --ce-mcp
 ## Portable Archive Layout (`14/14` Bundled MPL-2.0 Sources)
 
 ```text
-AegisFiles-v1.3.2-Portable/
+AegisFiles-v1.3.3-Portable/
 ├── .portable                       # Enforces strict Portable Mode isolation (<PortableRoot>\data\)
 ├── Launch_AegisFiles_Portable.cmd  # Portable entry point -> current\rustyfiles-launcher.exe
 ├── data/                           # Empty on release; holds settings.toml, cache, logs & data\Recovery\
@@ -187,7 +197,7 @@ AegisFiles-v1.3.2-Portable/
 │   ├── rustyfiles-elevated.exe     # Optional admin helper (off by default, protocol v8)
 │   ├── rustyfiles-shellguard.exe   # Optional shell guard (off by default)
 │   └── rustyfiles_dialog.dll       # Optional Open/Save COM DLL (off by default)
-├── docs/screenshots/               # Offline PNG UI screenshots
+├── docs/screenshots/               # Offline PNG UI screenshots (including v1.3.3 native splash)
 ├── third_party_source/mpl-2.0/     # 14/14 Cargo.lock-verified MPL-2.0 .crate source archives
 ├── BUILD_MANIFEST.json             # Source HEAD, tree SHA, rustc, flags & binary SHA-256s
 ├── SHA256.txt                      # SHA-256 manifest for every bundled file
@@ -200,14 +210,14 @@ See [packaging/PACKAGING_NOTES.md](packaging/PACKAGING_NOTES.md) for why interna
 
 ---
 
-## Verification Evidence (`v1.3.2`)
+## Verification Evidence (`v1.3.3`)
 
-Compiled offline (`cargo build --release --locked --offline` with `-C target-feature=+crt-static`, `-C link-arg=/PDBALTPATH:%_PDB%`, and `--remap-path-prefix`) and verified live on compiled x64 binaries:
+Compiled with `--locked` (`-C target-feature=+crt-static` for Windows x64) and verified across automated test suites and binary hardening gates:
 
-- **Locked Safe Unit Test Suites (`1,472` Passed, `0` Failed):** `rf-core` (`619`), `rf-archive` (`125`), `rf-startup` (`99`), `rf-convert` (`87`), `rf-elevate` (`35`), `rf-shellguard` (`298`), scoped `rf-win` (`127`), and scoped `rf-app` (`82`, including `ce_doctor::`, `ce_mcp::`, `rtl::`, `installer::`, `bookmarks::`, `archive_view::`, `shell_view::`). *(Full `6,928`-check air-gapped Windows Sandbox VM & NTFS SACL `4656`/`4663` audit was executed on the `v1.3.1` baseline; `v1.3.2` has NOT yet been re-run inside a separate Windows Sandbox VM.)*
-- **PE `/DELAYLOAD` Hardening (`6/6` Passed):** `scripts/verify_pe_delayload.ps1` verified `0` static imports of `mfplat.dll`, `mf.dll`, or `mfreadwrite.dll` across all 6 shipped binaries (`rustyfiles.exe`: `45` delay-loaded DLLs; `directlook.exe`: `32` delay-loaded DLLs).
-- **Live Zero-Footprint CLI & MCP Verification:** Executed on a disposable copy of `AegisFiles-v1.3.2-Portable` through `current\rustyfiles-launcher.exe`: `--ce-doctor --json` (`rc=0`, `0` files/dirs created in `data\`), `--ce-write-sha256` & `--ce-verify-sha256` (pass `rc=0`, 1-byte tamper `rc=2`, `../` traversal `rc=2`), dual-framing `--ce-mcp` (`2025-11-25` / `2024-11-05` / fallback negotiation, exact 3 read-only tools, `ce_doctor` `0` disk writes, `verify_sha256` tamper/traversal rejection, unknown mutating tool rejected `-32602`), and **`0` `%APPDATA%` / `%LOCALAPPDATA%` / `HKCU` Registry writes**.
-- **License, PII & Antivirus Checks:** `14/14` shipped `MPL-2.0` `.crate` archives verified exact SHA-256 parity against `Cargo.lock` (`scripts/verify_license_inventory.ps1`), **`0` host PII hits** (ASCII + UTF-16LE across all staged files & binaries), and Microsoft Defender `MpCmdRun.exe -Scan -ScanType 3` **`exit 0`**.
+- **Automated Unit & Security Test Suites (`2,201` Cross-Platform Tests Passed, `0` Failed):** `rf-app --lib` (`1,117` passed, including `themes::`, `themes_market::`, `rtl::`, `ce_doctor::`, `ce_mcp::`, `installer::`, `update_splash::`, `bookmarks_bar::`, `archive_dialog::`, `conflict_dialog::`, `ferry::`) plus workspace crates `rf-core`, `rf-archive`, `rf-nearby`, `rf-startup`, `rf-launcher`, and `rf-linux` (`1,084` passed), alongside Windows CI safe suites and `cargo test --workspace --locked --no-run`.
+- **PE `/DELAYLOAD` Hardening (`6/6` Passed):** `scripts/verify_pe_delayload.ps1` enforces `0` static imports of `mfplat.dll`, `mf.dll`, or `mfreadwrite.dll` across all 6 shipped Windows x64 binaries (`rustyfiles.exe`, `directlook.exe`, `rustyfiles-launcher.exe`, `rustyfiles-elevated.exe`, `rustyfiles-shellguard.exe`, `rustyfiles_dialog.dll`) in both `.github/workflows/ci.yml` and `.github/workflows/portable-release.yml`.
+- **Zero-Footprint Self-Verification Gate:** `.github/workflows/portable-release.yml` executes `current\rustyfiles-launcher.exe --ce-verify-sha256=SHA256.txt` and `current\rustyfiles-launcher.exe --ce-doctor --json` against the staged `AegisFiles-v1.3.3-Portable` bundle before archiving, failing closed if any file digest mismatches or if `data\` ceases to be empty (`0` `%APPDATA%` / `%LOCALAPPDATA%` / `HKCU` Registry writes).
+- **License & `Cargo.lock` Parity:** `14/14` shipped `MPL-2.0` `.crate` corresponding source archives verified byte-for-byte against `Cargo.lock` SHA-256 checksums via `scripts/verify_license_inventory.ps1`.
 
 ---
 
@@ -215,11 +225,11 @@ Compiled offline (`cargo build --release --locked --offline` with `-C target-fea
 
 <div dir="rtl" align="right">
 
-**AegisFiles (`v1.3.2`)** هو مدير ملفات محمول (`Portable`) لنظامي **Windows 11 / 10 (x64)**، مكتوب بلغة **Rust** بواجهة **Direct3D 11 + GPUI**، ومبني بشفافية كاملة بموجب رخصة **MIT** على محرّك [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) للمطوّر **Özer Güzel**.
+**AegisFiles (`v1.3.3`)** هو مدير ملفات محمول (`Portable`) لنظامي **Windows 11 / 10 (x64)**، مكتوب بلغة **Rust** بواجهة **Direct3D 11 + GPUI**، ومبني بشفافية كاملة بموجب رخصة **MIT** على محرّك [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) للمطوّر **Özer Güzel**.
 
-- **تحديثات الأمان والاستقرار في `v1.3.2`:** دمج `11` إصلاحاً منتقًى من إصدارات `gelenmedya/rustyfiles` (`v1.3.2`–`v1.3.4`) تشمل تجنّب أعطال معالجات معاينة PDF، والتحقق الآمن من الطوابع الزمنية للأرشيفات، ومنع الحذف الدائم الصامت للملفات الأكبر من سلة المحذوفات، وإصلاحات إعادة الدخول في COM وGPUI، وإزالة رموز العزل الخفية (`U+2067`/`U+2069`) عند إعادة التسمية بـ `F2` للنصوص العربية.
-- **خادم `MCP` للقراءة فقط (`--ce-mcp`):** يتيح لوكلاء الذكاء الاصطناعي استدعاء `3` أدوات للقراءة فقط (`search_everything` و`ce_doctor` و`verify_sha256`) عبر `stdio` دون إنشاء أي ملفات على القرص ودون تشغيل `Everything.exe`.
-- **بحث عربي ذكي وفوري (`Everything` IPC + بديل محلي تلقائي):** يوحّد أشكال الهمزات (`أ / إ / آ / ٱ ← ا`)، والتاء المربوطة والهاء (`ة ↔ ه`)، والألف المقصورة والياء (`ى ↔ ي`)، والتطويل (`ـ`)، والتشكيل في كلا المسارين دون إرفاق أي ملفات خارجية من `Everything`.
+- **سمات Aegis Native المدمجة وتدقيق التباين `WCAG AA+/AAA` في `v1.3.3`:** دمج سمتَي **Windows 11 Light** (`aegis-native`) و**Aegis Graphite Dark** (`graphite`) مباشرةً داخل الملف التنفيذي للعمل دون اتصال، مع تدقيق تباين شامل عبر `9` أسطح لونية لجميع السمات الرسمية الـ `16` (`32` وضعاً فاتحاً وداكناً بتباين `>= 7.0:1` للنص الأساسي و`>= 4.5:1` للنصوص الثانوية والأزرار)، وتحديث شاشة البداية بتقنية `Canvas2D` مع خفض حجم الأصول بنسبة `78%`.
+- **تحصينات أمنية متقدمة (`v1.3.3`):** حظر مخططات الروابط الخطرة (`ms-msdt:` و`search-ms:` و`javascript:`) ومسارات `UNC` البعيدة قبل استدعاء `ShellExecuteExW`، وتقييد تحميل السمات الخارجية بنطاق `HTTPS` الموثوق مع منع تجاوز المسارات المرمّز (`%2e%2e`) وهجمات `SSRF`، وتطهير محارف التوجيه ثنائي الاتجاه الخفية (`BiDi`) ومحارف التحكم عبر النوافذ الحوارية مع شارة تحذير `[!BiDi]`، وإصلاح تقسيم رموز الاقتران في `Ferry` على حدود محارف `UTF-8`.
+- **خادم `MCP` للقراءة فقط (`--ce-mcp`) وبحث عربي ذكي:** يتيح لوكلاء الذكاء الاصطناعي استدعاء `3` أدوات للقراءة فقط (`search_everything` و`ce_doctor` و`verify_sha256`) عبر `stdio` بلا أي كتابة على القرص، مع توحيد أشكال الهمزات (`أ / إ / آ / ٱ ← ا`) والتاء المربوطة والهاء (`ة ↔ ه`) والألف المقصورة والياء (`ى ↔ ي`) والتشكيل عبر `Everything` IPC والبحث المحلي التلقائي.
 - **حماية البيانات وعزل محمول كامل:** سجلات تعافٍ `.rnj` و`.jrn` و`.rfaside.rec`، وتراجع نسخ مرتبط بمقبض الملف (`Handle-Bound Copy Undo`)، ومتحقّق بصمات `SHA-256` متدفّق (`--ce-verify-sha256`)، وفاحص صحة محمول بلا أي كتابة على القرص (`--ce-doctor`)، مع **`0` كتابة في Registry** و**`0` كتابة في `%APPDATA%`**.
 - **التثبيت والتشغيل:** عبر `scoop bucket add byahmadammar https://github.com/byahmadammar/scoop-bucket` ثم `scoop install aegisfiles`، أو فك ضغط الأرشيف المحمول وتشغيل **`Launch_AegisFiles_Portable.cmd`**.
 

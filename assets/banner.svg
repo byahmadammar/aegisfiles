@@ -43,7 +43,7 @@
   </g></g>
   <text x="158" y="108" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="30" font-weight="600" letter-spacing="-0.015em" fill="#F1F5F9">AegisFiles</text>
   <rect x="158" y="120" width="68" height="22" rx="4" fill="#0B2438" stroke="#38BDF8" stroke-width="1"/>
-  <text x="192" y="135" text-anchor="middle" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#38BDF8">v1.3.2</text>
+  <text x="192" y="135" text-anchor="middle" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#38BDF8">v1.3.3</text>
   <text x="238" y="135" font-family="'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, ui-monospace, monospace" font-size="12" fill="#8698B1">by @byahmadammar</text>
 
   <!-- Main Display Headline -->

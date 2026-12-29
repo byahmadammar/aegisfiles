@@ -156,10 +156,7 @@ pub mod dock {
         }
     }
     pub mod weather_card {
-        pub fn cards(
-            _p: &crate::theme::Palette,
-            _s: &crate::settings::Settings,
-        ) -> Vec<String> {
+        pub fn cards(_p: &crate::theme::Palette, _s: &crate::settings::Settings) -> Vec<String> {
             Vec::new()
         }
     }
@@ -598,12 +595,39 @@ pub mod picker {
 pub mod update_splash {
     pub const ARG: &str = "--update-splash";
     pub fn run() {}
+
+    #[cfg(test)]
+    mod tests {
+        const ANIMATION: &[u8] = include_bytes!("../assets/splash.webp");
+
+        #[test]
+        fn animation_decodes() {
+            use image::AnimationDecoder as _;
+            let dec =
+                image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(ANIMATION)).unwrap();
+            let frames: Vec<_> = dec.into_frames().collect::<Result<_, _>>().unwrap();
+            assert!(frames.len() > 60, "{} frames", frames.len());
+            let f = &frames[0];
+            assert_eq!((f.buffer().width(), f.buffer().height()), (1040, 600));
+            let ms = std::time::Duration::from(f.delay()).as_millis();
+            assert!((25..=40).contains(&ms), "{ms} ms a frame");
+        }
+    }
 }
 
 pub mod installer {
     use gpui_kit::*;
     pub const APP_ID: &str = "com.rustyfiles.linux";
-    pub const CE_APP_VERSION: &str = "1.3.2";
+    pub const CE_APP_VERSION: &str = "1.3.3";
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn ce_app_version_matches_cargo_pkg_version() {
+            assert_eq!(super::CE_APP_VERSION, "1.3.3");
+            assert_eq!(super::CE_APP_VERSION, env!("CARGO_PKG_VERSION"));
+        }
+    }
     pub const CE_RELEASES_PAGE_URL: &str = "https://github.com/byahmadammar/aegisfiles/releases";
     pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
     pub const DONATE: &str = "https://www.buymeacoffee.com/ozerguzel";
