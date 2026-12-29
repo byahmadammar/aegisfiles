@@ -450,8 +450,12 @@ pub(crate) fn score(label: &str, q: &str) -> Option<i32> {
 
 fn as_path(q: &str) -> Option<PathBuf> {
     let t = q.trim().trim_matches('"');
-    let looks =
-        t.len() >= 2 && (t.as_bytes()[1] == b':' || t.starts_with("\\\\") || t.starts_with('%'));
+    if t.contains('\0') || t.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let b = t.as_bytes();
+    let is_drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    let looks = is_drive || t.starts_with("\\\\") || t.starts_with('%');
     looks.then(|| PathBuf::from(t))
 }
 
@@ -702,7 +706,7 @@ impl Render for CommandPalette {
             list = list.child(self.row(
                 ix,
                 L::FolderOpen,
-                format!("{} {}", crate::t!("Git:"), path.display()),
+                format!("{} {}", crate::t!("Git:"), crate::rtl::display_path(&path)),
                 "Enter".into(),
                 &p,
                 cx,
@@ -724,20 +728,21 @@ impl Render for CommandPalette {
                 }
                 Row::Folder(path) => (
                     L::Folder,
-                    rf_core::history::display_name(&path),
-                    path.to_string_lossy().into_owned().into(),
+                    crate::rtl::display_filename(&rf_core::history::display_name(&path)),
+                    crate::rtl::display_path(&path).into(),
                 ),
                 // (a closed tab says so before its place)
                 Row::Tab(ti) => {
                     let t = &self.tabs[ti];
+                    let clean_detail = crate::rtl::sanitize_single_line_display(&t.detail);
                     let detail = if t.closed {
-                        format!("{} · {}", crate::t!("Kapatıldı"), t.detail)
+                        format!("{} · {}", crate::t!("Kapatıldı"), clean_detail)
                     } else {
-                        t.detail.clone()
+                        clean_detail
                     };
                     (
                         if t.closed { L::RotateCcw } else { L::PanelTop },
-                        t.label.clone(),
+                        crate::rtl::sanitize_single_line_display(&t.label),
                         detail.into(),
                     )
                 }
@@ -1007,5 +1012,8 @@ mod tests {
         assert!(score("Yeni klasör", "xyz").is_none());
         assert_eq!(as_path(r"C:\Windows"), Some(PathBuf::from(r"C:\Windows")));
         assert!(as_path("yeni").is_none());
+        assert!(as_path("::RecycleBin").is_none());
+        assert!(as_path("C:\\Windows\0evil").is_none());
+        assert!(as_path("C:\\Windows\nevil").is_none());
     }
 }

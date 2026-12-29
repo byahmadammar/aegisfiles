@@ -1174,7 +1174,16 @@ pub fn transfer_then(
     dest: std::path::PathBuf,
     after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static,
 ) {
-    transfer_inner(cx, kind, sources, dest, true, false, Some(Box::new(after)), None);
+    transfer_inner(
+        cx,
+        kind,
+        sources,
+        dest,
+        true,
+        false,
+        Some(Box::new(after)),
+        None,
+    );
 }
 
 /// Pastes the clipboard's VIRTUAL files into `dest`: files that exist only in the program that copied them, which hands their bytes
@@ -3218,7 +3227,9 @@ fn named(paths: &[std::path::PathBuf]) -> String {
     let Some(first) = paths.first() else {
         return crate::i18n::items(0);
     };
-    let name = short_name(&rf_core::history::display_name(first), 44);
+    let raw_first = rf_core::history::display_name(first);
+    let clean_first = crate::rtl::sanitize_filename_controls(&raw_first);
+    let name = short_name(&clean_first, 44);
     match paths.len() - 1 {
         0 => name,
         more => t!("{name} ve {n} öğe daha")
@@ -3229,11 +3240,17 @@ fn named(paths: &[std::path::PathBuf]) -> String {
 
 /// `name` in at most `most` characters: its beginning, an ellipsis, its end.
 fn short_name(name: &str, most: usize) -> String {
+    if most == 0 {
+        return String::new();
+    }
     let chars: Vec<char> = name.chars().collect();
     if chars.len() <= most {
         return name.to_string();
     }
-    let tail = most / 3;
+    if most == 1 {
+        return "…".to_string();
+    }
+    let tail = (most - 1) / 3;
     let head = most - tail - 1;
     chars[..head]
         .iter()
@@ -3263,11 +3280,7 @@ pub fn delete_ex_with_done(
 
 /// Re-recycles items for Redo, recording the fresh `(original, $R...)` Recycle Bin paths onto
 /// `STACK` without discarding any remaining entries on `REDO`.
-pub fn delete_ex_for_redo(
-    cx: &mut App,
-    paths: Vec<std::path::PathBuf>,
-    done_cb: Option<OnDone>,
-) {
+pub fn delete_ex_for_redo(cx: &mut App, paths: Vec<std::path::PathBuf>, done_cb: Option<OnDone>) {
     cx.defer(move |cx| {
         crate::workspace::release_paths(&paths, cx);
         delete_now(cx, paths, false, true, true, done_cb);
@@ -3726,7 +3739,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                                 });
                             }
                         })
-                        .child(op.title.clone())
+                        .child(crate::rtl::sanitize_single_line_display(&op.title))
                 })
                 .when(ops.read(cx).is_expanded(op.id), |d| {
                     d.child(render_names(&op.names, &p))
@@ -3765,14 +3778,14 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                         } else {
                             div().flex_shrink_0().text_color(color).child(status)
                         })
-                        .children(op.current.clone().filter(|_| running).map(|c| {
+                        .children(op.current.as_ref().filter(|_| running).map(|c| {
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .whitespace_nowrap()
-                                .child(c)
+                                .child(crate::rtl::display_filename(c))
                         }))
                         .children(op.action.as_ref().filter(|_| !running || op.live).map(
                             |(label, run)| {

@@ -523,6 +523,18 @@ fn forget_question(key: &str, cx: &mut App) {
     sync_window(cx);
 }
 
+/// Splits a pairing code at the 3rd Unicode scalar boundary (`"123456"` -> `"123 456"`)
+/// without ever panicking on non-ASCII UTF-8 codepoints, and strips BiDi/control chars.
+fn format_pairing_code(code: &str) -> String {
+    let clean = crate::rtl::sanitize_single_line_display(code);
+    match clean.char_indices().nth(3) {
+        Some((split_at, _)) if split_at < clean.len() => {
+            format!("{} {}", &clean[..split_at], &clean[split_at..])
+        }
+        _ => clean,
+    }
+}
+
 /// What a question says: its title, its lines, a pairing's code, and its two answers.
 fn texts(
     q: &Question,
@@ -538,23 +550,48 @@ fn texts(
             // "photo.jpg", or "photo.jpg and 3 items" (the top-level names: a folder counts once)
             let what = match o.names.len() {
                 0 => crate::i18n::items(o.file_count as usize),
-                1 => o.names[0].clone(),
-                n => format!("{} {} {}", o.names[0], t!("ve"), crate::i18n::items(n - 1)),
+                1 => crate::rtl::display_filename(&o.names[0]),
+                n => format!(
+                    "{} {} {}",
+                    crate::rtl::display_filename(&o.names[0]),
+                    t!("ve"),
+                    crate::i18n::items(n - 1)
+                ),
             };
-            let mut lines = vec![format!("{} · {}", what, rf_core::format::size(o.total_bytes))];
+            let mut lines = vec![format!(
+                "{} · {}",
+                what,
+                rf_core::format::size(o.total_bytes)
+            )];
+            if o.names
+                .iter()
+                .any(|name| crate::rtl::has_bidi_override_spoof(name))
+            {
+                lines.push("[!BiDi]".to_string());
+            }
             // (a device that was never paired can call itself anything)
             if !o.trusted {
                 lines.push(t!("Eşleşmemiş cihaz: adı doğrulanamaz").to_string());
             }
-            (format!("{} {}", o.from_name, t!("dosya göndermek istiyor")), lines, None, t!("Reddet"), t!("Kabul et"))
+            let safe_peer = crate::rtl::sanitize_single_line_display(&o.from_name);
+            (
+                format!("{safe_peer} {}", t!("dosya göndermek istiyor")),
+                lines,
+                None,
+                t!("Reddet"),
+                t!("Kabul et"),
+            )
         }
-        Question::Pair { name, code, .. } => (
-            format!("{}: {name}", t!("Eşleştir")),
-            vec![t!("İki cihazda da aynı kodun göründüğünden emin olun. Eşleşen cihazlar birbirine sormadan dosya gönderebilir.").to_string()],
-            Some(format!("{} {}", &code[..3.min(code.len())], &code[3.min(code.len())..])),
-            t!("İptal"),
-            t!("Eşleştir"),
-        ),
+        Question::Pair { name, code, .. } => {
+            let safe_name = crate::rtl::sanitize_single_line_display(name);
+            (
+                format!("{}: {safe_name}", t!("Eşleştir")),
+                vec![t!("İki cihazda da aynı kodun göründüğünden emin olun. Eşleşen cihazlar birbirine sormadan dosya gönderebilir.").to_string()],
+                Some(format_pairing_code(code)),
+                t!("İptal"),
+                t!("Eşleştir"),
+            )
+        }
     }
 }
 
@@ -1601,6 +1638,26 @@ mod tests {
         let (_, _, code, _, _) = texts(&q);
         assert_eq!(code.as_deref(), Some("012 345"));
         assert_eq!(q.key(), "pair-p");
+
+        // Multi-byte UTF-8 and short codes must never panic on char boundary splits
+        for multibyte_code in ["١٢٣٤٥٦", "ğüşiöç", "🔒🔑🛡️⚡", "١٢", ""] {
+            let q_mb = Question::Pair {
+                peer: "p2".into(),
+                name: "Peer\u{202E}Spoof\nLine".into(),
+                code: multibyte_code.into(),
+            };
+            let (title, _, formatted, _, _) = texts(&q_mb);
+            assert!(!title.contains('\u{202E}') && !title.contains('\n'));
+            assert!(formatted.is_some());
+        }
+
+        // Untrusted LAN file offers carrying RLO/BiDi spoofing must be stripped and flagged
+        let (title, lines, _, _, _) =
+            texts(&Question::Offer(offer(false, &["invoice_\u{202E}fdp.exe"])));
+        assert!(!title.contains('\u{202E}'));
+        assert!(lines[0].contains("invoice_fdp.exe"));
+        assert!(!lines[0].contains('\u{202E}'));
+        assert!(lines.iter().any(|l| l == "[!BiDi]"));
     }
 
     #[test]

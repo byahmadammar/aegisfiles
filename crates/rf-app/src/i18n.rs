@@ -727,6 +727,8 @@ mod tests {
             "Çözümlenmemiş kurtarma kayıtları bulunduğu için Recovery klasörü korunacaktır.",
             "Recovery klasörü çözümlenmemiş kurtarma kayıtları nedeniyle korundu.",
             "Gizlilik sıfırlama tamamlandı",
+            "Güvenlik nedeniyle engellendi",
+            "Bu bağlantı tehlikeli bir protokol şeması içerdiği için çalıştırılmadı:",
         ];
         set(Lang::En);
         for k in keys {

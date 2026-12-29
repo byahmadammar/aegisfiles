@@ -616,8 +616,12 @@ fn enc(s: &str) -> String {
 }
 
 fn open_url(url: String) {
+    let Some(safe) = crate::rtl::safe_external_web_url(&url).map(str::to_string) else {
+        log::warn!("bench_view: refused unsafe external URL scheme");
+        return;
+    };
     std::thread::spawn(move || {
-        let _ = rf_win::shell::open(std::path::Path::new(&url));
+        let _ = rf_win::shell::open(std::path::Path::new(&safe));
     });
 }
 

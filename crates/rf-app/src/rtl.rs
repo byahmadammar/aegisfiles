@@ -17,6 +17,19 @@ pub fn is_bidi_format_control(c: char) -> bool {
     )
 }
 
+/// Deprecated Unicode BiDi swapping/shaping controls (`U+206A..=U+206F`), interlinear annotation
+/// controls (`U+FFF9..=U+FFFB`), and embedded BOM (`U+FEFF`). Note: `U+200C` (ZWNJ) and `U+200D`
+/// (ZWJ) are deliberately preserved for Persian/Kurdish words and emoji ZWJ sequences.
+pub fn is_hidden_spoof_format_control(c: char) -> bool {
+    matches!(c, '\u{206A}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+}
+
+/// Single-line dangerous control and line-breaking characters: C0/DEL/C1 (`c.is_control()`,
+/// including `\0`, `\r`, `\n`, `\t`, ESC `\x1B`, CSI `\u{009B}`) and Unicode LS/PS (`U+2028`, `U+2029`).
+pub fn is_single_line_control_or_sep(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 pub fn has_bidi_override(text: &str) -> bool {
     text.chars().any(|c| matches!(c, '\u{202A}'..='\u{202E}'))
 }
@@ -40,8 +53,9 @@ fn has_unbalanced_bidi_isolates(text: &str) -> bool {
 
 /// Detects potentially deceptive BiDi override/embedding characters (including `U+202E` RLO),
 /// unbalanced BiDi isolate controls (`U+2066`..=`U+2069`), balanced isolates that can reorder
-/// filename extensions (wrapping `.` or using RLI/FSI alongside an extension), and invisible
-/// strong RTL marks (`U+061C` ALM, `U+200F` RLM) in a raw filename on disk.
+/// filename extensions (wrapping `.` or using RLI/FSI alongside an extension), invisible
+/// strong RTL marks (`U+061C` ALM, `U+200F` RLM), deprecated BiDi/annotation controls, and
+/// embedded C0/C1/NUL/line-separator control characters in a raw filename on disk.
 pub fn has_bidi_override_spoof(text: &str) -> bool {
     if has_bidi_override(text) {
         return true;
@@ -49,6 +63,9 @@ pub fn has_bidi_override_spoof(text: &str) -> bool {
     let has_dot = text.contains('.');
     let mut depth = 0i32;
     for c in text.chars() {
+        if is_hidden_spoof_format_control(c) || is_single_line_control_or_sep(c) {
+            return true;
+        }
         match c {
             '\u{061C}' | '\u{200F}' => return true,
             '\u{2067}' | '\u{2068}' => {
@@ -75,16 +92,186 @@ pub fn has_bidi_override_spoof(text: &str) -> bool {
 /// `U+2066..=U+2069`) without allocating when none are present.
 pub fn strip_all_bidi_controls(text: &str) -> std::borrow::Cow<'_, str> {
     if text.chars().any(is_bidi_format_control) {
-        std::borrow::Cow::Owned(text.chars().filter(|c| !is_bidi_format_control(*c)).collect())
+        std::borrow::Cow::Owned(
+            text.chars()
+                .filter(|c| !is_bidi_format_control(*c))
+                .collect(),
+        )
     } else {
         std::borrow::Cow::Borrowed(text)
     }
 }
 
+/// Strips all BiDi format controls and hidden spoof format controls, and replaces any C0/C1/NUL
+/// or Unicode line/paragraph separator with `U+FFFD` (``) so control-byte injection in filenames
+/// or paths is visibly neutralized without allocating on clean strings.
+pub fn sanitize_filename_controls(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().any(|c| {
+        is_bidi_format_control(c)
+            || is_hidden_spoof_format_control(c)
+            || is_single_line_control_or_sep(c)
+    }) {
+        let mut out = String::with_capacity(text.len());
+        for c in text.chars() {
+            if is_bidi_format_control(c) || is_hidden_spoof_format_control(c) {
+                continue;
+            }
+            if is_single_line_control_or_sep(c) {
+                out.push('\u{FFFD}');
+            } else {
+                out.push(c);
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Formats a filesystem path safely for single-line UI display without altering the real `Path`.
+pub fn display_path(path: &std::path::Path) -> String {
+    sanitize_filename_controls(&path.to_string_lossy()).into_owned()
+}
+
+/// Sanitizes arbitrary single-line UI labels (tab titles, operation summaries, peer names, metadata):
+/// strips BiDi overrides/isolates/marks and hidden spoof controls, collapses `\r`, `\n`, `\t`,
+/// `U+2028`, `U+2029` to `' '`, and replaces remaining C0/C1/NUL control chars with `U+FFFD`.
+pub fn sanitize_single_line_display(text: &str) -> String {
+    if !text.chars().any(|c| {
+        is_bidi_format_control(c)
+            || is_hidden_spoof_format_control(c)
+            || is_single_line_control_or_sep(c)
+    }) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_bidi_format_control(c) || is_hidden_spoof_format_control(c) {
+            continue;
+        }
+        if matches!(c, '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}') {
+            out.push(' ');
+        } else if c.is_control() {
+            out.push('\u{FFFD}');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Sanitizes multi-line dialog text (`prompt.rs`) while preserving intentional `\n` and `\t`:
+/// strips explicit BiDi overrides (`U+202A..=U+202E`), unbalanced BiDi isolates, and hidden
+/// spoof controls, normalizes `\r\n` / `\r` / `U+2028` / `U+2029` to `\n`, and replaces NUL and
+/// other C0/C1 control characters with `U+FFFD`.
+pub fn sanitize_multiline_display(text: &str) -> String {
+    let bidi_clean = sanitize_bidi_overrides(text);
+    if !bidi_clean.chars().any(|c| {
+        is_hidden_spoof_format_control(c)
+            || matches!(c, '\r' | '\u{2028}' | '\u{2029}')
+            || (c.is_control() && !matches!(c, '\n' | '\t'))
+    }) {
+        return bidi_clean.into_owned();
+    }
+    let mut out = String::with_capacity(bidi_clean.len());
+    let mut chars = bidi_clean.chars().peekable();
+    while let Some(c) = chars.next() {
+        if is_hidden_spoof_format_control(c) {
+            continue;
+        }
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\u{2028}' | '\u{2029}' => out.push('\n'),
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => out.push('\u{FFFD}'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Detects high-risk exploit / RCE / NTLM-coercion URI schemes that must never be handed to
+/// `ShellExecuteExW` (`ms-msdt:`, `search-ms:`, `ms-appinstaller:`, `ms-word:`, `javascript:`, etc.).
+pub fn is_blocked_dangerous_uri_scheme(url: &str) -> bool {
+    let cleaned: String = url
+        .chars()
+        .filter(|&c| {
+            !c.is_whitespace()
+                && !c.is_control()
+                && !is_bidi_format_control(c)
+                && !is_hidden_spoof_format_control(c)
+        })
+        .take(64)
+        .collect();
+    let Some((scheme, _)) = cleaned.split_once(':') else {
+        return false;
+    };
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "ms-msdt"
+            | "search-ms"
+            | "search"
+            | "ms-appinstaller"
+            | "ms-spd"
+            | "ms-word"
+            | "ms-excel"
+            | "ms-powerpoint"
+            | "ms-visio"
+            | "ms-access"
+            | "ms-officecmd"
+            | "javascript"
+            | "vbscript"
+            | "data"
+            | "mhtml"
+            | "mk"
+            | "its"
+            | "ms-its"
+            | "res"
+            | "hcp"
+            | "jar"
+            | "jnlp"
+    )
+}
+
+/// Validates that `url` is a clean `http://` or `https://` web URL safe to pass to the OS browser
+/// (no whitespace, C0/C1 controls, backslashes, BiDi/hidden controls, or `@` authority spoofing).
+pub fn safe_external_web_url(url: &str) -> Option<&str> {
+    let u = url.trim();
+    if u.is_empty()
+        || u.chars().any(|c| {
+            c.is_whitespace()
+                || is_single_line_control_or_sep(c)
+                || c == '\\'
+                || is_bidi_format_control(c)
+                || is_hidden_spoof_format_control(c)
+        })
+    {
+        return None;
+    }
+    let (scheme, rest) = u.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let after_slashes = rest.strip_prefix("//")?;
+    let authority = after_slashes.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || !authority.chars().any(|c| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(u)
+}
+
 /// Formats a transparent bilingual warning showing the stripped real filename and extension
 /// without altering the real filename on disk.
 pub fn bidi_spoof_warning_text(name: &str, rtl_ui: bool) -> String {
-    let real = strip_all_bidi_controls(name);
+    let real = sanitize_filename_controls(name);
     let isolated = format!("\u{200E}\u{2066}{real}\u{2069}\u{200E}");
     if rtl_ui {
         format!(
@@ -335,7 +522,7 @@ fn split_filename_ext(name: &str) -> (&str, &str) {
 ///    multi-word Arabic stems in true RTL order while locking `_2026.txt` / `_v1.2.2_Final.pdf`
 ///    and the `.ext` dot at the trailing end without dot-flipping (`txt.2026`) or buried `.pdf_`.
 pub fn display_filename(name: &str) -> String {
-    let clean = strip_all_bidi_controls(name);
+    let clean = sanitize_filename_controls(name);
     if !has_rtl(&clean) {
         return clean.into_owned();
     }
@@ -1275,20 +1462,20 @@ mod tests {
     #[test]
     fn adversarial_bidi_spoofing_vectors_detected_and_neutralized() {
         let spoof_vectors = [
-            "invoice_\u{202E}fdp.exe",              // RLO
-            "invoice_\u{202D}fdp.exe",              // LRO
-            "invoice_\u{202B}fdp.exe",              // RLE
-            "invoice_\u{202A}fdp.exe",              // LRE
-            "invoice_\u{202C}fdp.exe",              // PDF
-            "invoice_\u{2067}pdf\u{200F}.exe",      // Unbalanced RLI + RLM
+            "invoice_\u{202E}fdp.exe",                 // RLO
+            "invoice_\u{202D}fdp.exe",                 // LRO
+            "invoice_\u{202B}fdp.exe",                 // RLE
+            "invoice_\u{202A}fdp.exe",                 // LRE
+            "invoice_\u{202C}fdp.exe",                 // PDF
+            "invoice_\u{2067}pdf\u{200F}.exe",         // Unbalanced RLI + RLM
             "invoice_\u{2067}pdf\u{200F}.exe\u{2069}", // Balanced RLI + RLM extension flip!
-            "invoice_\u{2068}pdf.exe\u{2069}",      // Balanced FSI wrapping dot
-            "invoice_\u{2066}pdf.exe\u{2069}",      // Balanced LRI wrapping dot
-            "invoice_\u{2069}pdf.exe",              // Unmatched PDI
-            "invoice_\u{200F}pdf\u{200F}.exe",      // RLM
-            "invoice_\u{061C}pdf\u{061C}.exe",      // ALM
-            "تقرير_pdf.\u{061C}exe\u{061C}",        // Arabic + ALM extension spoof
-            "تقرير_\u{2069}ا\u{2067}fdp.exe",       // Interior PDI breakout + unclosed RLI
+            "invoice_\u{2068}pdf.exe\u{2069}",         // Balanced FSI wrapping dot
+            "invoice_\u{2066}pdf.exe\u{2069}",         // Balanced LRI wrapping dot
+            "invoice_\u{2069}pdf.exe",                 // Unmatched PDI
+            "invoice_\u{200F}pdf\u{200F}.exe",         // RLM
+            "invoice_\u{061C}pdf\u{061C}.exe",         // ALM
+            "تقرير_pdf.\u{061C}exe\u{061C}",           // Arabic + ALM extension spoof
+            "تقرير_\u{2069}ا\u{2067}fdp.exe",          // Interior PDI breakout + unclosed RLI
         ];
         for name in spoof_vectors {
             assert!(
@@ -1340,16 +1527,25 @@ mod tests {
         ] {
             let once = display_filename(name);
             let twice = display_filename(&once);
-            assert_eq!(once, twice, "display_filename must be idempotent for {name:?}");
+            assert_eq!(
+                once, twice,
+                "display_filename must be idempotent for {name:?}"
+            );
         }
     }
 
     #[test]
     fn sanitize_display_text_and_mixed_message_handle_split_and_unbalanced_isolates() {
         // Unbalanced isolates stripped, balanced isolates preserved
-        assert_eq!(sanitize_bidi_overrides("\u{2067}سلام\u{2069}"), "\u{2067}سلام\u{2069}");
+        assert_eq!(
+            sanitize_bidi_overrides("\u{2067}سلام\u{2069}"),
+            "\u{2067}سلام\u{2069}"
+        );
         assert_eq!(sanitize_bidi_overrides("report\u{2067}.pdf"), "report.pdf");
-        assert_eq!(sanitize_bidi_overrides("a\u{2067}b\u{2069}\u{2069}c"), "a\u{2067}b\u{2069}c");
+        assert_eq!(
+            sanitize_bidi_overrides("a\u{2067}b\u{2069}\u{2069}c"),
+            "a\u{2067}b\u{2069}c"
+        );
         assert_eq!(sanitize_bidi_overrides("\u{2069}abc\u{2067}"), "abc");
 
         // Two adjacent isolates are NOT a single outer wrapper
@@ -1366,7 +1562,9 @@ mod tests {
 
         // wrap_rtl_lines handles empty, NaN/zero width, combining marks, and existing RLM
         assert!(wrap_rtl_lines("", 10.0, |_| 1.0).is_empty());
-        let nan_wrapped = wrap_rtl_lines("\u{200F}مرحبا بالعالم", f32::NAN, |s| s.chars().count() as f32);
+        let nan_wrapped = wrap_rtl_lines("\u{200F}مرحبا بالعالم", f32::NAN, |s| {
+            s.chars().count() as f32
+        });
         assert_eq!(nan_wrapped.len(), 2);
         assert!(!nan_wrapped[0].starts_with("\u{200F}\u{200F}"));
     }
@@ -1386,11 +1584,16 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_ne!(moved.0.start, trailing.len(), "caret must escape trailing line");
+        assert_ne!(
+            moved.0.start,
+            trailing.len(),
+            "caret must escape trailing line"
+        );
 
         // Mid-cluster cursor inside Arabic letter + combining mark must recover instead of freezing
         let harakat = "ش\u{064E}ب";
-        let recovered = move_selection(harakat, 2..2, 2, false, VisualDirection::Left, false).unwrap();
+        let recovered =
+            move_selection(harakat, 2..2, 2, false, VisualDirection::Left, false).unwrap();
         assert!(harakat.is_char_boundary(recovered.0.start));
         assert!(harakat.is_char_boundary(recovered.0.end));
 
@@ -1400,7 +1603,9 @@ mod tests {
         assert!(eb.iter().all(|&o| emoji_ar.is_char_boundary(o)));
         assert!(move_selection(emoji_ar, 0..0, 0, false, VisualDirection::Right, false).is_some());
         // Reversed / out-of-bounds input ranges never panic
-        assert!(move_selection(emoji_ar, 999..1, 999, true, VisualDirection::Left, false).is_some());
+        #[allow(clippy::reversed_empty_ranges)]
+        let rev_res = move_selection(emoji_ar, 999..1, 999, true, VisualDirection::Left, false);
+        assert!(rev_res.is_some());
         assert_eq!(visual_boundaries(""), vec![0]);
 
         // selection_spans must never panic on NaN coordinates or tied combining-mark x positions
@@ -1411,5 +1616,89 @@ mod tests {
         );
         let with_nan = vec![(0, px(f32::NAN)), (1, px(0.)), (2, px(10.))];
         let _ = selection_spans(with_nan.into_iter(), px(20.), 0..3);
+    }
+
+    #[test]
+    fn redteam_control_chars_hidden_spoof_controls_and_dangerous_uri_schemes_neutralized() {
+        // C0/C1/NUL/ANSI/line-separator filename spoofing vectors
+        let control_vectors = [
+            "report.pdf\0.exe",
+            "invoice.pdf\nRun as Administrator.exe",
+            "invoice.pdf\r\nFake line.exe",
+            "secret\x1b[2J\x1b[Hclean.exe",
+            "doc\u{0085}nextline.exe",
+            "doc\u{2028}linesep.exe",
+            "doc\u{2029}parasep.exe",
+            "doc\u{206A}swap.exe",
+            "doc\u{FFF9}hidden\u{FFFB}.exe",
+            "\u{FEFF}bom_script.cmd",
+        ];
+        for raw in control_vectors {
+            assert!(
+                has_bidi_override_spoof(raw),
+                "must detect control/hidden spoof vector: {raw:?}"
+            );
+            let shown = display_filename(raw);
+            assert!(
+                !shown.chars().any(|c| {
+                    is_bidi_format_control(c)
+                        || is_hidden_spoof_format_control(c)
+                        || is_single_line_control_or_sep(c)
+                }),
+                "display_filename leaked control/hidden char in {raw:?} -> {shown:?}"
+            );
+            assert!(shown.ends_with(".exe") || shown.ends_with(".cmd"));
+            // Idempotence preserved even with replacement characters
+            assert_eq!(display_filename(&shown), shown);
+        }
+
+        // Persian ZWNJ and Emoji ZWJ remain untouched and non-spoofed
+        assert_eq!(
+            display_filename("می\u{200C}خواهم.txt"),
+            "\u{200E}\u{2067}می\u{200C}خواهم\u{2069}\u{200E}.txt\u{200E}"
+        );
+        assert_eq!(display_filename("family_👨‍👩‍👧‍👦.png"), "family_👨‍👩‍👧‍👦.png");
+
+        // display_path neutralizes RLO and newlines in directory components
+        let p = std::path::Path::new("C:\\Downloads\\invoice_\u{202E}fdp.exe");
+        assert_eq!(display_path(p), "C:\\Downloads\\invoice_fdp.exe");
+
+        // sanitize_multiline_display preserves \n while stripping RLO and NUL/ESC
+        let msg = sanitize_multiline_display("Line 1\r\nLine 2: \u{202E}fdp.exe\0\x1b[31m");
+        assert_eq!(msg, "Line 1\nLine 2: fdp.exe\u{FFFD}\u{FFFD}[31m");
+
+        // Dangerous URI schemes blocked, clean http/https URLs permitted
+        for dangerous in [
+            "ms-msdt:/id PCWDiagnostic /skip force /param \"IT_RebrowseForFile=?\"",
+            "MS-MSDT:foo",
+            "  \u{202E}ms-msdt:/id PCWDiagnostic",
+            "search-ms:query=calc&crumb=location:\\\\attacker\\share",
+            "ms-appinstaller:?source=https://evil.example/app.msix",
+            "ms-word:ofe|u|https://evil.example/doc.docx",
+            "javascript:alert(document.cookie)",
+            "vbscript:Execute(\"CreateObject...\")",
+            "data:text/html,<script>alert(1)</script>",
+            "mhtml:https://evil.example/x.mht!x",
+            "file://attacker/share/payload.exe",
+        ] {
+            assert!(
+                safe_external_web_url(dangerous).is_none(),
+                "must reject non-web URL {dangerous:?}"
+            );
+            if !dangerous.starts_with("file:") {
+                assert!(
+                    is_blocked_dangerous_uri_scheme(dangerous),
+                    "must classify exploit URI scheme {dangerous:?} as blocked"
+                );
+            }
+        }
+
+        assert_eq!(
+            safe_external_web_url(" https://github.com/byahmadammar/aegisfiles "),
+            Some("https://github.com/byahmadammar/aegisfiles")
+        );
+        assert!(safe_external_web_url("https://user@evil.example/path").is_none());
+        assert!(safe_external_web_url("https://evil.example\\share\\x").is_none());
+        assert!(safe_external_web_url("https://evil.example/\u{202E}fdp.exe").is_none());
     }
 }

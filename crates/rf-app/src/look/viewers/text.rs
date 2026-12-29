@@ -485,7 +485,13 @@ fn links(line: &str) -> Vec<Range<usize>> {
             continue;
         }
         let mut end = line[start..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+            .find(|c: char| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\\')
+                    || crate::rtl::is_bidi_format_control(c)
+                    || crate::rtl::is_hidden_spoof_format_control(c)
+            })
             .map_or(line.len(), |i| start + i);
         loop {
             let tail = line[start..end].chars().next_back();
@@ -527,12 +533,16 @@ fn line_text(
     }
     InteractiveText::new(id, styled)
         .on_click(found, move |k, _, _| {
-            let Some(url) = targets.get(k).cloned() else {
+            let Some(url) = targets.get(k) else {
+                return;
+            };
+            let Some(safe) = crate::rtl::safe_external_web_url(url).map(str::to_string) else {
+                log::warn!("look: refused unsafe external link");
                 return;
             };
             // (the shell may take a moment to start the browser: not on the interface thread)
             std::thread::spawn(move || {
-                if let Err(e) = rf_win::shell::open(Path::new(&url)) {
+                if let Err(e) = rf_win::shell::open(Path::new(&safe)) {
                     log::warn!("look: open link: {e:#}");
                 }
             });

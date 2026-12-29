@@ -567,16 +567,19 @@ impl Workspace {
         let (icon, picture) = self.bookmark_icon(b, p, cx);
         let is_folder = matches!(b, Bookmark::Folder { .. });
         let tip: SharedString = match b {
-            Bookmark::Link { target, .. } => target.clone().into(),
+            Bookmark::Link { target, .. } => {
+                crate::rtl::sanitize_single_line_display(target).into()
+            }
             Bookmark::Folder { children, .. } => t!("{n} yer imi")
                 .replace("{n}", &children.len().to_string())
                 .into(),
         };
         let (clicked, middle) = (b.clone(), b.clone());
         let accent = p.accent;
+        let shown_name = crate::rtl::sanitize_single_line_display(b.name());
         let drag = BookmarkDrag {
             ix: i,
-            name: b.name().to_string().into(),
+            name: shown_name.clone().into(),
             target: if let Bookmark::Link { target, .. } = b {
                 Some(target.clone())
             } else {
@@ -627,7 +630,7 @@ impl Workspace {
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()
-                .child(b.name().to_string())
+                .child(shown_name)
                 .into_any_element(),
         };
         let mut button = h_flex()
@@ -760,6 +763,22 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match bookmarks::local_path(target) {
+            Some(path) if path.to_string_lossy().starts_with("\\\\") => {
+                // Refuse direct ShellExecuteExW execution of remote UNC files from imported bookmarks
+                // (`file://attacker/share/payload.exe`); only open existing remote UNC directories in-pane.
+                if path.is_dir() {
+                    let loc = Location::Path(path);
+                    if let Some(shift) = new_tab {
+                        self.open_tab_as_set(loc, shift, window, cx);
+                    } else {
+                        self.active_tab()
+                            .clone()
+                            .update(cx, |v, cx| v.navigate(loc, cx));
+                    }
+                } else {
+                    log::warn!("bookmark: refused direct execution of remote UNC file target");
+                }
+            }
             Some(path) if !path.is_file() => {
                 let loc = Location::Path(path);
                 if let Some(shift) = new_tab {
@@ -771,12 +790,30 @@ impl Workspace {
                 }
             }
             Some(path) => {
+                if let Some(fname) = path.file_name().and_then(|n| n.to_str())
+                    && crate::rtl::has_bidi_override_spoof(fname)
+                {
+                    let rtl_ui = crate::i18n::is_rtl_active();
+                    let title = if rtl_ui {
+                        "تحذير أمني - BiDi/RLO"
+                    } else {
+                        "Security Warning - BiDi/RLO"
+                    };
+                    let body = crate::rtl::bidi_spoof_warning_text(fname, rtl_ui);
+                    if !rf_win::dialogs::confirm_warning_default_no(title, &body) {
+                        return;
+                    }
+                }
                 if let Err(e) = rf_win::shell::open(&path) {
                     log::warn!("bookmark: {e:#}");
                 }
             }
             None => {
-                if let Err(e) = rf_win::shell::open(Path::new(target)) {
+                let Some(safe_url) = crate::rtl::safe_external_web_url(target) else {
+                    log::warn!("bookmark: refused unsafe non-HTTP/HTTPS bookmark scheme");
+                    return;
+                };
+                if let Err(e) = rf_win::shell::open(Path::new(safe_url)) {
                     log::warn!("bookmark: {e:#}");
                 }
             }
@@ -1071,12 +1108,16 @@ fn bookmark_items(me: WeakEntity<Workspace>, list: &[Bookmark]) -> Vec<Item> {
                 } else {
                     MenuIcon::Lucide(L::Globe)
                 };
-                Item::action(name.clone(), icon, move |w, cx| {
-                    let _ = m.update(cx, |ws, cx| ws.open_bookmark(&t, None, w, cx));
-                })
+                Item::action(
+                    crate::rtl::sanitize_single_line_display(name),
+                    icon,
+                    move |w, cx| {
+                        let _ = m.update(cx, |ws, cx| ws.open_bookmark(&t, None, w, cx));
+                    },
+                )
             }
             Bookmark::Folder { name, children } => Item::sub(
-                name.clone(),
+                crate::rtl::sanitize_single_line_display(name),
                 MenuIcon::Lucide(L::Folder),
                 bookmark_items(me.clone(), children),
             ),

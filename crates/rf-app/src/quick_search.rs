@@ -2229,8 +2229,12 @@ enum How {
 }
 
 fn open_url(url: String) {
+    let Some(safe) = crate::rtl::safe_external_web_url(&url).map(str::to_string) else {
+        log::warn!("quick search: refused unsafe external URL scheme");
+        return;
+    };
     launch(move || {
-        if let Err(e) = rf_win::shell::open(Path::new(&url)) {
+        if let Err(e) = rf_win::shell::open(Path::new(&safe)) {
             log::warn!("quick search: open url: {e:#}");
         }
     });
@@ -2410,12 +2414,12 @@ pub(crate) fn display_item_text(item: &Item) -> (String, String) {
     let title = match &item.target {
         Target::Path { .. } => crate::rtl::display_filename(&item.title),
         Target::Web { query } => {
-            let safe_q = crate::rtl::strip_all_bidi_controls(query);
+            let safe_q = crate::rtl::sanitize_single_line_display(query);
             format!("\u{201c}{safe_q}\u{201d} {}", t!("için webde ara"))
         }
-        _ => crate::rtl::display_text(&item.title),
+        _ => crate::rtl::display_text(&crate::rtl::sanitize_single_line_display(&item.title)),
     };
-    let detail = crate::rtl::strip_all_bidi_controls(&item.detail).into_owned();
+    let detail = crate::rtl::sanitize_single_line_display(&item.detail);
     (title, detail)
 }
 
@@ -2939,7 +2943,10 @@ mod tests {
         // "aaaabbbb" (match at char 4) vs "تتتتbbbb" (match at char 4, byte 8) must score equally!
         let ascii_sc = score("aaaabbbb", "bbbb").unwrap();
         let arabic_sc = score("تتتتbbbb", "bbbb").unwrap();
-        assert_eq!(ascii_sc, arabic_sc, "Arabic char offset must not be penalized 2x");
+        assert_eq!(
+            ascii_sc, arabic_sc,
+            "Arabic char offset must not be penalized 2x"
+        );
 
         // Turkish expanding lowercase and emoji never panic
         assert!(score("İİİİ_test_👨‍👩‍👧‍👦.txt", &fold("iiii")).is_some());
